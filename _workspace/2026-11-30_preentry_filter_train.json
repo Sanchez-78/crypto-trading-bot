@@ -1,0 +1,837 @@
+{
+ "n": 4201,
+ "tag_prefix_counts": {
+  "paper_source_learning_v1:": 4158,
+  "paper_source_learning_stonkfly_v1:": 43,
+  "none": 0
+ },
+ "fit": {
+  "n": 2520,
+  "dropped_exit_after_val_start": 0,
+  "from": "2026-10-23",
+  "to": "2026-11-16"
+ },
+ "validate": {
+  "n": 1671,
+  "from": "2026-11-16",
+  "to": "2026-11-23"
+ },
+ "base_fit_mean": -9.314,
+ "base_val_mean": -8.011,
+ "rules": [
+  {
+   "rule": "exclude learning_source=sideways_mean_reversion_paper_probe_v2",
+   "fit": {
+    "n": 2520,
+    "excluded": 555,
+    "kept": 1965,
+    "base_mean": -9.314,
+    "kept_mean": -9.361,
+    "kept_minus_base": -0.047,
+    "removed_sum_per_orig_trade": 2.014
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 329,
+    "kept": 1342,
+    "base_mean": -8.011,
+    "kept_mean": -7.369,
+    "kept_minus_base": 0.643,
+    "removed_sum_per_orig_trade": 2.093
+   }
+  },
+  {
+   "rule": "exclude learning_source=trend_cost_aware_paper_probe_v2",
+   "fit": {
+    "n": 2520,
+    "excluded": 1847,
+    "kept": 673,
+    "base_mean": -9.314,
+    "kept_mean": -8.648,
+    "kept_minus_base": 0.666,
+    "removed_sum_per_orig_trade": 7.004
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 1270,
+    "kept": 401,
+    "base_mean": -8.011,
+    "kept_mean": -9.239,
+    "kept_minus_base": -1.227,
+    "removed_sum_per_orig_trade": 5.794
+   }
+  },
+  {
+   "rule": "exclude learning_source=volatility_breakout_paper_probe_v2",
+   "fit": {
+    "n": 2520,
+    "excluded": 118,
+    "kept": 2402,
+    "base_mean": -9.314,
+    "kept_mean": -9.462,
+    "kept_minus_base": -0.148,
+    "removed_sum_per_orig_trade": 0.295
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 72,
+    "kept": 1599,
+    "base_mean": -8.011,
+    "kept_mean": -8.243,
+    "kept_minus_base": -0.232,
+    "removed_sum_per_orig_trade": 0.124
+   }
+  },
+  {
+   "rule": "exclude symbol=ADAUSDT",
+   "fit": {
+    "n": 2520,
+    "excluded": 420,
+    "kept": 2100,
+    "base_mean": -9.314,
+    "kept_mean": -8.722,
+    "kept_minus_base": 0.592,
+    "removed_sum_per_orig_trade": 2.046
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 278,
+    "kept": 1393,
+    "base_mean": -8.011,
+    "kept_mean": -7.446,
+    "kept_minus_base": 0.565,
+    "removed_sum_per_orig_trade": 1.804
+   }
+  },
+  {
+   "rule": "exclude symbol=BNBUSDT",
+   "fit": {
+    "n": 2520,
+    "excluded": 250,
+    "kept": 2270,
+    "base_mean": -9.314,
+    "kept_mean": -9.265,
+    "kept_minus_base": 0.049,
+    "removed_sum_per_orig_trade": 0.968
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 247,
+    "kept": 1424,
+    "base_mean": -8.011,
+    "kept_mean": -7.67,
+    "kept_minus_base": 0.341,
+    "removed_sum_per_orig_trade": 1.475
+   }
+  },
+  {
+   "rule": "exclude symbol=BTCUSDT",
+   "fit": {
+    "n": 2520,
+    "excluded": 546,
+    "kept": 1974,
+    "base_mean": -9.314,
+    "kept_mean": -9.602,
+    "kept_minus_base": -0.288,
+    "removed_sum_per_orig_trade": 1.793
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 351,
+    "kept": 1320,
+    "base_mean": -8.011,
+    "kept_mean": -8.591,
+    "kept_minus_base": -0.58,
+    "removed_sum_per_orig_trade": 1.225
+   }
+  },
+  {
+   "rule": "exclude symbol=ETHUSDT",
+   "fit": {
+    "n": 2520,
+    "excluded": 561,
+    "kept": 1959,
+    "base_mean": -9.314,
+    "kept_mean": -9.451,
+    "kept_minus_base": -0.137,
+    "removed_sum_per_orig_trade": 1.967
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 326,
+    "kept": 1345,
+    "base_mean": -8.011,
+    "kept_mean": -8.114,
+    "kept_minus_base": -0.103,
+    "removed_sum_per_orig_trade": 1.48
+   }
+  },
+  {
+   "rule": "exclude symbol=SOLUSDT",
+   "fit": {
+    "n": 2520,
+    "excluded": 498,
+    "kept": 2022,
+    "base_mean": -9.314,
+    "kept_mean": -9.688,
+    "kept_minus_base": -0.374,
+    "removed_sum_per_orig_trade": 1.54
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 233,
+    "kept": 1438,
+    "base_mean": -8.011,
+    "kept_mean": -7.946,
+    "kept_minus_base": 0.065,
+    "removed_sum_per_orig_trade": 1.173
+   }
+  },
+  {
+   "rule": "exclude symbol=XRPUSDT",
+   "fit": {
+    "n": 2520,
+    "excluded": 245,
+    "kept": 2275,
+    "base_mean": -9.314,
+    "kept_mean": -9.209,
+    "kept_minus_base": 0.105,
+    "removed_sum_per_orig_trade": 1.0
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 236,
+    "kept": 1435,
+    "base_mean": -8.011,
+    "kept_mean": -8.335,
+    "kept_minus_base": -0.323,
+    "removed_sum_per_orig_trade": 0.854
+   }
+  },
+  {
+   "rule": "exclude side=BUY",
+   "fit": {
+    "n": 2520,
+    "excluded": 1068,
+    "kept": 1452,
+    "base_mean": -9.314,
+    "kept_mean": -8.451,
+    "kept_minus_base": 0.863,
+    "removed_sum_per_orig_trade": 4.445
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 795,
+    "kept": 876,
+    "base_mean": -8.011,
+    "kept_mean": -7.275,
+    "kept_minus_base": 0.736,
+    "removed_sum_per_orig_trade": 4.197
+   }
+  },
+  {
+   "rule": "exclude side=SELL",
+   "fit": {
+    "n": 2520,
+    "excluded": 1452,
+    "kept": 1068,
+    "base_mean": -9.314,
+    "kept_mean": -10.487,
+    "kept_minus_base": -1.173,
+    "removed_sum_per_orig_trade": 4.869
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 876,
+    "kept": 795,
+    "base_mean": -8.011,
+    "kept_mean": -8.822,
+    "kept_minus_base": -0.811,
+    "removed_sum_per_orig_trade": 3.814
+   }
+  },
+  {
+   "rule": "exclude regime=BEAR_TREND",
+   "fit": {
+    "n": 2520,
+    "excluded": 1110,
+    "kept": 1410,
+    "base_mean": -9.314,
+    "kept_mean": -10.059,
+    "kept_minus_base": -0.745,
+    "removed_sum_per_orig_trade": 3.686
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 679,
+    "kept": 992,
+    "base_mean": -8.011,
+    "kept_mean": -9.005,
+    "kept_minus_base": -0.994,
+    "removed_sum_per_orig_trade": 2.665
+   }
+  },
+  {
+   "rule": "exclude regime=BULL_TREND",
+   "fit": {
+    "n": 2520,
+    "excluded": 737,
+    "kept": 1783,
+    "base_mean": -9.314,
+    "kept_mean": -8.474,
+    "kept_minus_base": 0.84,
+    "removed_sum_per_orig_trade": 3.319
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 591,
+    "kept": 1080,
+    "base_mean": -8.011,
+    "kept_mean": -7.554,
+    "kept_minus_base": 0.457,
+    "removed_sum_per_orig_trade": 3.129
+   }
+  },
+  {
+   "rule": "exclude regime=SIDEWAYS",
+   "fit": {
+    "n": 2520,
+    "excluded": 673,
+    "kept": 1847,
+    "base_mean": -9.314,
+    "kept_mean": -9.557,
+    "kept_minus_base": -0.243,
+    "removed_sum_per_orig_trade": 2.31
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 401,
+    "kept": 1270,
+    "base_mean": -8.011,
+    "kept_mean": -7.624,
+    "kept_minus_base": 0.388,
+    "removed_sum_per_orig_trade": 2.217
+   }
+  },
+  {
+   "rule": "exclude policy_action=ADAPTIVE",
+   "fit": {
+    "n": 2520,
+    "excluded": 358,
+    "kept": 2162,
+    "base_mean": -9.314,
+    "kept_mean": -9.579,
+    "kept_minus_base": -0.265,
+    "removed_sum_per_orig_trade": 1.096
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 0,
+    "kept": 1671,
+    "base_mean": -8.011,
+    "kept_mean": -8.011,
+    "kept_minus_base": 0.0,
+    "removed_sum_per_orig_trade": 0.0
+   }
+  },
+  {
+   "rule": "exclude policy_action=CONTROL",
+   "fit": {
+    "n": 2520,
+    "excluded": 2064,
+    "kept": 456,
+    "base_mean": -9.314,
+    "kept_mean": -8.57,
+    "kept_minus_base": 0.744,
+    "removed_sum_per_orig_trade": 7.763
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 1671,
+    "kept": 0,
+    "base_mean": -8.011,
+    "kept_mean": null,
+    "kept_minus_base": null,
+    "removed_sum_per_orig_trade": 8.011
+   }
+  },
+  {
+   "rule": "exclude policy_action=PROBE",
+   "fit": {
+    "n": 2520,
+    "excluded": 78,
+    "kept": 2442,
+    "base_mean": -9.314,
+    "kept_mean": -9.195,
+    "kept_minus_base": 0.119,
+    "removed_sum_per_orig_trade": 0.403
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 0,
+    "kept": 1671,
+    "base_mean": -8.011,
+    "kept_mean": -8.011,
+    "kept_minus_base": 0.0,
+    "removed_sum_per_orig_trade": 0.0
+   }
+  },
+  {
+   "rule": "exclude policy_action=WARMUP",
+   "fit": {
+    "n": 2520,
+    "excluded": 20,
+    "kept": 2500,
+    "base_mean": -9.314,
+    "kept_mean": -9.336,
+    "kept_minus_base": -0.022,
+    "removed_sum_per_orig_trade": 0.052
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 0,
+    "kept": 1671,
+    "base_mean": -8.011,
+    "kept_mean": -8.011,
+    "kept_minus_base": 0.0,
+    "removed_sum_per_orig_trade": 0.0
+   }
+  },
+  {
+   "rule": "exclude hour_block=h00",
+   "fit": {
+    "n": 2520,
+    "excluded": 469,
+    "kept": 2051,
+    "base_mean": -9.314,
+    "kept_mean": -9.712,
+    "kept_minus_base": -0.398,
+    "removed_sum_per_orig_trade": 1.41
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 282,
+    "kept": 1389,
+    "base_mean": -8.011,
+    "kept_mean": -7.995,
+    "kept_minus_base": 0.016,
+    "removed_sum_per_orig_trade": 1.366
+   }
+  },
+  {
+   "rule": "exclude hour_block=h04",
+   "fit": {
+    "n": 2520,
+    "excluded": 382,
+    "kept": 2138,
+    "base_mean": -9.314,
+    "kept_mean": -9.113,
+    "kept_minus_base": 0.201,
+    "removed_sum_per_orig_trade": 1.582
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 264,
+    "kept": 1407,
+    "base_mean": -8.011,
+    "kept_mean": -7.54,
+    "kept_minus_base": 0.472,
+    "removed_sum_per_orig_trade": 1.663
+   }
+  },
+  {
+   "rule": "exclude hour_block=h08",
+   "fit": {
+    "n": 2520,
+    "excluded": 332,
+    "kept": 2188,
+    "base_mean": -9.314,
+    "kept_mean": -9.345,
+    "kept_minus_base": -0.031,
+    "removed_sum_per_orig_trade": 1.201
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 281,
+    "kept": 1390,
+    "base_mean": -8.011,
+    "kept_mean": -7.724,
+    "kept_minus_base": 0.287,
+    "removed_sum_per_orig_trade": 1.586
+   }
+  },
+  {
+   "rule": "exclude hour_block=h12",
+   "fit": {
+    "n": 2520,
+    "excluded": 493,
+    "kept": 2027,
+    "base_mean": -9.314,
+    "kept_mean": -9.143,
+    "kept_minus_base": 0.171,
+    "removed_sum_per_orig_trade": 1.959
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 297,
+    "kept": 1374,
+    "base_mean": -8.011,
+    "kept_mean": -9.071,
+    "kept_minus_base": -1.06,
+    "removed_sum_per_orig_trade": 0.553
+   }
+  },
+  {
+   "rule": "exclude hour_block=h16",
+   "fit": {
+    "n": 2520,
+    "excluded": 397,
+    "kept": 2123,
+    "base_mean": -9.314,
+    "kept_mean": -8.99,
+    "kept_minus_base": 0.324,
+    "removed_sum_per_orig_trade": 1.74
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 278,
+    "kept": 1393,
+    "base_mean": -8.011,
+    "kept_mean": -7.61,
+    "kept_minus_base": 0.401,
+    "removed_sum_per_orig_trade": 1.667
+   }
+  },
+  {
+   "rule": "exclude hour_block=h20",
+   "fit": {
+    "n": 2520,
+    "excluded": 447,
+    "kept": 2073,
+    "base_mean": -9.314,
+    "kept_mean": -9.593,
+    "kept_minus_base": -0.279,
+    "removed_sum_per_orig_trade": 1.422
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 269,
+    "kept": 1402,
+    "base_mean": -8.011,
+    "kept_mean": -8.145,
+    "kept_minus_base": -0.134,
+    "removed_sum_per_orig_trade": 1.177
+   }
+  },
+  {
+   "rule": "exclude policy_mean<-12.23 (fit q20)",
+   "fit": {
+    "n": 2520,
+    "excluded": 503,
+    "kept": 2017,
+    "base_mean": -9.314,
+    "kept_mean": -8.936,
+    "kept_minus_base": 0.378,
+    "removed_sum_per_orig_trade": 2.162
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 301,
+    "kept": 1370,
+    "base_mean": -8.011,
+    "kept_mean": -8.254,
+    "kept_minus_base": -0.243,
+    "removed_sum_per_orig_trade": 1.244
+   }
+  },
+  {
+   "rule": "exclude policy_mean<-9.944 (fit q40)",
+   "fit": {
+    "n": 2520,
+    "excluded": 1007,
+    "kept": 1513,
+    "base_mean": -9.314,
+    "kept_mean": -8.737,
+    "kept_minus_base": 0.577,
+    "removed_sum_per_orig_trade": 4.068
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 652,
+    "kept": 1019,
+    "base_mean": -8.011,
+    "kept_mean": -8.072,
+    "kept_minus_base": -0.061,
+    "removed_sum_per_orig_trade": 3.089
+   }
+  },
+  {
+   "rule": "exclude policy_n<173 (fit q20)",
+   "fit": {
+    "n": 2520,
+    "excluded": 503,
+    "kept": 2017,
+    "base_mean": -9.314,
+    "kept_mean": -9.501,
+    "kept_minus_base": -0.187,
+    "removed_sum_per_orig_trade": 1.709
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 61,
+    "kept": 1610,
+    "base_mean": -8.011,
+    "kept_mean": -8.282,
+    "kept_minus_base": -0.271,
+    "removed_sum_per_orig_trade": 0.032
+   }
+  },
+  {
+   "rule": "exclude policy_n<425 (fit q40)",
+   "fit": {
+    "n": 2520,
+    "excluded": 1006,
+    "kept": 1514,
+    "base_mean": -9.314,
+    "kept_mean": -10.045,
+    "kept_minus_base": -0.731,
+    "removed_sum_per_orig_trade": 3.279
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 74,
+    "kept": 1597,
+    "base_mean": -8.011,
+    "kept_mean": -8.277,
+    "kept_minus_base": -0.266,
+    "removed_sum_per_orig_trade": 0.101
+   }
+  },
+  {
+   "rule": "exclude policy_context_n<14 (fit q20)",
+   "fit": {
+    "n": 2520,
+    "excluded": 489,
+    "kept": 2031,
+    "base_mean": -9.314,
+    "kept_mean": -9.261,
+    "kept_minus_base": 0.053,
+    "removed_sum_per_orig_trade": 1.85
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 46,
+    "kept": 1625,
+    "base_mean": -8.011,
+    "kept_mean": -8.099,
+    "kept_minus_base": -0.088,
+    "removed_sum_per_orig_trade": 0.135
+   }
+  },
+  {
+   "rule": "exclude policy_context_n<29 (fit q40)",
+   "fit": {
+    "n": 2520,
+    "excluded": 994,
+    "kept": 1526,
+    "base_mean": -9.314,
+    "kept_mean": -9.548,
+    "kept_minus_base": -0.234,
+    "removed_sum_per_orig_trade": 3.532
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 244,
+    "kept": 1427,
+    "base_mean": -8.011,
+    "kept_mean": -8.39,
+    "kept_minus_base": -0.379,
+    "removed_sum_per_orig_trade": 0.846
+   }
+  },
+  {
+   "rule": "exclude policy_probability<1 (fit q20)",
+   "fit": {
+    "n": 2520,
+    "excluded": 358,
+    "kept": 2162,
+    "base_mean": -9.314,
+    "kept_mean": -9.579,
+    "kept_minus_base": -0.265,
+    "removed_sum_per_orig_trade": 1.096
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 0,
+    "kept": 1671,
+    "base_mean": -8.011,
+    "kept_mean": -8.011,
+    "kept_minus_base": 0.0,
+    "removed_sum_per_orig_trade": 0.0
+   }
+  },
+  {
+   "rule": "exclude policy_probability<1 (fit q40)",
+   "fit": {
+    "n": 2520,
+    "excluded": 358,
+    "kept": 2162,
+    "base_mean": -9.314,
+    "kept_mean": -9.579,
+    "kept_minus_base": -0.265,
+    "removed_sum_per_orig_trade": 1.096
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 0,
+    "kept": 1671,
+    "base_mean": -8.011,
+    "kept_mean": -8.011,
+    "kept_minus_base": 0.0,
+    "removed_sum_per_orig_trade": 0.0
+   }
+  },
+  {
+   "rule": "exclude pgross<1.039 (fit q20)",
+   "fit": {
+    "n": 2520,
+    "excluded": 503,
+    "kept": 2017,
+    "base_mean": -9.314,
+    "kept_mean": -9.208,
+    "kept_minus_base": 0.106,
+    "removed_sum_per_orig_trade": 1.944
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 268,
+    "kept": 1403,
+    "base_mean": -8.011,
+    "kept_mean": -7.878,
+    "kept_minus_base": 0.134,
+    "removed_sum_per_orig_trade": 1.397
+   }
+  },
+  {
+   "rule": "exclude pgross<2.093 (fit q40)",
+   "fit": {
+    "n": 2520,
+    "excluded": 1007,
+    "kept": 1513,
+    "base_mean": -9.314,
+    "kept_mean": -9.337,
+    "kept_minus_base": -0.023,
+    "removed_sum_per_orig_trade": 3.708
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 591,
+    "kept": 1080,
+    "base_mean": -8.011,
+    "kept_mean": -7.664,
+    "kept_minus_base": 0.348,
+    "removed_sum_per_orig_trade": 3.058
+   }
+  },
+  {
+   "rule": "exclude pred_reserve<13.51 (fit q20)",
+   "fit": {
+    "n": 2520,
+    "excluded": 503,
+    "kept": 2017,
+    "base_mean": -9.314,
+    "kept_mean": -9.604,
+    "kept_minus_base": -0.29,
+    "removed_sum_per_orig_trade": 1.627
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 54,
+    "kept": 1617,
+    "base_mean": -8.011,
+    "kept_mean": -8.098,
+    "kept_minus_base": -0.086,
+    "removed_sum_per_orig_trade": 0.175
+   }
+  },
+  {
+   "rule": "exclude pred_reserve<13.56 (fit q40)",
+   "fit": {
+    "n": 2520,
+    "excluded": 1007,
+    "kept": 1513,
+    "base_mean": -9.314,
+    "kept_mean": -9.849,
+    "kept_minus_base": -0.535,
+    "removed_sum_per_orig_trade": 3.401
+   },
+   "validate_descriptive": {
+    "n": 1671,
+    "excluded": 359,
+    "kept": 1312,
+    "base_mean": -8.011,
+    "kept_mean": -8.512,
+    "kept_minus_base": -0.501,
+    "removed_sum_per_orig_trade": 1.328
+   }
+  }
+ ],
+ "selected_on_fit": {
+  "rule": "exclude side=BUY",
+  "fit": {
+   "n": 2520,
+   "excluded": 1068,
+   "kept": 1452,
+   "base_mean": -9.314,
+   "kept_mean": -8.451,
+   "kept_minus_base": 0.863,
+   "removed_sum_per_orig_trade": 4.445
+  },
+  "validate": {
+   "n": 1671,
+   "excluded": 795,
+   "kept": 876,
+   "base_mean": -8.011,
+   "kept_mean": -7.275,
+   "kept_minus_base": 0.736,
+   "removed_sum_per_orig_trade": 4.197
+  },
+  "validate_boot": {
+   "kept_minus_base_ci95": [
+    -0.402,
+    1.692
+   ],
+   "kept_mean_ci95": [
+    -9.632,
+    -5.432
+   ],
+   "days": 8
+  }
+ },
+ "policy_action_n_mean": {
+  "fit": {
+   "WARMUP": [
+    20,
+    -6.52
+   ],
+   "CONTROL": [
+    2064,
+    -9.48
+   ],
+   "ADAPTIVE": [
+    358,
+    -7.71
+   ],
+   "PROBE": [
+    78,
+    -13.03
+   ]
+  },
+  "validate": {
+   "CONTROL": [
+    1671,
+    -8.01
+   ]
+  }
+ }
+}

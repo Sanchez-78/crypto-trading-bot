@@ -1,0 +1,123 @@
+{
+ "start": 1795441124.188168,
+ "shadow_tables": [
+  "shadow_excursion_observations",
+  "shadow_path_1s",
+  "shadow_first_crossing",
+  "shadow_strategy_predictions"
+ ],
+ "shadow_obs_by_source": [
+  {
+   "source": "dev_fade_shadow",
+   "n": 208613,
+   "min_ts_ms": 1784400018689,
+   "max_ts_ms": 1784786123906,
+   "horizon_ms": 300000,
+   "ok": 208594,
+   "observe_side": 0
+  },
+  {
+   "source": "stonkfly_frozen_paired_v1",
+   "n": 10629,
+   "min_ts_ms": 1791872491288,
+   "max_ts_ms": 1796043030532,
+   "horizon_ms": 600000,
+   "ok": 9996,
+   "observe_side": 10629
+  },
+  {
+   "source": "stonkfly_frozen_v1",
+   "n": 1212,
+   "min_ts_ms": 1790936056069,
+   "max_ts_ms": 1791872323188,
+   "horizon_ms": 600000,
+   "ok": 1179,
+   "observe_side": 1212
+  },
+  {
+   "source": "stonkfly_plastic_paired_v1",
+   "n": 10629,
+   "min_ts_ms": 1791872491288,
+   "max_ts_ms": 1796043030532,
+   "horizon_ms": 600000,
+   "ok": 9835,
+   "observe_side": 10629
+  }
+ ],
+ "shadow_path_rowid_max": 73634775,
+ "predictions_by_strategy": [
+  {
+   "strategy": "stonkfly_frozen_paired_v1",
+   "n": 11707,
+   "min_ms": 1791872487823,
+   "max_ms": 1796044105518
+  },
+  {
+   "strategy": "stonkfly_frozen_v1",
+   "n": 1220,
+   "min_ms": 1790936054806,
+   "max_ms": 1791872321941
+  },
+  {
+   "strategy": "stonkfly_plastic_paired_v1",
+   "n": 11707,
+   "min_ms": 1791872487823,
+   "max_ms": 1796044105518
+  }
+ ],
+ "shadow_obs_in_epoch": 0,
+ "closed_trades_columns": [
+  "id",
+  "trade_id",
+  "symbol",
+  "entry_ts",
+  "exit_ts",
+  "entry_price",
+  "exit_price",
+  "pnl_usd",
+  "pnl_pct",
+  "win",
+  "exit_reason",
+  "regime",
+  "mfe",
+  "mae",
+  "created_at",
+  "synced_to_firebase",
+  "side",
+  "outcome",
+  "metrics_contract_version",
+  "mfe_gross_pct",
+  "mae_gross_pct",
+  "mfe_gross_bps",
+  "mae_gross_bps",
+  "time_to_mfe_ms",
+  "time_to_mae_ms",
+  "excursion_policy_version",
+  "source",
+  "tp_sl_profile",
+  "bucket",
+  "training_bucket",
+  "explore_bucket",
+  "paper_source",
+  "learning_source",
+  "readiness_eligible",
+  "real_readiness_eligible",
+  "paper_learning_only",
+  "learning_shadow_only",
+  "tags_json",
+  "predicted_gross_move_bps",
+  "predicted_net_edge_bps"
+ ],
+ "other_tables_cache": [
+  "closed_trades",
+  "learning_metrics",
+  "auditor_state_cache",
+  "model_weights_cache",
+  "calibration_state"
+ ],
+ "epoch_trades": 2095,
+ "paired_within_s": 5.0,
+ "paired": 0,
+ "paired_quality": {},
+ "paired_horizon_covers_hold": 0
+}
