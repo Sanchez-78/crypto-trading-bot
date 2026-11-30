@@ -41,6 +41,7 @@ echo "$*" >> "$S/calls"
 pop() {{ if [[ -s "$1" ]]; then head -n1 "$1"; [[ $(wc -l < "$1") -gt 1 ]] && sed -i 1d "$1"; else echo "$2"; fi; }}
 case "$1" in
   show) if [[ "$*" == *MainPID*cryptomaster.service* ]]; then echo 4242; elif [[ "$*" == *ExecMainStartTimestamp*cryptomaster-micro-recorder* ]]; then
+          [[ -f "$S/show_fails" ]] && exit 1                # transient systemctl failure (set by sleep, cleared by du)
           echo "ActiveState=$(cat "$S/active")"; echo "MainPID=$(pop "$S/micro_pids" 555)"
           echo "ExecMainStartTimestamp=$(pop "$S/micro_starts" "Thu 2026-11-26 13:00:00.000000 UTC")"
         elif [[ "$*" == *MainPID*--value*tick-recorder* ]]; then
@@ -79,10 +80,12 @@ exit 0''')
     stub(bin_, "du", f'''S="{state.as_posix()}"
 [[ -f "$S/du_sets_starts" ]] && cp "$S/du_sets_starts" "$S/micro_starts"
 [[ -f "$S/du_sets_active" ]] && cp "$S/du_sets_active" "$S/active"
+rm -f "$S/show_fails"
 echo "35M	${{@: -1}}"''')
     # sleep = time passes: if asked, the recorder appends one gzip member (file + text in state/grow_*)
     stub(bin_, "sleep", f'''G="{state.as_posix()}/grow_file"
 if [[ -f "$G" ]]; then gzip -c < "{state.as_posix()}/grow_text" >> "$(cat "$G")"; fi
+[[ -f "{state.as_posix()}/sleep_sets_show_fails" ]] && touch "{state.as_posix()}/show_fails"
 exit 0''')
     meminfo = tmp_path / "meminfo"
     meminfo.write_text("MemAvailable:    2000000 kB\n")
@@ -502,6 +505,8 @@ def verify_env(env, unit_mtime: float, scenario="ok"):
         (env["state"] / "du_sets_starts").write_text(systemd_ts(exec_start + 90) + "\n")
     if scenario == "stopped_during_du":
         (env["state"] / "du_sets_active").write_text("inactive")
+    if scenario == "identity_unreadable_after_wait":   # caught only by the check right after the wait
+        (env["state"] / "sleep_sets_show_fails").write_text("1")
     if scenario == "midnight":                         # the run's next flush opens the next day's file
         (env["state"] / "grow_file").write_text((data / "book" / "2026-11-28.csv.gz").as_posix())
         (env["state"] / "grow_text").write_text(f"ts_s,symbol\n{START_S + 86400},BTCUSDT\n")
@@ -520,7 +525,8 @@ def verify_env(env, unit_mtime: float, scenario="ok"):
     ("instance_changed_during_read", "recorder instance changed during verify"),
     ("start_changed_same_pid", "recorder instance changed during verify"),
     ("restart_during_du", "recorder instance changed during verify"),       # caught only by the FINAL check
-    ("stopped_during_du", "recorder instance changed during verify")])
+    ("stopped_during_du", "recorder instance changed during verify"),
+    ("identity_unreadable_after_wait", "recorder instance changed during verify")])
 def test_verify_requires_data_of_the_current_run(env, case, expected):
     verify_env(env, time.time() - 600, scenario=case)
     r = run(env, "verify")

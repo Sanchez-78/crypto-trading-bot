@@ -665,3 +665,16 @@ shody s fallbacky, žádný test chování.
     Kontrola po čekání zůstává, aby se selhalo dřív.
 - `tests/test_deploy_micro_recorder_script.py` sha `4a4514c5dec7a524d05e31e7c9cf02f2c16e60c63e4656b1d764d88b68c38015`.
 - Server (dočasný adresář, `nobody`, smazán) **78 passed**.
+
+### Rev. 8 po re-review R8g (Codex CHANGES_REQUIRED, `_workspace/2026-11-30_codex_rereview_micro_recorder_r8g.md`)
+
+Codex správně ukázal, že `verify_no_recheck_after_wait` **není ekvivalentní**. Když `systemctl show` po
+čekání dočasně selže a služba je dál stejná, HEAD skončí chybou, ale mutace by vydala `VERIFY_OK`.
+
+- Nový případ `identity_unreadable_after_wait`: stub `sleep` zapne selhání dotazu na identitu, stub `du` ho
+  zruší a kniha roste. Na HEAD skončí odmítnutím bez `VERIFY_OK` a zachytí tuto mutaci. Selhání je vázané na
+  fázi (čekání → `du`), ne na číslo volání.
+- Skripty jsou beze změny (deploy `be423619…`, fallbacky `ed10bcad…`/`c31a1e9b…`, sběrač `2c899fec…`).
+  `tests/test_deploy_micro_recorder_script.py` sha `2b64dc9f3a5d92ecd02597b1a0fd85e8abc33fd961d566ac425d93a198cc761d`.
+- **Úplný výpis serverového běhu** (hashe, 79 passed, všech 31 mutací s názvem testu, který je zachytil, úklid):
+  `_workspace/2026-11-30_micro_recorder_r8_mutation_run.txt`. **31/31 zabito, žádná nepřežila.**
