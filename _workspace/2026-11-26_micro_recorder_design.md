@@ -553,3 +553,40 @@ V postupu platí nové hashe: sběrač `2c899fec…`, skript `75771356…` a fal
 (symlinky), `PROTECTED_SAME`. **Mutace 23/23 zabity**: předchozích 18 bez roury `grep -q` + symlink v nové
 sadě, vypnuté hledání v journalu, nehledání `Traceback`, `verify` ignoruje pid, `verify` ignoruje přírůstek od
 startu, čítač bez zámku.
+
+### Rev. 8 po re-review R8d (Codex CHANGES_REQUIRED, `_workspace/2026-11-30_codex_rereview_micro_recorder_r8d.md`)
+
+**Oprava `verify`: data se váží na konkrétní spuštění služby, ne jen na číslo PID** (to se může znovu přidělit):
+- `run_identity()` = `MainPID` + `ExecMainStartTimestamp` z `systemctl show --timestamp=us+utc` (v `LC_ALL=C`,
+  přesnost µs, např. `Fri 2026-11-27 13:51:53.126890 UTC`).
+- Python vezme **nejnovější** značku `start` vůbec (od nejnovějšího dne, v něm nejvyšší `ts_ms`). Ta musí mít
+  `pid=<MainPID>` a `ts_ms ≥ systemd start` (v ms). Novější značka jiného procesu i starší značka téhož PID
+  vedou k odmítnutí.
+- Přírůstek knihy od této značky (beze změny).
+- **Těsně před `VERIFY_OK`** se znovu ověří `is-active` a stejná identita. Změna instance během čtení =
+  `die`.
+- Ověřeno na živých datech (jen čtení, 2026-11-30): identita `2041483 2026-11-27 13:51:53.126890`, značka
+  `1795787513555` (0,43 s po startu podle systemd), `since_start` 190 765, RSS kontroly 15 MB, 1,2 s.
+- Regrese: OK; start jiného PID; novější start jiného PID (Codexův případ znovu přiděleného PID); značka
+  téhož PID starší než start podle systemd; žádná kniha od startu; změna instance během čtení (stub vrátí
+  při druhém dotazu jiný PID). Žádný z těchto případů nesmí vypsat `VERIFY_OK`.
+
+**Soubory:**
+
+| Soubor | SHA-256 |
+|---|---|
+| `scripts/research/micro_recorder.py` = release kopie (beze změny od R8c) | `2c899fec29461f50285ac041e29b57d10293456e0a83f04333e9f8c9a96923ea` |
+| `deploy_micro_recorder.sh` | `0471f41749ec54929947e25b097f6a81edfb6c64f69e690110d2fa11bc2ec82e` |
+| `rev6_fallback/deploy_micro_recorder.sh` | `1a0d0d1461d4fd6d38e9a6661e18cbf988dfc1b43e2a9ffe3df9c1e3af57e153` |
+| `rev5_fallback/deploy_micro_recorder.sh` | `d4798d9fc60bfba6460fbf0825ea2bbda203211f95298e1b7e4a4cc6ab09023e` |
+| `tests/test_micro_recorder.py` (beze změny) | `0bc3f19431dd5ea356e8f9d29434e2f7b50c047edbd1dd0e0d5ad62ee62e850b` |
+| `tests/test_deploy_micro_recorder_script.py` | `087e56fc7295b9bc9a9b6313306afd6ff01be3d7682e99f970afe867cc2a1ef0` |
+
+V postupu platí: sběrač `2c899fec…`, skript `0471f417…`, fallback skript `1a0d0d14…`.
+
+**Testy:** server (dočasný adresář, `nobody`, smazán) **74 passed**. **Mutace 26/26 zabity**: předchozích 23
++ ignorovaný start podle systemd, první místo nejnovější značky, chybějící závěrečná kontrola identity
+(mutace „ignoruje pid“ je přepsaná na novou podmínku).
+
+**K postupu (R8d bod 3):** čas zastavení rev. 6 = okamžik `disable --now` uvnitř fallback `rollback`, ne pozdější
+výpis `ROLLBACK_OK`. Zapíše se čas těsně před spuštěním `rollback` a poslední řádek knihy rev. 6.

@@ -312,27 +312,40 @@ install() {
   echo "INSTALL_OK"
 }
 
+run_identity() {  # "<MainPID> <YYYY-MM-DD> <HH:MM:SS.ffffff>" = this exact start of the service (pids get reused)
+  local pid st
+  pid="$(systemctl show -p MainPID --value "$UNIT")"
+  st="$(LC_ALL=C systemctl show -p ExecMainStartTimestamp --value --timestamp=us+utc "$UNIT")"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  [[ "$st" =~ ^[A-Za-z]{3}\ ([0-9]{4}-[0-9]{2}-[0-9]{2})\ ([0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6})\ UTC$ ]] || return 1
+  echo "$pid ${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+}
+
 verify() {
-  local bot; bot="$(bot_pid)"
+  local bot ident; bot="$(bot_pid)"
   checks "$bot"
   ls "$DATA"/book/*.csv.gz >/dev/null 2>&1 || die "no book file"
-  local rpid
-  rpid="$(systemctl show -p MainPID --value "$UNIT")"
-  [[ "$rpid" =~ ^[1-9][0-9]*$ ]] || die "$UNIT has no valid MainPID ($rpid)"
-  # the CURRENT run must have written: its start marker and book rows after it (older files prove nothing);
-  # streamed row by row: a full day of book rows as dicts would need ~0.8 GB outside the service's memory limit
-  "$PY" -I -B - "$DATA" "$rpid" <<'EOF' || die "data of the running recorder not found or not readable"
-import csv, gzip, sys, pathlib
-base, pid = pathlib.Path(sys.argv[1]), sys.argv[2]
-start_ms = None
+  ident="$(run_identity)" || die "cannot identify the running $UNIT (MainPID / ExecMainStartTimestamp)"
+  # the CURRENT run must have written: the NEWEST start marker is its own (pid + not older than the systemd
+  # start) and book rows follow it; streamed row by row (a day of rows as dicts would need ~0.8 GB)
+  # shellcheck disable=SC2086  # ident is three words on purpose
+  "$PY" -I -B - "$DATA" $ident <<'EOF' || die "data of the running recorder not found or not readable"
+import calendar, csv, gzip, sys, pathlib, time
+base, pid, day, clock = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+hms, frac = clock.split(".")
+exec_ms = calendar.timegm(time.strptime(f"{day} {hms}", "%Y-%m-%d %H:%M:%S")) * 1000 + int(frac) // 1000
+newest = None                                                          # (ts_ms, detail) of the newest start
 for path in sorted((base / "gaps").glob("*.csv.gz"), reverse=True):   # newest day first
     with gzip.open(path, "rt") as fh:
         for row in csv.DictReader(fh):
-            if row["kind"] == "start" and row["detail"] == f"pid={pid}":
-                start_ms = int(row["ts_ms"])
-    if start_ms is not None:
+            if row["kind"] == "start" and (newest is None or int(row["ts_ms"]) >= newest[0]):
+                newest = (int(row["ts_ms"]), row["detail"])
+    if newest is not None:
         break
-assert start_ms is not None, f"no start marker for the running recorder pid {pid}"
+assert newest is not None, "no start marker at all"
+assert newest[1] == f"pid={pid}" and newest[0] >= exec_ms, \
+    f"newest start marker {newest} is not this run (pid {pid}, systemd start {exec_ms} ms)"
+start_ms = newest[0]
 book = sorted((base / "book").glob("*.csv.gz"))[-1]
 rows = since_start = 0
 with gzip.open(book, "rt") as fh:
@@ -342,6 +355,8 @@ with gzip.open(book, "rt") as fh:
 print("start_ms", start_ms, "pid", pid, "book", book.name, "rows", rows, "since_start", since_start)
 assert since_start > 0, "no book rows since this run started"
 EOF
+  # the evidence belongs to the instance that is still running right now
+  [[ "$(systemctl is-active "$UNIT" || true)" == active && "$(run_identity || true)" == "$ident" ]]     || die "recorder instance changed during verify (was: $ident)"
   du -sh "$DATA/"      # trailing slash: follow the systemd StateDirectory link
   echo "VERIFY_OK"
 }

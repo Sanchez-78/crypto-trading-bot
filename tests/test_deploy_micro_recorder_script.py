@@ -37,7 +37,10 @@ def env(tmp_path):
 S="{state.as_posix()}"
 echo "$*" >> "$S/calls"
 case "$1" in
-  show) if [[ "$*" == *MainPID*cryptomaster.service* ]]; then echo 4242; elif [[ "$*" == *MainPID*--value*cryptomaster-micro-recorder* ]]; then echo 555; elif [[ "$*" == *MainPID*--value*tick-recorder* ]]; then
+  show) if [[ "$*" == *MainPID*cryptomaster.service* ]]; then echo 4242; elif [[ "$*" == *MainPID*--value*cryptomaster-micro-recorder* ]]; then
+          if [[ -s "$S/micro_pids" ]]; then head -n1 "$S/micro_pids"; [[ $(wc -l < "$S/micro_pids") -gt 1 ]] && sed -i 1d "$S/micro_pids"; else echo 555; fi
+        elif [[ "$*" == *ExecMainStartTimestamp*cryptomaster-micro-recorder* ]]; then
+          cat "$S/micro_start" 2>/dev/null || echo "Thu 2026-11-26 13:00:00.000000 UTC"; elif [[ "$*" == *MainPID*--value*tick-recorder* ]]; then
           if [[ -s "$S/tick_pids" ]]; then head -n1 "$S/tick_pids"; sed -i 1d "$S/tick_pids"; else echo 77; fi; elif [[ "$*" == *MemoryCurrent* ]]; then cat "$S/mem" 2>/dev/null || echo 1000; else echo "MainPID=77"; fi ;;
   is-active) cat "$S/active"; [[ "$(cat "$S/active")" == active ]] ;;
   enable) [[ -f "$S/enable_fails" ]] && exit 1
@@ -441,9 +444,17 @@ def test_full_upgrade_and_return_path_with_the_fallback_release(env):
     assert app.read_bytes() == PREV_BYTES
 
 
-def verify_env(env, unit_mtime: float, start_pid=555, book_after_start=True):
+START_S = 1_795_700_000          # 2026-11-26 13:33:20 UTC: start marker of the running instance
+
+
+def systemd_ts(t: float) -> str:
+    return time.strftime("%a %Y-%m-%d %H:%M:%S", time.gmtime(int(t))) + f".{round((t % 1) * 1e6):06d} UTC"
+
+
+def verify_env(env, unit_mtime: float, scenario="ok"):
     """An installed release with readable data, the unit file placed at a known (fractional) time.
-    The running pid (stub: 555) started on the previous day's gaps file; book rows straddle that start."""
+    Running instance (stub MainPID 555) started 0.4 s before its start marker, on the previous day's gaps file;
+    the newer day has no start marker; book rows straddle the start."""
     import gzip as gz
     (env["tmp"] / "app").mkdir(exist_ok=True)
     shutil.copy(env["rel"] / "micro_recorder.py", env["tmp"] / "app" / "micro_recorder.py")
@@ -452,27 +463,40 @@ def verify_env(env, unit_mtime: float, start_pid=555, book_after_start=True):
     os.utime(unit, ns=(int(unit_mtime * 1e9), int(unit_mtime * 1e9)))
     data = Path(env["env"]["DATA_DIR"])
     (data / "book").mkdir(exist_ok=True)
-    start_s = 1_795_700_000
+    exec_start = START_S + 7200 if scenario == "reused_pid_without_new_data" else START_S - 0.4
+    (env["state"] / "micro_start").write_text(systemd_ts(exec_start) + "\n")
+    own_pid = 111 if scenario == "start_of_another_pid" else 555
+    book = [START_S - 5] + ([] if scenario == "no_book_since_start" else [START_S + 5])
+    newer = ""
+    if scenario == "newer_start_of_another_pid":       # pid 555 ran before; a newer instance (777) wrote after it
+        newer = f"{(START_S + 3600) * 1000},start,pid=777\n"
+        book.append(START_S + 3605)
     with gz.open(data / "book" / "2026-11-27.csv.gz", "wt") as fh:
-        fh.write(f"ts_s,symbol\n{start_s - 5},BTCUSDT\n" + (f"{start_s + 5},BTCUSDT\n" if book_after_start else ""))
+        fh.write("ts_s,symbol\n" + "".join(f"{t},BTCUSDT\n" for t in book))
     (data / "gaps" / "2026-11-26.csv.gz").unlink()
     with gz.open(data / "gaps" / "2026-11-26.csv.gz", "wt") as fh:
-        fh.write(f"ts_ms,kind,detail\n{(start_s - 900) * 1000},start,pid=111\n{start_s * 1000},start,pid={start_pid}\n")
-    with gz.open(data / "gaps" / "2026-11-27.csv.gz", "wt") as fh:      # newer day without a start marker
-        fh.write(f"ts_ms,kind,detail\n{(start_s + 60) * 1000},msgs_hour,\"{{\"\"market\"\": 3, \"\"public\"\": 7}}\"\n")
+        fh.write(f"ts_ms,kind,detail\n{(START_S - 900) * 1000},start,pid=111\n{START_S * 1000},start,pid={own_pid}\n")
+    with gz.open(data / "gaps" / "2026-11-27.csv.gz", "wt") as fh:
+        fh.write(f"ts_ms,kind,detail\n{(START_S + 60) * 1000},msgs_hour,\"{{\"\"market\"\": 3, \"\"public\"\": 7}}\"\n"
+                 + newer)
+    if scenario == "instance_changed_during_read":
+        (env["state"] / "micro_pids").write_text("555\n556\n")
 
 
-@pytest.mark.parametrize("case,expected", [("ok", None),
-                                           ("no_start_for_running_pid", "no start marker for the running recorder pid 555"),
-                                           ("no_book_since_start", "no book rows since this run started")])
+@pytest.mark.parametrize("case,expected", [
+    ("ok", None),
+    ("start_of_another_pid", "is not this run"),
+    ("newer_start_of_another_pid", "is not this run"),        # pid 555 reused after another instance ran
+    ("reused_pid_without_new_data", "is not this run"),       # marker of pid 555 older than this systemd start
+    ("no_book_since_start", "no book rows since this run started"),
+    ("instance_changed_during_read", "recorder instance changed during verify")])
 def test_verify_requires_data_of_the_current_run(env, case, expected):
-    verify_env(env, time.time() - 600, start_pid=111 if case == "no_start_for_running_pid" else 555,
-               book_after_start=case != "no_book_since_start")
+    verify_env(env, time.time() - 600, scenario=case)
     r = run(env, "verify")
     if expected is None:
         assert r.returncode == 0 and "VERIFY_OK" in r.stdout and "since_start 1" in r.stdout, r.stderr
     else:
-        assert r.returncode != 0 and expected in r.stderr and "data of the running recorder" in r.stderr
+        assert r.returncode != 0 and expected in r.stderr and "VERIFY_OK" not in r.stdout, r.stderr
 
 
 def test_new_release_file_linked_to_the_installed_unit_is_refused(env):

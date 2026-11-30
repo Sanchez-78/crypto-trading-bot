@@ -1,0 +1,33 @@
+CHANGES_REQUIRED
+
+Re-review R8D commitu `1396859434267a2068e312c8d292924f22462e2b`. Opravy čítače, kontrol nové sady a hledání v journalu vyhovují. **Nasazení rev. 8 blokuje falešně úspěšné `verify`.** Ověřovací blok z `HEAD` v paměťové zkoušce přijal historickou knihu, přestože aktuální proces ještě nezapsal vlastní `start` ani řádek knihy.
+
+### 1. Blokující nález — `verify` může potvrdit jiný běh
+
+`verify` načte `MainPID` jednou. Potom prochází `gaps` od nejnovějšího dne a přijme první den, v němž najde `start` se shodným číslem PID. Přitom přeskočí i novější `start` jiného procesu. Při opětovném přidělení PID tak může použít značku z předchozího běhu. [Načtení PID a výběr značky](/C:/Projects/CryptoMaster_srv/_workspace/micro_recorder_release/deploy_micro_recorder.sh:319)
+
+V paměťové zkoušce měl předchozí den `start pid=555`. Po půlnoci následoval `start pid=777` a řádek knihy tohoto běhu. Pro novou instanci s opětovně přiděleným PID `555`, dosud bez vlastních dat na disku, vrátil Python blok z `HEAD` **`since_start 1` a úspěch**. Druhá mezera vzniká při restartu během čtení denního CSV. Skript před `VERIFY_OK` znovu neověří, zda stále běží kontrolovaná instance. Tento druhý nález vyplývá ze čtení kódu. [Vyhodnocení knihy a výpis `VERIFY_OK`](/C:/Projects/CryptoMaster_srv/_workspace/micro_recorder_release/deploy_micro_recorder.sh:336)
+
+**Požadovaná oprava:** svázat značku s aktuálním spuštěním služby, například pomocí `MainPID` a času spuštění hlavního procesu podle systemd se zohledněním milisekundové přesnosti značky. Novější značka jiného procesu musí vést k odmítnutí. Těsně před `VERIFY_OK` znovu ověřit aktivní stav a identitu stejného spuštění. Doplnit dvě regrese: znovu přidělený PID bez nových dat a změnu instance během čtení. Obě musí skončit bez `VERIFY_OK`. Dnešní stub vrací pro sběrač vždy PID `555`. [Stub `systemctl`](/C:/Projects/CryptoMaster_srv/tests/test_deploy_micro_recorder_script.py:40) · [Dosavadní případy `verify`](/C:/Projects/CryptoMaster_srv/tests/test_deploy_micro_recorder_script.py:465)
+
+**Volba denních souborů je správná.** Start může ležet před půlnocí, takže procházení `gaps` zpět má smysl. Pro otázku „existuje alespoň jeden řádek knihy od ověřeného startu?“ stačí nejnovější neprázdný denní soubor vytvořený sběračem. Název `YYYY-MM-DD` vychází přímo z UTC času řádku. `since_start` proto vyjadřuje počet v tomto souboru. Pro 24hodinové pokrytí se podle postupu čtou všechny dotčené dny. Streamované čtení obou druhů CSV vyhovuje. [Rozdělení řádků podle dne](/C:/Projects/CryptoMaster_srv/scripts/research/micro_recorder.py:199) · [Postup pro 24hodinové okno](/C:/Projects/CryptoMaster_srv/_workspace/2026-11-26_micro_recorder_design.md:495)
+
+### 2. Uzavřené nálezy R8C
+
+| Oblast | Výsledek nezávislé kontroly |
+|---|---|
+| `MessageCounts` | `add()` i výměnu slovníku v `take()` chrání stejný zámek. Souběhový test s 200 000 přírůstky prošel. V izolovaném průchodu skutečnou smyčkou zapisovače jsem ověřil pořadí `log` → `msgs_hour` → `flush` a dostupnost zámku při logování i vytvoření značky. [Čítač](/C:/Projects/CryptoMaster_srv/scripts/research/micro_recorder.py:270) · [Zapisovač](/C:/Projects/CryptoMaster_srv/scripts/research/micro_recorder.py:326) |
+| Nová release sada | `release_checks()` kontroluje sběrač, unit i deploy skript jako běžné soubory na cestách bez symlinků. Volá se v `upgrade-check` před odstavením rev. 6 i v `preflight`. Regrese pokrývá odkaz z nové sady na instalovanou unit. [Kontrola souborů](/C:/Projects/CryptoMaster_srv/_workspace/micro_recorder_release/deploy_micro_recorder.sh:120) · [Regresní test](/C:/Projects/CryptoMaster_srv/tests/test_deploy_micro_recorder_script.py:478) |
+| Journal | Selhání `journalctl` ukončí kontrolu. Bash hledá `Traceback` a `write failed` přímo v zachyceném textu. Při pozdějším `verify` má čistý výsledek dosah jen do uchované části journalu, na serveru přibližně čtyři minuty. [Kontrola journalu](/C:/Projects/CryptoMaster_srv/_workspace/micro_recorder_release/deploy_micro_recorder.sh:235) · [Provozní retence](/C:/Projects/CryptoMaster_srv/docs/OPERATING_STATE.md:177) |
+
+### 3. Výzkumná pravidla a postup upgradu
+
+Pravidla vyhovují. Výpočet mezer ignoruje `msgs_hour`, chybějící souhrn znamená chybějící důkaz a `liq_sampled` se přiřazuje k intervalům konkrétního běhu. Dokument zohledňuje absenci souhrnů v rev. 6, deduplikaci podle `(symbol, ts_s)` a možnost ztráty čekajících souhrnů při restartu za nízkého místa na disku. [Pravidla pro výzkum](/C:/Projects/CryptoMaster_srv/_workspace/2026-11-26_micro_recorder_design.md:523)
+
+Po každém rollbacku postup požaduje kontrolu `WARN`, stavu služby a obou cílových cest. Při nesouladu se zastaví. Pro výpočet odstávky je potřeba rozlišit okamžik zastavení rev. 6 a pozdější výpis `ROLLBACK_OK`, který následuje až po úklidu a `daemon-reload`. Začátek 24hodinového okna rev. 8 je správně určen značkou `start` nové instance. [Doplněk postupu](/C:/Projects/CryptoMaster_srv/_workspace/2026-11-26_micro_recorder_design.md:532) · [Pořadí kroků rollbacku](/C:/Projects/CryptoMaster_srv/_workspace/micro_recorder_release/deploy_micro_recorder.sh:268)
+
+### 4. Rozsah ověření
+
+- **Nezávisle ověřeno:** všech osm kontrolovaných souborů souhlasí s předepsanými SHA-256 i s bajty v `HEAD`. Oba fallback skripty se od hlavního liší pouze hodnotou `SCRIPT_SHA`. Kontrola gramatiky Pythonu 3.12 prošla. Přímým voláním prošlo osm testovacích případů bez zápisu. Porovnání chráněných souborů před a po zkouškách vrátilo `PROTECTED_SAME`. [Tabulka hashů](/C:/Projects/CryptoMaster_srv/_workspace/2026-11-26_micro_recorder_design.md:539)
+- **Převzato ze záznamu implementátora:** server **71 passed**, lokálně **61 passed / 10 skipped**, mutace **23/23 zachyceny**. Úplné sady a mutace mají v tomto auditu stav `NOT_RUN`, protože vytvářejí dočasné soubory. Lokální `bash -n` se nedostal k parsování skriptu, protože Git Bash při startu selhal na `CreateFileMapping` s chybou 5. [Záznam testů a mutací](/C:/Projects/CryptoMaster_srv/_workspace/2026-11-26_micro_recorder_design.md:552)
+- **Provozní podklad rev. 6:** zpětná kontrola prvních 24 hodin uvádí 86 308 až 86 399 unikátních sekund knihy z 86 400 podle symbolu, 4 082 vzorkovaných likvidací, žádný zaznamenaný `disconnect`, `NRestarts=0` a RSS 30 MB. Jde o údaje z `OPERATING_STATE.md`. [Výsledek 24hodinové kontroly rev. 6](/C:/Projects/CryptoMaster_srv/docs/OPERATING_STATE.md:162)
