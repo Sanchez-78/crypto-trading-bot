@@ -159,6 +159,21 @@ generátory dál určují, co vstoupí.
     přes `rev5_fallback/deploy_micro_recorder.sh` (`5832d085…`) v `/root/micro-recorder-20261126/`.
   - **Další:** verify 24 h 2026-11-28 ~14:00 UTC: `liq_sampled`, gaps, kniha po symbolech. Rev. 8 (počty
     zpráv do `gaps` jako `msgs_hour`, `upgrade-check`, fallback sada) je u Codexu na review, viz návrh sběrače.
+- **Verify 24 h rev. 6 (provedeno se zpožděním 2026-11-30 06:57 UTC):** okno 2026-11-27 13:51:53 →
+  2026-11-28 13:51:53 UTC. Čtení bylo streamované, peak RSS kontroly 63 MB. Původní `verify` se kvůli
+  načítání celého souboru do paměti nepoužil.
+  - **Kniha:** 86 398–86 399 unikátních sekund z 86 400 u ADA/BTC/ETH/SOL/XRP, BNB 86 386, DOT 86 308.
+    Nejdelší mezera 1–2 s. **Duplicitní sekundy 19–26 na symbol za den**, takže výzkum musí deduplikovat
+    podle (`symbol`, `ts_s`).
+  - **`liq_sampled`:** 4 082 za 24 h (ETH 1 318, BTC 1 310, SOL 533, XRP 464, BNB 182, ADA 162, DOT 113). Ani
+    jedna hodina s nulou (5–830 za hodinu).
+  - **Gaps:** jen `start pid=2041483`, `connect public`, `connect market`. Žádný `disconnect`, `disk_skip` ani
+    `dropped_rows` až do 2026-11-30.
+  - **Služba k 2026-11-30 06:57 UTC:** NRestarts 0, CPU 1 916 s za 2,7 dne (~0,8 %). Bot má PID 3840326.
+  - **Paměť:** cgroup 100 MB, tedy nad `MemoryHigh` 96 MB. RSS procesu je ale stále 30 MB (VmHWM 30 MB,
+    anon 18 MB). Zbytek je neaktivní mezipaměť souborů (79 MB), kterou kernel uvolňuje (17× `high`,
+    0 OOM). Únik to není.
+  - **Data:** 118 MB za ~4 dny, disk 57 %.
 - **Nález 2026-11-27 (provoz obecně): journal serveru drží jen ~4 minuty.** Je pouze v paměti
   (`RuntimeMaxUse=100M`) a bot do něj zapisuje ~17 300 řádků za minutu (`[BULL_EDGE_DIAG]` a další). Kontroly
   přes `journalctl | grep …` (např. `PAPER_ENTRY`, chyby sběrače) proto vidí jen poslední minuty. Bot ani

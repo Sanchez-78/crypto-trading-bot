@@ -37,7 +37,7 @@ def env(tmp_path):
 S="{state.as_posix()}"
 echo "$*" >> "$S/calls"
 case "$1" in
-  show) if [[ "$*" == *MainPID*cryptomaster.service* ]]; then echo 4242; elif [[ "$*" == *MainPID*--value*tick-recorder* ]]; then
+  show) if [[ "$*" == *MainPID*cryptomaster.service* ]]; then echo 4242; elif [[ "$*" == *MainPID*--value*cryptomaster-micro-recorder* ]]; then echo 555; elif [[ "$*" == *MainPID*--value*tick-recorder* ]]; then
           if [[ -s "$S/tick_pids" ]]; then head -n1 "$S/tick_pids"; sed -i 1d "$S/tick_pids"; else echo 77; fi; elif [[ "$*" == *MemoryCurrent* ]]; then cat "$S/mem" 2>/dev/null || echo 1000; else echo "MainPID=77"; fi ;;
   is-active) cat "$S/active"; [[ "$(cat "$S/active")" == active ]] ;;
   enable) [[ -f "$S/enable_fails" ]] && exit 1
@@ -441,8 +441,9 @@ def test_full_upgrade_and_return_path_with_the_fallback_release(env):
     assert app.read_bytes() == PREV_BYTES
 
 
-def verify_env(env, unit_mtime: float):
-    """An installed release with readable data, the unit file placed at a known (fractional) time."""
+def verify_env(env, unit_mtime: float, start_pid=555, book_after_start=True):
+    """An installed release with readable data, the unit file placed at a known (fractional) time.
+    The running pid (stub: 555) started on the previous day's gaps file; book rows straddle that start."""
     import gzip as gz
     (env["tmp"] / "app").mkdir(exist_ok=True)
     shutil.copy(env["rel"] / "micro_recorder.py", env["tmp"] / "app" / "micro_recorder.py")
@@ -451,11 +452,39 @@ def verify_env(env, unit_mtime: float):
     os.utime(unit, ns=(int(unit_mtime * 1e9), int(unit_mtime * 1e9)))
     data = Path(env["env"]["DATA_DIR"])
     (data / "book").mkdir(exist_ok=True)
+    start_s = 1_795_700_000
     with gz.open(data / "book" / "2026-11-27.csv.gz", "wt") as fh:
-        fh.write("ts_s,symbol\n1,BTCUSDT\n")
+        fh.write(f"ts_s,symbol\n{start_s - 5},BTCUSDT\n" + (f"{start_s + 5},BTCUSDT\n" if book_after_start else ""))
     (data / "gaps" / "2026-11-26.csv.gz").unlink()
-    with gz.open(data / "gaps" / "2026-11-27.csv.gz", "wt") as fh:
-        fh.write("ts_ms,kind,detail\n1,start,pid=1\n")
+    with gz.open(data / "gaps" / "2026-11-26.csv.gz", "wt") as fh:
+        fh.write(f"ts_ms,kind,detail\n{(start_s - 900) * 1000},start,pid=111\n{start_s * 1000},start,pid={start_pid}\n")
+    with gz.open(data / "gaps" / "2026-11-27.csv.gz", "wt") as fh:      # newer day without a start marker
+        fh.write(f"ts_ms,kind,detail\n{(start_s + 60) * 1000},msgs_hour,\"{{\"\"market\"\": 3, \"\"public\"\": 7}}\"\n")
+
+
+@pytest.mark.parametrize("case,expected", [("ok", None),
+                                           ("no_start_for_running_pid", "no start marker for the running recorder pid 555"),
+                                           ("no_book_since_start", "no book rows since this run started")])
+def test_verify_requires_data_of_the_current_run(env, case, expected):
+    verify_env(env, time.time() - 600, start_pid=111 if case == "no_start_for_running_pid" else 555,
+               book_after_start=case != "no_book_since_start")
+    r = run(env, "verify")
+    if expected is None:
+        assert r.returncode == 0 and "VERIFY_OK" in r.stdout and "since_start 1" in r.stdout, r.stderr
+    else:
+        assert r.returncode != 0 and expected in r.stderr and "data of the running recorder" in r.stderr
+
+
+def test_new_release_file_linked_to_the_installed_unit_is_refused(env):
+    installed_previous_revision(env)
+    (env["rel"] / "cryptomaster-micro-recorder.service").unlink()
+    try:   # the previous release's rollback would delete the link target before this release installs
+        os.symlink(env["tmp"] / "units" / "cryptomaster-micro-recorder.service",
+                   env["rel"] / "cryptomaster-micro-recorder.service")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not available on this platform")
+    r = run(env, "upgrade-check")
+    assert r.returncode != 0 and "is not a regular file on a symlink-free path" in r.stderr
 
 
 @pytest.mark.parametrize("case,ok", [("same_second_before", True), ("same_second_after", False),

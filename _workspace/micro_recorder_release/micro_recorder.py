@@ -267,8 +267,26 @@ def stream_urls(symbols=SYMBOLS) -> dict[str, str]:
             "market": WS_MARKET + "/".join(f"{s}@forceOrder" for s in symbols)}
 
 
+class MessageCounts:
+    """Per-connection message counter shared by the receiver threads and the flusher: increment and
+    take-and-reset are atomic, so no message is lost or counted twice at an interval boundary."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._counts: dict[str, int] = {}
+
+    def add(self, name: str) -> None:
+        with self._lock:
+            self._counts[name] = self._counts.get(name, 0) + 1
+
+    def take(self) -> dict[str, int]:
+        with self._lock:
+            snapshot, self._counts = self._counts, {}
+        return snapshot
+
+
 def connection_loop(rec: "Recorder", name: str, url: str, run_once, stop: threading.Event,
-                    counts: dict, clock=time.time, sleep=time.sleep) -> None:
+                    counts: MessageCounts, clock=time.time, sleep=time.sleep) -> None:
     """Reconnect forever: connect/disconnect gap markers carry the connection name; backoff 1..60 s."""
     backoff = 1
     while not stop.is_set():
@@ -276,7 +294,7 @@ def connection_loop(rec: "Recorder", name: str, url: str, run_once, stop: thread
         started = clock()
 
         def on_message(message, _name=name):
-            counts[_name] = counts.get(_name, 0) + 1
+            counts.add(_name)
             rec.dispatch(message)
         run_once(url, on_message)
         rec.gap("disconnect", name)
@@ -284,11 +302,10 @@ def connection_loop(rec: "Recorder", name: str, url: str, run_once, stop: thread
         sleep(backoff)
 
 
-def hourly_stats(rec, counts: dict) -> dict:
+def hourly_stats(rec, counts: MessageCounts) -> dict:
     """Per-connection message counts of the last hour: logged AND kept as a `msgs_hour` row in gaps/,
     because the server's in-memory journal holds only minutes of history (the bot logs ~290 lines/s)."""
-    snapshot = dict(counts)
-    counts.clear()
+    snapshot = counts.take()                    # atomic; logging and the gap row happen outside the lock
     detail = json.dumps({name: snapshot.get(name, 0) for name in ("public", "market")}, sort_keys=True)
     rec.log(f"[MICRO] messages in the last hour: {detail}")
     rec.gap("msgs_hour", detail)
@@ -299,7 +316,7 @@ def run(out: Path) -> int:  # pragma: no cover - network loop, exercised on the 
     import websocket  # websocket-client
     rec = Recorder(out)
     stop = threading.Event()
-    counts: dict[str, int] = {}
+    counts = MessageCounts()
 
     def run_once(url, on_message):
         ws = websocket.WebSocketApp(url, on_message=lambda _ws, m: on_message(m),
@@ -309,6 +326,9 @@ def run(out: Path) -> int:  # pragma: no cover - network loop, exercised on the 
     def flusher():
         last_prune = last_stats = time.time()
         while not stop.wait(FLUSH_SECONDS):
+            if time.time() - last_stats >= STATS_EVERY_S:   # before flush(): the row is written in this pass
+                hourly_stats(rec, counts)
+                last_stats = time.time()
             try:
                 rec.flush()
                 if time.time() - last_prune > 3600:
@@ -317,9 +337,6 @@ def run(out: Path) -> int:  # pragma: no cover - network loop, exercised on the 
             except OSError as exc:
                 rec.log(f"[MICRO] write failed, exiting for a systemd restart: {exc!r}")
                 os._exit(3)
-            if time.time() - last_stats >= STATS_EVERY_S:
-                hourly_stats(rec, counts)
-                last_stats = time.time()
 
     def guarded(name, url):
         try:

@@ -10,7 +10,7 @@
 # Never touches cryptomaster.service, its config, /opt/cryptomaster or the bot's data.
 set -euo pipefail
 
-SCRIPT_SHA="ff52cab59451153bc1f6c5fadb517c5ca7ae4196deac7dce07c291e25b8a499a"
+SCRIPT_SHA="2c899fec29461f50285ac041e29b57d10293456e0a83f04333e9f8c9a96923ea"
 PREV_SCRIPT_SHA="b09b31b1bf6bc73904a0ec702049f477f07e39ffb1d65369b0d6bcce1847d466"   # installed revision upgrade-check expects
 UNIT_SHA="35b35cc039cdb7e1fb007548bfa2f75f4e35f5e366ea419fe2eb20ff9f40d0a8"
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -119,6 +119,11 @@ stop_tick() {
 
 release_checks() {  # read-only: the new release files, the environment and the target paths
   [[ "$SCRIPT_SHA" =~ ^[0-9a-f]{64}$ && "$UNIT_SHA" =~ ^[0-9a-f]{64}$ ]] || die "pins not set"
+  local f
+  # independent copies: a release file linked to an installed file would vanish with that file's rollback
+  for f in "$HERE/micro_recorder.py" "$HERE/$UNIT" "$HERE/deploy_micro_recorder.sh"; do
+    no_symlink_path "$f" && [[ -f "$f" && ! -L "$f" ]] || die "release file $f is not a regular file on a symlink-free path"
+  done
   [[ "$(sha "$HERE/micro_recorder.py")" == "$SCRIPT_SHA" ]] || die "micro_recorder.py != pin"
   [[ "$(sha "$HERE/$UNIT")" == "$UNIT_SHA" ]] || die "$UNIT != pin"
   "$PY" -I -B -c 'import websocket' || die "websocket-client missing for /usr/bin/python3"   # -B: no .pyc
@@ -231,15 +236,13 @@ checks() {  # checks BOT_PID
   # errors of an earlier installation/revision must not fail a later install or a fallback restore
   since="$(date -r "$UNIT_PATH" +%s.%N)"          # nanosecond mtime: no same-second overlap with the old run
   [[ "$since" =~ ^[0-9]+\.[0-9]+$ ]] || die "cannot read install time of $UNIT_PATH"
-  # capture first: `journalctl | grep -q` under pipefail turns a match into SIGPIPE (141) = silently "no error"
-  local journal rc=0
+  # capture first (`journalctl | grep -q` under pipefail turns a match into SIGPIPE = silently "no error"),
+  # then match in bash itself: no pipe, no here-string, no grep exit code to misread
+  local journal
   journal="$(journalctl -u "$UNIT" --since "@$since" --no-pager -o cat)" || die "journalctl failed"
-  grep -qE 'Traceback|write failed' <<<"$journal" || rc=$?
-  case "$rc" in
-    0) die "errors in journal since installation" ;;
-    1) ;;                                             # only "no match" is clean
-    *) die "grep on the journal failed (rc=$rc)" ;;
-  esac
+  if [[ "$journal" == *Traceback* || "$journal" == *"write failed"* ]]; then
+    die "errors in journal since installation"
+  fi
   ls "$DATA"/gaps/*.csv.gz >/dev/null 2>&1 || die "no gaps file written yet"
   [[ "$(bot_pid)" == "$bot" ]] || die "bot PID changed"
   [[ "$(dash_code)" == 200 ]] || die "dashboard not 200"
@@ -313,15 +316,31 @@ verify() {
   local bot; bot="$(bot_pid)"
   checks "$bot"
   ls "$DATA"/book/*.csv.gz >/dev/null 2>&1 || die "no book file"
-  "$PY" -I - "$DATA" <<'EOF' || die "data not readable"
+  local rpid
+  rpid="$(systemctl show -p MainPID --value "$UNIT")"
+  [[ "$rpid" =~ ^[1-9][0-9]*$ ]] || die "$UNIT has no valid MainPID ($rpid)"
+  # the CURRENT run must have written: its start marker and book rows after it (older files prove nothing);
+  # streamed row by row: a full day of book rows as dicts would need ~0.8 GB outside the service's memory limit
+  "$PY" -I -B - "$DATA" "$rpid" <<'EOF' || die "data of the running recorder not found or not readable"
 import csv, gzip, sys, pathlib
-base = pathlib.Path(sys.argv[1])
-for kind in ("book", "gaps"):
-    path = sorted((base / kind).glob("*.csv.gz"))[-1]
+base, pid = pathlib.Path(sys.argv[1]), sys.argv[2]
+start_ms = None
+for path in sorted((base / "gaps").glob("*.csv.gz"), reverse=True):   # newest day first
     with gzip.open(path, "rt") as fh:
-        rows = list(csv.DictReader(fh))
-    print(kind, path.name, "rows", len(rows))
-    assert rows, kind
+        for row in csv.DictReader(fh):
+            if row["kind"] == "start" and row["detail"] == f"pid={pid}":
+                start_ms = int(row["ts_ms"])
+    if start_ms is not None:
+        break
+assert start_ms is not None, f"no start marker for the running recorder pid {pid}"
+book = sorted((base / "book").glob("*.csv.gz"))[-1]
+rows = since_start = 0
+with gzip.open(book, "rt") as fh:
+    for row in csv.DictReader(fh):
+        rows += 1
+        since_start += float(row["ts_s"]) * 1000 >= start_ms
+print("start_ms", start_ms, "pid", pid, "book", book.name, "rows", rows, "since_start", since_start)
+assert since_start > 0, "no book rows since this run started"
 EOF
   du -sh "$DATA/"      # trailing slash: follow the systemd StateDirectory link
   echo "VERIFY_OK"

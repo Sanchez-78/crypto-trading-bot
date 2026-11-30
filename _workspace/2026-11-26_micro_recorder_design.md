@@ -499,3 +499,57 @@ tail 14:36:39). Pro sběrač to znamená:
    přechod + 24 h) podle tabulky z auditu výsledku: kniha po symbolech (unikátní sekundy, nejdelší mezera,
    přes půlnoc), `liq_sampled` po hodinách vůči `msgs_hour`, gaps, `NRestarts`, paměť, CPU, PID bota,
    dashboard, disk. Čas přechodu mezi revizemi je v datech viditelný jako `start` (nový pid).
+
+### Rev. 8 po re-review R8c (Codex CHANGES_REQUIRED, `_workspace/2026-11-27_codex_rereview_micro_recorder_r8c.md`)
+
+**Opravy:**
+1. **Souběh v hodinových počtech** (Codex reprodukoval falešné `market=0`). Nová třída `MessageCounts`:
+   - `add()` a `take()` (atomická výměna slovníku) běží pod vlastním zámkem;
+   - log a řádek `msgs_hour` vznikají až mimo zámek;
+   - `hourly_stats()` se volá **před** `flush()`, takže řádek se zapíše ve stejném průchodu.
+   - Test pustí 200 000 přírůstků z druhého vlákna proti opakovanému `take()` a součet musí sedět přesně.
+     Na verzi bez zámku selhal 3× ze 3.
+2. **Soubory nové sady** musí být běžné soubory na cestě bez symlinků (`release_checks`, platí i pro
+   `preflight`). Test: unit nové sady jako odkaz na instalovanou unit se odmítne, dokud rev. 6 běží.
+3. **Journal:** hledání přímo v Bashi (`[[ "$journal" == *Traceback* || … *"write failed"* ]]`). Žádná roura,
+   here-string ani návratový kód `grep`, který by šel špatně vyložit.
+4. **`verify` dokládá aktuální běh a čte data streamovaně:**
+   - vyžaduje značku `start pid=<MainPID služby>`, hledá ji od nejnovějšího dne zpět;
+   - vyžaduje aktuální knihu, která má aspoň jeden řádek s `ts_s` ≥ tímto startem;
+   - řádky čte postupně. Dřívější `list(csv.DictReader)` by u plného dne podle Codexu potřeboval ~0,8 GB mimo
+     limit služby;
+   - na serveru ověřeno, že `MainPID` = pid ve značce `start` (2041483).
+   - Testy: OK, chybějící start pro běžící pid, žádná kniha od startu, start v souboru předchozího dne.
+5. **Nízké místo na disku:** pod 5 GiB se nezapisuje ani `gaps`. Řádky zůstanou ve frontě a při restartu
+   se mohou ztratit. Je to vědomé omezení. **Pravidla pro výzkum:**
+   - `kind=msgs_hour` se při výpočtu mezer ignoruje;
+   - chybějící souhrn = chybějící důkaz, ne ticho;
+   - `liq_sampled` se porovnává s intervaly daného běhu podle časů souhrnů a značek `start`, protože
+     intervaly nejsou zarovnané na celé hodiny UTC;
+   - rev. 6 žádné `msgs_hour` nemá;
+   - duplicitní (`symbol`, `ts_s`) se deduplikují (verify 24 h: 19–26 za den na symbol).
+
+**Doplněk postupu** (k „Postup upgradu rev. 6 → rev. 8 (platný…)“):
+- Po každém `rollback` zkontrolovat `WARN` ve výstupu, stav služby a obě cílové cesty. `remove_pinned()`
+  cizí soubor ponechá a `ROLLBACK_OK` přesto vypíše. **Při nesouladu se postup zastaví** a jde ke Codexu.
+- Zapsat zvlášť čas zastavení rev. 6 (`ROLLBACK_OK`) a čas `start` rev. 8. 24h okno nové revize se počítá
+  od `start`.
+- Verify 24 h rev. 6 už proběhlo, zpětně 2026-11-30, viz `docs/OPERATING_STATE.md`.
+
+**Soubory:**
+
+| Soubor | SHA-256 |
+|---|---|
+| `scripts/research/micro_recorder.py` = release kopie | `2c899fec29461f50285ac041e29b57d10293456e0a83f04333e9f8c9a96923ea` |
+| `deploy_micro_recorder.sh` | `757713565ee2d16f3d0e409bf960bcebda4681c5c7d1b2c013f454c0ac8149a2` |
+| `rev6_fallback/deploy_micro_recorder.sh` | `1d50edc7f3dce8fd7ddf7c5bf44b4d6efdbde4470cbb6fa492a86b9d254717e1` |
+| `rev5_fallback/deploy_micro_recorder.sh` | `fe3e2e596d7bacca2a71e81842763ab558faddd2884832b71a07a03964be210f` |
+| `tests/test_micro_recorder.py` | `0bc3f19431dd5ea356e8f9d29434e2f7b50c047edbd1dd0e0d5ad62ee62e850b` |
+| `tests/test_deploy_micro_recorder_script.py` | `950b4908121062cdad67521dbcb69ea5782b9104832b2c3cf68d9dc496b34d2d` |
+
+V postupu platí nové hashe: sběrač `2c899fec…`, skript `75771356…` a fallback skript `1d50edc7…`.
+
+**Testy:** server (dočasný adresář, `nobody`, smazán) **71 passed**; lokálně 61 passed / 10 skipped
+(symlinky), `PROTECTED_SAME`. **Mutace 23/23 zabity**: předchozích 18 bez roury `grep -q` + symlink v nové
+sadě, vypnuté hledání v journalu, nehledání `Traceback`, `verify` ignoruje pid, `verify` ignoruje přírůstek od
+startu, čítač bez zámku.

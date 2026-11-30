@@ -55,12 +55,35 @@ def test_default_log_flushes_every_line(tmp_path, monkeypatch):
 def test_hourly_stats_persist_in_gaps_with_both_connections_and_reset(tmp_path):
     lines = []
     rec = m.Recorder(tmp_path, clock=Clock(T), log=lines.append)
-    counts = {"public": 25200}                               # market silent for the hour -> explicit 0
+    counts = m.MessageCounts()
+    for _ in range(25200):                                   # market silent for the hour -> explicit 0
+        counts.add("public")
     m.hourly_stats(rec, counts)
     rec.flush()
     rows = read_rows(next((tmp_path / "gaps").glob("*.csv.gz")))
     assert [(r["kind"], json.loads(r["detail"])) for r in rows] == [("msgs_hour", {"market": 0, "public": 25200})]
-    assert counts == {} and lines and "messages in the last hour" in lines[0]
+    assert counts.take() == {} and lines and "messages in the last hour" in lines[0]
+
+
+def test_message_counts_lose_nothing_across_interval_boundaries():
+    # a receiver thread counts while the flusher repeatedly takes hourly snapshots: every message must
+    # land in exactly one interval (a plain dict copy + clear() loses increments in between)
+    counts, n, taken = m.MessageCounts(), 200_000, []
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        def receiver():
+            for _ in range(n):
+                counts.add("market")
+        t = __import__("threading").Thread(target=receiver)
+        t.start()
+        while t.is_alive():
+            taken.append(counts.take().get("market", 0))
+        t.join()
+    finally:
+        sys.setswitchinterval(old)
+    taken.append(counts.take().get("market", 0))
+    assert sum(taken) == n and len(taken) > 2
 
 
 def test_book_features_bands_imbalance_and_coverage():
@@ -208,7 +231,7 @@ def test_connection_loop_marks_gaps_per_connection_counts_and_backs_off(tmp_path
     import threading
     rec = m.Recorder(tmp_path, clock=Clock(T + 10))
     stop = threading.Event()
-    counts, sleeps, urls = {}, [], []
+    counts, sleeps, urls = m.MessageCounts(), [], []
     liq = json.dumps({"stream": "btcusdt@forceOrder", "data": {"E": T * 1000, "o": {
         "s": "BTCUSDT", "S": "SELL", "o": "LIMIT", "X": "FILLED", "p": "1", "ap": "1", "q": "1", "z": "1", "T": 1}}})
 
@@ -220,7 +243,7 @@ def test_connection_loop_marks_gaps_per_connection_counts_and_backs_off(tmp_path
             stop.set()
 
     m.connection_loop(rec, "market", "U", run_once, stop, counts, clock=lambda: T, sleep=sleeps.append)
-    assert urls == ["U"] * 3 and counts == {"market": 6}
+    assert urls == ["U"] * 3 and counts.take() == {"market": 6}
     assert sleeps == [2, 4, 8]                        # short-lived connections back off
     assert len(rec.buffers["liq_sampled"]) == 3
     rec.flush()
