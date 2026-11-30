@@ -640,3 +640,28 @@ V postupu platí: sběrač `2c899fec…`, skript `be423619…`, fallback skript 
 **Mutace 30/30 zabity:** předchozích 26 bez dvou zastaralých + `same_instance` vždy pravda, identita bez
 `ActiveState`, identita bez času spuštění, bez kontroly přírůstku, bez kontroly po čekání, bez závěrečné
 kontroly.
+
+### Rev. 8 po re-review R8f (Codex CHANGES_REQUIRED, `_workspace/2026-11-30_codex_rereview_micro_recorder_r8f.md`)
+
+Codex potvrdil opravu R8e (přírůstek knihy). Blokující byla jen **chybějící regrese pro závěrečnou kontrolu
+identity**. Moje dřívější mutace „bez závěrečné kontroly“ ve skutečnosti zachytil jen statický test bajtové
+shody s fallbacky, žádný test chování.
+
+**Změny (jen testy, skripty beze změny: deploy `be423619…`, fallback `ed10bcad…`, sběrač `2c899fec…`):**
+- Stub `du` umí při svém běhu změnit čas spuštění služby (stejný PID) nebo `ActiveState`.
+- Nové případy `verify`:
+  - `restart_during_du` (stejný PID, nový `ExecMainStartTimestamp`);
+  - `stopped_during_du` (`ActiveState=inactive`).
+  - Oba skončí `recorder instance changed during verify` bez `VERIFY_OK`. Celkem 10 případů `verify`.
+- **Mutační běh jen s testy chování:** statické testy shody (`fallback_scripts_differ`, `pins_match`) jsou
+  vyloučené a u každé mutace je vypsán test, který ji zachytil.
+  - Zabito 30 z 31, například:
+    - `verify_no_final_recheck` → `restart_during_du`, `stopped_during_du`;
+    - nová `verify_final_recheck_before_du` → oba případy;
+    - `identity_ignores_active_state` → `stopped_during_du`;
+    - `verify_no_growth_check` → `book_of_previous_instance`.
+  - **Přežila `verify_no_recheck_after_wait`, ekvivalentní mutace.** Identita služby je po změně
+    nevratná (restart = nový čas spuštění), takže každou změnu během čekání zachytí i závěrečná kontrola.
+    Kontrola po čekání zůstává, aby se selhalo dřív.
+- `tests/test_deploy_micro_recorder_script.py` sha `4a4514c5dec7a524d05e31e7c9cf02f2c16e60c63e4656b1d764d88b68c38015`.
+- Server (dočasný adresář, `nobody`, smazán) **78 passed**.

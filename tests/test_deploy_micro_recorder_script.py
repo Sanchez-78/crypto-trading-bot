@@ -74,6 +74,12 @@ if [[ -n "${{CREATE_ON_CHOWN:-}}" && ! -e "$CREATE_ON_CHOWN" ]]; then
   if [[ -n "${{CREATE_FROM:-}}" ]]; then cp "$CREATE_FROM" "$CREATE_ON_CHOWN"; else echo foreign > "$CREATE_ON_CHOWN"; fi
 fi
 exit 0''')
+    # du = the last step before the final identity check: optionally the service restarts (new start time,
+    # same pid) or stops right while it runs
+    stub(bin_, "du", f'''S="{state.as_posix()}"
+[[ -f "$S/du_sets_starts" ]] && cp "$S/du_sets_starts" "$S/micro_starts"
+[[ -f "$S/du_sets_active" ]] && cp "$S/du_sets_active" "$S/active"
+echo "35M	${{@: -1}}"''')
     # sleep = time passes: if asked, the recorder appends one gzip member (file + text in state/grow_*)
     stub(bin_, "sleep", f'''G="{state.as_posix()}/grow_file"
 if [[ -f "$G" ]]; then gzip -c < "{state.as_posix()}/grow_text" >> "$(cat "$G")"; fi
@@ -492,6 +498,10 @@ def verify_env(env, unit_mtime: float, scenario="ok"):
                  + newer)
     if scenario == "instance_changed_during_read":
         (env["state"] / "micro_pids").write_text("555\n556\n")
+    if scenario == "restart_during_du":                # same pid, new systemd start, after the growth check
+        (env["state"] / "du_sets_starts").write_text(systemd_ts(exec_start + 90) + "\n")
+    if scenario == "stopped_during_du":
+        (env["state"] / "du_sets_active").write_text("inactive")
     if scenario == "midnight":                         # the run's next flush opens the next day's file
         (env["state"] / "grow_file").write_text((data / "book" / "2026-11-28.csv.gz").as_posix())
         (env["state"] / "grow_text").write_text(f"ts_s,symbol\n{START_S + 86400},BTCUSDT\n")
@@ -508,7 +518,9 @@ def verify_env(env, unit_mtime: float, scenario="ok"):
     ("reused_pid_without_new_data", "is not this run"),       # marker of pid 555 older than this systemd start
     ("book_of_previous_instance", "no new book rows written by this run"),   # Codex R8e table
     ("instance_changed_during_read", "recorder instance changed during verify"),
-    ("start_changed_same_pid", "recorder instance changed during verify")])
+    ("start_changed_same_pid", "recorder instance changed during verify"),
+    ("restart_during_du", "recorder instance changed during verify"),       # caught only by the FINAL check
+    ("stopped_during_du", "recorder instance changed during verify")])
 def test_verify_requires_data_of_the_current_run(env, case, expected):
     verify_env(env, time.time() - 600, scenario=case)
     r = run(env, "verify")
