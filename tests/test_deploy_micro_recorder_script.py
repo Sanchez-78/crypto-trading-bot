@@ -33,14 +33,17 @@ def env(tmp_path):
     data = tmp_path / "data"
     (data / "gaps").mkdir(parents=True)
     (data / "gaps" / "2026-11-26.csv.gz").write_bytes(b"x")
+    # recorder identity (one `show` with ActiveState/MainPID/ExecMainStartTimestamp): pid and start time come
+    # from queue files (one line consumed per call, the last line sticks) to simulate instance changes
     stub(bin_, "systemctl", f'''
 S="{state.as_posix()}"
 echo "$*" >> "$S/calls"
+pop() {{ if [[ -s "$1" ]]; then head -n1 "$1"; [[ $(wc -l < "$1") -gt 1 ]] && sed -i 1d "$1"; else echo "$2"; fi; }}
 case "$1" in
-  show) if [[ "$*" == *MainPID*cryptomaster.service* ]]; then echo 4242; elif [[ "$*" == *MainPID*--value*cryptomaster-micro-recorder* ]]; then
-          if [[ -s "$S/micro_pids" ]]; then head -n1 "$S/micro_pids"; [[ $(wc -l < "$S/micro_pids") -gt 1 ]] && sed -i 1d "$S/micro_pids"; else echo 555; fi
-        elif [[ "$*" == *ExecMainStartTimestamp*cryptomaster-micro-recorder* ]]; then
-          cat "$S/micro_start" 2>/dev/null || echo "Thu 2026-11-26 13:00:00.000000 UTC"; elif [[ "$*" == *MainPID*--value*tick-recorder* ]]; then
+  show) if [[ "$*" == *MainPID*cryptomaster.service* ]]; then echo 4242; elif [[ "$*" == *ExecMainStartTimestamp*cryptomaster-micro-recorder* ]]; then
+          echo "ActiveState=$(cat "$S/active")"; echo "MainPID=$(pop "$S/micro_pids" 555)"
+          echo "ExecMainStartTimestamp=$(pop "$S/micro_starts" "Thu 2026-11-26 13:00:00.000000 UTC")"
+        elif [[ "$*" == *MainPID*--value*tick-recorder* ]]; then
           if [[ -s "$S/tick_pids" ]]; then head -n1 "$S/tick_pids"; sed -i 1d "$S/tick_pids"; else echo 77; fi; elif [[ "$*" == *MemoryCurrent* ]]; then cat "$S/mem" 2>/dev/null || echo 1000; else echo "MainPID=77"; fi ;;
   is-active) cat "$S/active"; [[ "$(cat "$S/active")" == active ]] ;;
   enable) [[ -f "$S/enable_fails" ]] && exit 1
@@ -71,7 +74,10 @@ if [[ -n "${{CREATE_ON_CHOWN:-}}" && ! -e "$CREATE_ON_CHOWN" ]]; then
   if [[ -n "${{CREATE_FROM:-}}" ]]; then cp "$CREATE_FROM" "$CREATE_ON_CHOWN"; else echo foreign > "$CREATE_ON_CHOWN"; fi
 fi
 exit 0''')
-    stub(bin_, "sleep", "exit 0")
+    # sleep = time passes: if asked, the recorder appends one gzip member (file + text in state/grow_*)
+    stub(bin_, "sleep", f'''G="{state.as_posix()}/grow_file"
+if [[ -f "$G" ]]; then gzip -c < "{state.as_posix()}/grow_text" >> "$(cat "$G")"; fi
+exit 0''')
     meminfo = tmp_path / "meminfo"
     meminfo.write_text("MemAvailable:    2000000 kB\n")
     py = Path(sys.executable).as_posix()
@@ -464,13 +470,18 @@ def verify_env(env, unit_mtime: float, scenario="ok"):
     data = Path(env["env"]["DATA_DIR"])
     (data / "book").mkdir(exist_ok=True)
     exec_start = START_S + 7200 if scenario == "reused_pid_without_new_data" else START_S - 0.4
-    (env["state"] / "micro_start").write_text(systemd_ts(exec_start) + "\n")
+    starts = [systemd_ts(exec_start)]
+    if scenario == "start_changed_same_pid":            # same pid, but systemd restarted the service meanwhile
+        starts.append(systemd_ts(exec_start + 30))
+    (env["state"] / "micro_starts").write_text("\n".join(starts) + "\n")
     own_pid = 111 if scenario == "start_of_another_pid" else 555
-    book = [START_S - 5] + ([] if scenario == "no_book_since_start" else [START_S + 5])
+    book = [START_S - 5, START_S + 5]
     newer = ""
     if scenario == "newer_start_of_another_pid":       # pid 555 ran before; a newer instance (777) wrote after it
         newer = f"{(START_S + 3600) * 1000},start,pid=777\n"
         book.append(START_S + 3605)
+    if scenario == "book_of_previous_instance":        # exchange time after the marker, but nothing new is written
+        book.append(START_S + 15)
     with gz.open(data / "book" / "2026-11-27.csv.gz", "wt") as fh:
         fh.write("ts_s,symbol\n" + "".join(f"{t},BTCUSDT\n" for t in book))
     (data / "gaps" / "2026-11-26.csv.gz").unlink()
@@ -481,20 +492,30 @@ def verify_env(env, unit_mtime: float, scenario="ok"):
                  + newer)
     if scenario == "instance_changed_during_read":
         (env["state"] / "micro_pids").write_text("555\n556\n")
+    if scenario == "midnight":                         # the run's next flush opens the next day's file
+        (env["state"] / "grow_file").write_text((data / "book" / "2026-11-28.csv.gz").as_posix())
+        (env["state"] / "grow_text").write_text(f"ts_s,symbol\n{START_S + 86400},BTCUSDT\n")
+    elif scenario not in ("book_of_previous_instance",):   # the running instance appends one gzip member
+        (env["state"] / "grow_file").write_text((data / "book" / "2026-11-27.csv.gz").as_posix())
+        (env["state"] / "grow_text").write_text(f"{START_S + 70},BTCUSDT\n")
 
 
 @pytest.mark.parametrize("case,expected", [
     ("ok", None),
+    ("midnight", None),
     ("start_of_another_pid", "is not this run"),
     ("newer_start_of_another_pid", "is not this run"),        # pid 555 reused after another instance ran
     ("reused_pid_without_new_data", "is not this run"),       # marker of pid 555 older than this systemd start
-    ("no_book_since_start", "no book rows since this run started"),
-    ("instance_changed_during_read", "recorder instance changed during verify")])
+    ("book_of_previous_instance", "no new book rows written by this run"),   # Codex R8e table
+    ("instance_changed_during_read", "recorder instance changed during verify"),
+    ("start_changed_same_pid", "recorder instance changed during verify")])
 def test_verify_requires_data_of_the_current_run(env, case, expected):
     verify_env(env, time.time() - 600, scenario=case)
     r = run(env, "verify")
     if expected is None:
-        assert r.returncode == 0 and "VERIFY_OK" in r.stdout and "since_start 1" in r.stdout, r.stderr
+        assert r.returncode == 0 and "VERIFY_OK" in r.stdout, r.stderr
+        assert ("2026-11-27.csv.gz 2 -> 2026-11-28.csv.gz 1" if case == "midnight"
+                else "2026-11-27.csv.gz 2 -> 2026-11-27.csv.gz 3") in r.stdout
     else:
         assert r.returncode != 0 and expected in r.stderr and "VERIFY_OK" not in r.stdout, r.stderr
 

@@ -590,3 +590,53 @@ V postupu platí: sběrač `2c899fec…`, skript `0471f417…`, fallback skript 
 
 **K postupu (R8d bod 3):** čas zastavení rev. 6 = okamžik `disable --now` uvnitř fallback `rollback`, ne pozdější
 výpis `ROLLBACK_OK`. Zapíše se čas těsně před spuštěním `rollback` a poslední řádek knihy rev. 6.
+
+### Rev. 8 po re-review R8e (Codex CHANGES_REQUIRED, `_workspace/2026-11-30_codex_rereview_micro_recorder_r8e.md`)
+
+**Oprava `verify`: nové řádky knihy musí prokazatelně přibýt během ověřovaného běhu.** Čas v knize je burzovní
+(`E`) a neříká, kdo řádek zapsal.
+- `book_end()` = (nejnovější denní soubor knihy, počet čitelných řádků v něm), čteno postupně.
+- `verify`:
+  1. ověří identitu a nejnovější značku `start`;
+  2. vezme `book_end`, čeká `GROWTH_WAIT` = 75 s, tedy víc než jeden flush sběrače (60 s);
+  3. ověří stejnou instanci a znovu vezme `book_end`;
+  4. projde jen tehdy, když ve stejném souboru přibyly řádky, nebo vznikl novější denní soubor s ≥ 1 řádkem
+     (přechod přes půlnoc).
+  - Kontrola času v knize vůči značce je zrušená.
+- **Identita jedním voláním:** `systemctl show -p ActiveState -p MainPID -p ExecMainStartTimestamp
+  --timestamp=us+utc`, parsování nezávislé na pořadí. Vyžaduje `ActiveState=active`. Selhání `systemctl` =
+  neúspěch.
+- `du` se spouští **před** poslední kontrolou identity, ta je posledním příkazem před `VERIFY_OK`.
+- `GROWTH_WAIT` lze přepsat jen v test režimu (`OVERRIDABLE`).
+- **Živá zkouška** (jen čtení, 2026-11-30, rev. 6): systemd vypisuje vlastnosti v pořadí MainPID,
+  ExecMainStartTimestamp, ActiveState. Identita `2041483 2026-11-27 13:51:53.126890`, kniha
+  `2026-11-30.csv.gz` 197 919 → 198 339 řádků za 75 s (+420 = 7 symbolů × 60 s). `LIVE_DRY_RUN_OK`.
+- **Regrese (8 případů `verify`):**
+  - OK;
+  - půlnoc (nový denní soubor);
+  - start jiného PID;
+  - novější start jiného PID;
+  - značka téhož PID starší než start podle systemd;
+  - **kniha předchozí instance s burzovním časem po značce, ale bez přírůstku** (Codexova tabulka);
+  - změna PID během čekání;
+  - **stejný PID, ale jiný `ExecMainStartTimestamp`**.
+  - Stub `sleep` nasimuluje zápis gzip členu, stub `systemctl show` čte PID a start z front.
+
+**Soubory:**
+
+| Soubor | SHA-256 |
+|---|---|
+| `scripts/research/micro_recorder.py` = release kopie (beze změny) | `2c899fec29461f50285ac041e29b57d10293456e0a83f04333e9f8c9a96923ea` |
+| `deploy_micro_recorder.sh` | `be42361975849695ee4db13a42f2044650992027c6388c34b4cb4fadfd72a38f` |
+| `rev6_fallback/deploy_micro_recorder.sh` | `ed10bcad20556135b5e99fc7c7747445811d9d1948b974a2cdb435c31f6728d9` |
+| `rev5_fallback/deploy_micro_recorder.sh` | `c31a1e9b59d2da774a7d5f252010c40ff3852e12712e8f165c5917ded4192174` |
+| `tests/test_micro_recorder.py` (beze změny) | `0bc3f19431dd5ea356e8f9d29434e2f7b50c047edbd1dd0e0d5ad62ee62e850b` |
+| `tests/test_deploy_micro_recorder_script.py` | `3c7bfb19b8f5649132d4f31be208e0aa5fe7e0a70aea20837f99d7c9a5a4777f` |
+
+V postupu platí: sběrač `2c899fec…`, skript `be423619…`, fallback skript `ed10bcad…`. `verify` teď trvá ~80 s.
+
+**Testy:** server (dočasný adresář, `nobody`, smazán) **76 passed**; lokálně 66 passed / 10 skipped
+(symlinky), `PROTECTED_SAME`.
+**Mutace 30/30 zabity:** předchozích 26 bez dvou zastaralých + `same_instance` vždy pravda, identita bez
+`ActiveState`, identita bez času spuštění, bez kontroly přírůstku, bez kontroly po čekání, bez závěrečné
+kontroly.

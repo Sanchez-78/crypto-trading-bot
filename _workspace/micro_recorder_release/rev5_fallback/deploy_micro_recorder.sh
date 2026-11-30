@@ -22,7 +22,7 @@ PROD_APP_DIR=/opt/cryptomaster-micro
 PROD_DATA=/var/lib/cryptomaster-micro
 PROD_EXEC="ExecStart=$PROD_PY -I $PROD_APP_DIR/micro_recorder.py --out $PROD_DATA"
 TICK_DB=/opt/cryptomaster/local_learning_storage/tick_l1.sqlite
-OVERRIDABLE=(UNIT_DIR APP_DIR DATA_DIR PY MEMINFO TICK_LOG FORENSICS_ROOT CHECK_WAIT PROC_ROOT FALLBACK_DIR)
+OVERRIDABLE=(UNIT_DIR APP_DIR DATA_DIR PY MEMINFO TICK_LOG FORENSICS_ROOT CHECK_WAIT PROC_ROOT FALLBACK_DIR GROWTH_WAIT)
 if [[ "${MICRO_DEPLOY_TEST_MODE:-0}" == 1 ]]; then
   echo "TEST MODE: path overrides allowed" >&2
 else
@@ -42,6 +42,7 @@ FALLBACK="${FALLBACK_DIR:-/root/micro-recorder-rev6-fallback}"
 TICK_LOG="${TICK_LOG:-/tmp/tick_recorder.log}"
 FORENSICS_ROOT="${FORENSICS_ROOT:-/root}"
 CHECK_WAIT="${CHECK_WAIT:-120}"
+GROWTH_WAIT="${GROWTH_WAIT:-75}"   # verify: > one recorder flush (60 s) to see this run append book rows
 PROC="${PROC_ROOT:-/proc}"
 MIN_FREE_KB=$((6 * 1024 * 1024))
 MIN_AVAIL_KB=$((1024 * 1024))
@@ -312,22 +313,38 @@ install() {
   echo "INSTALL_OK"
 }
 
-run_identity() {  # "<MainPID> <YYYY-MM-DD> <HH:MM:SS.ffffff>" = this exact start of the service (pids get reused)
-  local pid st
-  pid="$(systemctl show -p MainPID --value "$UNIT")"
-  st="$(LC_ALL=C systemctl show -p ExecMainStartTimestamp --value --timestamp=us+utc "$UNIT")"
-  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-  [[ "$st" =~ ^[A-Za-z]{3}\ ([0-9]{4}-[0-9]{2}-[0-9]{2})\ ([0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6})\ UTC$ ]] || return 1
+run_identity() {  # "<MainPID> <YYYY-MM-DD> <HH:MM:SS.ffffff>" of the ACTIVE service = this exact start
+  # one systemctl call: state, pid and start time are one consistent observation (pids get reused)
+  local out nl=$'\n'
+  out="$(LC_ALL=C systemctl show -p ActiveState -p MainPID -p ExecMainStartTimestamp --timestamp=us+utc "$UNIT")"     || return 1
+  out="$nl$out$nl"
+  [[ "$out" == *"${nl}ActiveState=active${nl}"* ]] || return 1
+  [[ "$out" =~ ${nl}MainPID=([1-9][0-9]*)${nl} ]] || return 1
+  local pid="${BASH_REMATCH[1]}"
+  [[ "$out" =~ ${nl}ExecMainStartTimestamp=[A-Za-z]{3}\ ([0-9]{4}-[0-9]{2}-[0-9]{2})\ ([0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6})\ UTC${nl} ]]     || return 1
   echo "$pid ${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
 }
 
+book_end() {  # "<newest book file> <readable rows in it>", streamed row by row
+  "$PY" -I -B - "$DATA" <<'EOF'
+import csv, gzip, sys, pathlib
+files = sorted((pathlib.Path(sys.argv[1]) / "book").glob("*.csv.gz"))
+assert files, "no book file"
+with gzip.open(files[-1], "rt") as fh:
+    print(files[-1].name, sum(1 for _ in csv.DictReader(fh)))
+EOF
+}
+
+same_instance() {  # same_instance IDENT: still active and still the same start of the service
+  [[ "$(run_identity || true)" == "$1" ]] || die "recorder instance changed during verify (was: $1)"
+}
+
 verify() {
-  local bot ident; bot="$(bot_pid)"
+  local bot ident before after; bot="$(bot_pid)"
   checks "$bot"
   ls "$DATA"/book/*.csv.gz >/dev/null 2>&1 || die "no book file"
-  ident="$(run_identity)" || die "cannot identify the running $UNIT (MainPID / ExecMainStartTimestamp)"
-  # the CURRENT run must have written: the NEWEST start marker is its own (pid + not older than the systemd
-  # start) and book rows follow it; streamed row by row (a day of rows as dicts would need ~0.8 GB)
+  ident="$(run_identity)" || die "cannot identify the running $UNIT (ActiveState / MainPID / ExecMainStartTimestamp)"
+  # the NEWEST start marker must be this run's: its pid and not older than the systemd start
   # shellcheck disable=SC2086  # ident is three words on purpose
   "$PY" -I -B - "$DATA" $ident <<'EOF' || die "data of the running recorder not found or not readable"
 import calendar, csv, gzip, sys, pathlib, time
@@ -345,19 +362,22 @@ for path in sorted((base / "gaps").glob("*.csv.gz"), reverse=True):   # newest d
 assert newest is not None, "no start marker at all"
 assert newest[1] == f"pid={pid}" and newest[0] >= exec_ms, \
     f"newest start marker {newest} is not this run (pid {pid}, systemd start {exec_ms} ms)"
-start_ms = newest[0]
-book = sorted((base / "book").glob("*.csv.gz"))[-1]
-rows = since_start = 0
-with gzip.open(book, "rt") as fh:
-    for row in csv.DictReader(fh):
-        rows += 1
-        since_start += float(row["ts_s"]) * 1000 >= start_ms
-print("start_ms", start_ms, "pid", pid, "book", book.name, "rows", rows, "since_start", since_start)
-assert since_start > 0, "no book rows since this run started"
+print("start_ms", newest[0], "pid", pid, "systemd_start_ms", exec_ms)
 EOF
-  # the evidence belongs to the instance that is still running right now
-  [[ "$(systemctl is-active "$UNIT" || true)" == active && "$(run_identity || true)" == "$ident" ]]     || die "recorder instance changed during verify (was: $ident)"
+  # book rows carry exchange time, not the writer: prove THIS instance writes by watching the book grow over
+  # one flush interval (streamed counts; a day of rows as dicts would need ~0.8 GB), midnight rollover included
+  before="$(book_end)" || die "book not readable"
+  sleep "$GROWTH_WAIT"
+  same_instance "$ident"
+  after="$(book_end)" || die "book not readable"
+  echo "book $before -> $after"
+  if [[ "${after% *}" == "${before% *}" ]]; then
+    (( ${after##* } > ${before##* } )) || die "no new book rows written by this run within ${GROWTH_WAIT}s"
+  else
+    [[ "${after% *}" > "${before% *}" ]] && (( ${after##* } > 0 ))       || die "no new book rows written by this run within ${GROWTH_WAIT}s"
+  fi
   du -sh "$DATA/"      # trailing slash: follow the systemd StateDirectory link
+  same_instance "$ident"                                 # last statement before the verdict
   echo "VERIFY_OK"
 }
 
