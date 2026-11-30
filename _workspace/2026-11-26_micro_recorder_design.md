@@ -678,3 +678,10 @@ Codex správně ukázal, že `verify_no_recheck_after_wait` **není ekvivalentn�
   `tests/test_deploy_micro_recorder_script.py` sha `2b64dc9f3a5d92ecd02597b1a0fd85e8abc33fd961d566ac425d93a198cc761d`.
 - **Úplný výpis serverového běhu** (hashe, 79 passed, všech 31 mutací s názvem testu, který je zachytil, úklid):
   `_workspace/2026-11-30_micro_recorder_r8_mutation_run.txt`. **31/31 zabito, žádná nepřežila.**
+
+### Nasazení rev. 8 (2026-11-30, Codex APPROVE_TO_DEPLOY R8h)
+
+Upgrade-check proběhl v 08:23:39, zastavení rev. 6 v 08:23:49.33 a start rev. 8 v 08:23:51.03 UTC (pid 3912385).
+`VERIFY_OK` v 08:33. Podrobnosti jsou v `docs/OPERATING_STATE.md`. **Nález: chybí flush při SIGTERM**, takže
+mezera v knize při přechodu byla 44 s, přestože služba stála 2 s. Kandidát pro další revizi: obsluha SIGTERM,
+která před ukončením zavolá `rec.flush()`.

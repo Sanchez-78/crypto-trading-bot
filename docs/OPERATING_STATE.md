@@ -174,6 +174,36 @@ generátory dál určují, co vstoupí.
     anon 18 MB). Zbytek je neaktivní mezipaměť souborů (79 MB), kterou kernel uvolňuje (17× `high`,
     0 OOM). Únik to není.
   - **Data:** 118 MB za ~4 dny, disk 57 %.
+- **Rev. 8 NASAZENA 2026-11-30 08:23:51 UTC.** Codex APPROVE_TO_DEPLOY R8h,
+  `_workspace/2026-11-30_codex_rereview_micro_recorder_r8h.md`, po kolech R8 a R8b–R8g.
+  - **Sady:**
+    - `/root/micro-recorder-20261127-r8/`: sběrač `2c899fec…`, deploy `be423619…`, unit `35b35cc0…`;
+    - fallback `/root/micro-recorder-rev6-fallback/`: sběrač rev. 6 `b09b31b1…`, deploy `ed10bcad…`, unit.
+    - Obě sady jsou běžné soubory, žádné symlinky.
+  - **Postup:**
+    - `UPGRADE_CHECK_OK` za běhu rev. 6 (08:23:39);
+    - zastavení rev. 6 požadováno 08:23:49.33 a fallback `rollback` vrátil `ROLLBACK_OK` bez `WARN`; služba
+      `inactive`, unit i aplikace odstraněné;
+    - `PREFLIGHT_OK`, `INSTALL_OK` (`CHECKS_OK mem=15671296`). Nový `MainPID` 3912385, start 08:23:51.03 UTC.
+  - **Verify po 10 min (08:33 UTC): `VERIFY_OK` rc 0.**
+    - Značka `start pid=3912385` je 0,4 s po startu podle systemd. Následují `connect public` a
+      `connect market`.
+    - Kniha za 75 s: 215 140 → 215 560 řádků.
+    - `du` 120M, NRestarts 0, paměť 16 MB. Bot má PID 3840326.
+    - Od startu 21 likvidací.
+  - **Mezera v knize při přechodu: 44 s** (poslední řádek rev. 6 08:23:08, první řádek rev. 8 08:23:52),
+    přestože služba stála ~2 s.
+    - **Nález:** sběrač nemá obsluhu SIGTERM, takže při zastavení zahodí buffer od posledního flushe (≤ 60 s).
+      Platí pro rev. 6 i rev. 8, při každém restartu nebo upgradu.
+    - Výzkum musí díry odvozovat z času v knize, jak je popsáno v návrhu. Flush při SIGTERM je kandidát pro
+      další revizi.
+  - **Rollback:**
+    - `cd /root/micro-recorder-20261127-r8 && bash deploy_micro_recorder.sh rollback`;
+    - pak `cd /root/micro-recorder-rev6-fallback && bash deploy_micro_recorder.sh preflight && bash
+      deploy_micro_recorder.sh install`.
+  - **Další:**
+    - ~09:29 UTC řádek `msgs_hour` v gaps (obě spojení);
+    - verify 24 h 2026-12-01 ~08:24 UTC, okno od značky `start` 1796027031439.
 - **Nález 2026-11-27 (provoz obecně): journal serveru drží jen ~4 minuty.** Je pouze v paměti
   (`RuntimeMaxUse=100M`) a bot do něj zapisuje ~17 300 řádků za minutu (`[BULL_EDGE_DIAG]` a další). Kontroly
   přes `journalctl | grep …` (např. `PAPER_ENTRY`, chyby sběrače) proto vidí jen poslední minuty. Bot ani
