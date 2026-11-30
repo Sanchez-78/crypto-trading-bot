@@ -73,3 +73,18 @@ Performance epocha `17b9bb8a…`:
    nejlepší další investice (maker exekuce s modelem fronty, data ze sběrače, přeformulování cíle, jiný
    horizont)?
 6. **Co měřit na dashboardu**, aby bylo zlepšení prokazatelné a nešlo o šum. Minimální n, metrika, okno.
+
+## Doplněno: rozklad ztrát v epoše
+
+`_workspace/2026-11-30_wr_pl_loss_decomposition.md` (popisné, jen čtení):
+- **Ztrátu nesou rychlé tvrdé stopy.** HARD_STOP_VOLATILITY + SL = 523 obchodů (25 %), ≈ −19 900 bps, tedy víc
+  než celá ztráta epochy. Medián MFE jen 3,5 bps.
+- Výhry TP/DYN +33 až +37 bps (299 obchodů).
+- TIMEOUT ≈ −náklad.
+- 35 % obchodů má MFE ≥ 18 bps.
+- Rozdíly mezi symboly, směry a režimy jsou malé, nikde kladné.
+
+**Otázka 7:** dá se „okamžitě špatný“ vstup (MFE < ~5 bps a rychlý MAE) rozpoznat **před vstupem** z dostupných
+příznaků (`tags_json`, predikce, režim, spread, data ze sběrače až po ≥ 6 týdnech)? Nebo je lepší brzký exit
+podle chování v prvních sekundách či minutách (`time_to_mae_ms`, `shadow_excursion.sqlite`, 12 GB cest)? Jak to
+předregistrovat a otestovat out-of-sample, aby to nebylo přeladění?
