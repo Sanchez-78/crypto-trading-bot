@@ -201,9 +201,10 @@ generátory dál určují, co vstoupí.
     - `cd /root/micro-recorder-20261127-r8 && bash deploy_micro_recorder.sh rollback`;
     - pak `cd /root/micro-recorder-rev6-fallback && bash deploy_micro_recorder.sh preflight && bash
       deploy_micro_recorder.sh install`.
-  - **Další:**
-    - ~09:29 UTC řádek `msgs_hour` v gaps (obě spojení);
-    - verify 24 h 2026-12-01 ~08:24 UTC, okno od značky `start` 1796027031439.
+  - **První `msgs_hour` (09:23:52 UTC):** `{"market": 191, "public": 49015}`.
+    - `public` je ~97 % teoretických 50 400 (7 symbolů × 2 zprávy/s × 3 600 s).
+    - Kontrola v 09:28: NRestarts 0, paměť 18 MB, bot má PID 3840326.
+  - **Další:** verify 24 h 2026-12-01 ~08:24 UTC, okno od značky `start` 1796027031439.
 - **Nález 2026-11-27 (provoz obecně): journal serveru drží jen ~4 minuty.** Je pouze v paměti
   (`RuntimeMaxUse=100M`) a bot do něj zapisuje ~17 300 řádků za minutu (`[BULL_EDGE_DIAG]` a další). Kontroly
   přes `journalctl | grep …` (např. `PAPER_ENTRY`, chyby sběrače) proto vidí jen poslední minuty. Bot ani
