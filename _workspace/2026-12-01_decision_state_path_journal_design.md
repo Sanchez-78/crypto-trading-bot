@@ -1,9 +1,27 @@
-# Návrh: záznam stavu při rozhodnutí + 1s cesta PAPER pozic, s předregistrací filtru vstupu (rev. 7, 2026-12-02)
+# Návrh: záznam stavu při rozhodnutí + 1s cesta PAPER pozic, s předregistrací filtru vstupu (rev. 8, 2026-12-02)
 
-**Stav:** návrh k Codex re-review R7. Žádný kód není napsaný ani nasazený. Vyhodnocení měřicího okna proběhlo
+**Stav:** návrh k Codex re-review R8. Žádný kód není napsaný ani nasazený. Vyhodnocení měřicího okna proběhlo
 2026-12-02 09:43 UTC (`KEEP_CURRENT`), podmínka „po okně“ je tedy splněná; implementace čeká jen na APPROVE.
 
-**Změny rev. 7** (R6 `_workspace/2026-12-02_codex_rereview_decision_state_path_journal_r6.md`, mapování v §H):
+**Změny rev. 8** (R7 `_workspace/2026-12-02_codex_rereview_decision_state_path_journal_r7.md`, mapování v §I):
+1. **Bariéra přes zásobníky vláken** (`sys._current_frames()` a rozsahy řádků obalů) nahrazuje mapu
+   `_INFLIGHT`. Zachytí i hook, jehož první instrukce selhala a obsluha ještě neproběhla. `_FAULT` se čte až po
+   průchozí bariéře.
+2. **Výjimka pro TRAIN zrušena.** Běh bez `clean` zneplatní i svá TRAIN data, takže B skončí
+   `INSUFFICIENT_DATA`.
+3. **Uzavření běhu** i při `period_end` za běžícího bota a při každém `stopped`. Výsledek je `end_kind`
+   `clean` nebo `fault`.
+4. **Export ze zmrazených snímků:**
+   - JSON se zkopíruje, obě SQLite se zálohují jednokrokovým backup API;
+   - `pnl_known` = projekce ve snímku cache, `created_at` se nepoužívá;
+   - opakování čtou jen z kopií.
+5. **Důkaz pokrytí má podmínky:**
+   - sledovač probíhajících otevření (žádné otevření s časem před hranicí nesmí běžet při snímku);
+   - žádný restart hostitele od začátku období;
+   - jediné místo otevření.
+6. NIT: `timeout_no_price` před `quarantine`; spojení v A3; formulace meze 5 ms.
+
+**Změny rev. 7** (mapa `_INFLIGHT`, výjimka TRAIN a `created_at` z bodů 3 a 4 jsou v rev. 8 nahrazené; R6 `_workspace/2026-12-02_codex_rereview_decision_state_path_journal_r6.md`, mapování v §H):
 1. **První položka symbolu** bez předchůdce, která nese ztrátu, posune `invalid_before_mono` na svůj čas
    **včetně** (předchůdce = −∞).
 2. **Štítek pro všechny polohy kotvy:** počítá se na společném jádru `[m1, m0 + 60 s]`. Dotykový tick v pásmech
@@ -38,7 +56,8 @@
 - rev. 4: `_workspace/2026-12-01_codex_rereview_decision_state_path_journal_r3.md`;
 - rev. 5: `_workspace/2026-12-02_codex_rereview_decision_state_path_journal_r4.md`. Mapování R4 je v §F;
 - rev. 6: `_workspace/2026-12-02_codex_rereview_decision_state_path_journal_r5.md`. Mapování R5 je v §G;
-- rev. 7: `_workspace/2026-12-02_codex_rereview_decision_state_path_journal_r6.md`. Mapování R6 je v §H.
+- rev. 7: `_workspace/2026-12-02_codex_rereview_decision_state_path_journal_r6.md`. Mapování R6 je v §H;
+- rev. 8: `_workspace/2026-12-02_codex_rereview_decision_state_path_journal_r7.md`. Mapování R7 je v §I.
 
 **Změny rev. 5** (zachované v rev. 6):
 1. **Úplnost:** mezery se ztrátou jsou **uzavřené** intervaly (v rev. 6 doplněno monotónní `invalid_before_mono`).
@@ -68,13 +87,22 @@ Nový modul `src/services/paper_decision_journal_v1.py`, přepínač `PAPER_DECI
   i předání. Původní volání (např. `_finalize_journal_close`) je **mimo** obal a proběhne právě jednou. Obsluha
   chyby jen nastaví `_FAULT = True`, inkrementuje předem importovaný čítač a nastaví `stopped`. Jsou to přiřazení
   modulových proměnných, bez logu a I/O. Hook tak výjimku nikdy nepropustí.
-- **Mapa rozpracovaných hooků `_INFLIGHT`** (jen při zapnutém žurnálu):
-  - první příkaz uvnitř `try` obalu je `_INFLIGHT[get_ident()] = monotonic_ns()`, ve `finally` (po obsluze chyby)
-    `_INFLIGHT[tid] = 0` ve vlastním `try/except: pass`;
-  - každé vlákno zapisuje jen svůj klíč, takže se zápisy nepřepisují. Selže-li první zápis, obsluha nastaví
-    `_FAULT`. Selže-li nulování, hook zůstane „rozpracovaný“, což je konzervativní;
-  - `_FAULT` se nastaví **před** vynulováním. Hook, který v mapě není, tedy svou případnou chybu už zapsal;
-  - z mapy se počítá `inflight_n` a `inflight_oldest_mono` pro `health` (A0 bod 6) a čisté ukončení (A5).
+- **Bariéra hooků přes zásobníky vláken** (nahrazuje mapu `_INFLIGHT` z rev. 7, jejíž první zápis mohl selhat
+  dřív, než se hook zaregistroval):
+  - každý obal hooku je ve zdrojovém kódu ohraničen komentáři `# DJ_HOOK_BEGIN` / `# DJ_HOOK_END`. Při aktivaci
+    žurnál přes `inspect.getsourcelines` určí pro každou hookovanou funkci (`co_filename`, `co_firstlineno`)
+    rozsahy řádků obalů včetně obsluhy `except`. Celé tělo funkcí nového modulu se počítá jako obal. Nejde-li
+    rozsahy určit, žurnál se neaktivuje;
+  - **bariéra** = snímek `sys._current_frames()` (CPython 3.12.3 na serveru). Projdou se zásobníky všech vláken
+    kromě vlastních vláken žurnálu. Bariéra **projde**, jen když žádný rámec neleží v rozsahu obalu (podle
+    `f_code` a `f_lineno`);
+  - hook, který výjimku už vyhodil a obsluhu ještě nedokončil, stále běží v rámci obalu (instrukce výjimky
+    i obsluhy leží v rozsahu), takže ho bariéra zachytí. Platí to i pro selhání úplně první instrukce obalu;
+  - `_FAULT` se čte **až po** průchozí bariéře. Každý hook, který začal před bariérou a obal opustil, má případnou
+    chybu už zapsanou;
+  - na horké cestě to nestojí nic. Bariéru volá jen hlídač (A0 bod 6) a uzavření běhu (A5);
+  - E1 pozastaví producenta přímo mezi vyhozením výjimky a `_FAULT` (vložená čekací událost v obsluze testovací
+    verze) a ověří, že bariéra neprojde.
 - **Strana:** `LONG`/`BUY` → `side_sign = +1`, `SHORT`/`SELL` → `−1` (stejné jako `_normalize_side`, pipeline
   `:104`).
 
@@ -103,7 +131,7 @@ pokrytí**, ne důkaz úplnosti feedu.
   `open_paper_position`) i vložení události (A0 bod 3) berou zámek jen přes `lock.acquire(timeout=0.005)`.
   - Při vypršení → `_FAULT` a `stopped` a hook se vrátí. `_dispatch` i pipeline pokračují beze změny, volání
     executoru proběhne právě jednou.
-  - Bot tak na žurnál nikdy nečeká déle než 5 ms na jedno volání hooku.
+  - Nastavený timeout je 5 ms na jedno volání hooku. Skutečnou dobu návratu ovlivňuje plánovač, měří ji E2.
   - Blokující `acquire` smí použít jen vlastní vlákna žurnálu a jeho ukončení.
 - **Jakákoli výjimka** v hooku nebo v `ingest` (před zámkem i pod ním) a timeout zámku → obal (§A): `_FAULT = True`
   a `stopped`. Pořadí chyby vůči značkám nelze obecně doložit (producent může být přerušen před nastavením
@@ -186,13 +214,24 @@ nearchivují (`raw_truncated` v prioritním záznamu). Štítek ani příznaky t
     → `stopped` (`no_takeover`);
   - převzetí zapíše **jednorázově** (zápis selže, pokud hodnoty už existují) `T0` a `T_end` samostatným CLI krokem.
     Běžící hlídač je převezme při dalším čtení;
-  - po `T_end + 2 h` → `stopped` (`period_end`) i v nepřetržitě běžícím procesu;
+  - v `T_end + 2 h` provede **uzavření běhu** (A5) s `end_reason='period_end'`, i když bot dál běží. Výsledek je
+    `end_kind='clean'` nebo `'fault'`, potom `stopped` (`period_end`);
 - stav každých 60 s: řádek `[DECISION_JOURNAL] …`, řádek v tabulce `health` a atomicky přepsaný
   `local_learning_storage/paper_decision_journal_status.json` (`pid`, `run_id`, čítače, `stopped_reason`);
-  - řádek `health` nese `wall`, `mono`, `fault` (stav `_FAULT` přečtený **po** `inflight_*`), `inflight_n`
-    a `inflight_oldest_mono`;
-  - **vypořádáno do** `settled_mono = min(mono řádku, inflight_oldest_mono)` při `fault = 0`. Každý hook, který
-    začal před `settled_mono`, skončil a chybu by už zapsal. Ztracený tick nemůže mít čas před vstupem do hooku;
+  - **bariérový záznam** (řádek `health` i status JSON) obsahuje:
+    - `wall`, `mono`, `pid`, `run_id`;
+    - `barrier_ok` (A0 bariéra), stav `_FAULT` a `_PENDING_FAULT` přečtený **po** bariéře;
+    - `worker_lag_s`, `stopped`;
+    - `oldest_pending_boundary_wall` (sledovač otevření níže);
+  - status JSON se zapisuje i po `stopped`, dokud proces běží;
+- **sledovač probíhajících otevření** (aktivní při zapnutém flagu i po `stopped`, protože je nezávislý na toku):
+  - hook značky `boundary` (před kotvou A3) vloží `pending[(run_id, attempt_seq)] = time.time()`. Hodnota je
+    ≤ pozdějšímu `entry_wall`;
+  - hook výsledku pokusu (po návratu `open_paper_position`, i při výjimce: hook stojí ve větvi `finally`, kterou
+    obal neovlivní) položku odstraní;
+  - vlastní malý zámek s mezí 5 ms. Chyba nebo timeout → `_PENDING_FAULT = True` (důkaz úplnosti populace pak
+    chybí, §B);
+  - položka, jejíž odstranění selhalo, zůstane navždy. To je konzervativní;
 - přechod do `stopped` → nejdřív značka zastavení mimo DB (A5), pak status soubor, `control` a log. Každý krok
   je samostatně v `try`. Selhání pozdějšího kroku nezruší dřívější.
 
@@ -299,7 +338,8 @@ proběhne po uvolnění zámku. Kopírují se:
   `mode`, `max_hold_s`, `timeout_s`). Účinný limit se vypočte až **po uvolnění zámku** stejnou funkcí (`:1209`) nad
   kopií, protože funkce loguje.
 
-Worker spojuje kotvu, otevření, close a výsledek pokusu v libovolném pořadí podle `trade_id`.
+Worker spojuje kotvu a výsledek pokusu podle `ref = (run_id, attempt_seq)`. Otevření (A3 kopie), close a cestu
+spojuje podle `trade_id` jen z úspěšného `opened` téhož pokusu, v libovolném pořadí příchodu.
 
 ### A4. Cesta pozice (popisná) a štítek
 
@@ -367,18 +407,22 @@ Worker spojuje kotvu, otevření, close a výsledek pokusu v libovolném pořad�
 - pak tabulka `control(phase, T0, T_end, activation_deadline, stopped_reason, stopped_at)`;
 - **běh se trvale označí jako neukončený ještě před příjmem prvního ticku:** `runs(run_id, start, end_kind=NULL)`
   s `synchronous=FULL` pro tento zápis;
-- **čisté ukončení** (SIGTERM, celkem ≤ 2 s):
-  1. nastaví `stopped` (producenti se vrátí před zámkem);
-  2. vlákno ukončení vezme zámek (blokující, ≤ 0,5 s) a nastaví `closed = True`. Producenti kontrolují `closed`
+- **uzavření běhu** (při SIGTERM ≤ 2 s, při `period_end` v `T_end + 2 h` za běžícího bota a při každém přechodu
+  do `stopped`):
+  1. nastaví `stopped` (producenti toku se vrátí před zámkem);
+  2. vlákno uzavření vezme zámek (blokující, ≤ 0,5 s) a nastaví `closed = True`. Producenti kontrolují `closed`
      pod zámkem a nic dalšího nepřidají;
-  3. počká, až v `_INFLIGHT` nebude žádný hook (≤ 0,5 s);
+  3. opakuje bariéru (§A) až do průchodu (≤ 0,5 s);
   4. worker zpracuje zbytek toku a writer zapíše prioritní frontu;
-  5. potom přečte `_FAULT`. Při `_FAULT` zapíše `fault_at` a `end_kind='fault'`, jinak `end_kind='clean'`
-     (`synchronous=FULL`).
+  5. potom přečte `_FAULT`. Při `_FAULT` zapíše `fault_at` a `end_kind='fault'`, jinak `end_kind='clean'`, spolu
+     s `end_reason` a seznamem probíhajících otevření (`synchronous=FULL`).
   - Vypršení kroku 2 nebo 3 nebo selhání kroku 4 → `end_kind='fault'`.
-  - Jen `clean` znamená trvale vyloučenou chybu;
+  - Jen `clean` znamená trvale vyloučenou chybu.
+  - Při `stopped` z technického důvodu (disk, WAL, hlídač) se uzavře tok. Sledovač otevření a status JSON běží
+    dál (A0 bod 6);
 - **export:** běh s `end_kind ≠ 'clean'` (`NULL` po pádu, zabití nebo výpadku, nebo `'fault'`) se posuzuje
-  **pravidlem `_FAULT` pro celý `run_id`**. Výjimkou je část doložená vypořádaným snímkem TRAIN (§B kalendář);
+  **pravidlem `_FAULT` pro celý `run_id`, včetně jeho TRAIN dat**. Platnost TRAIN se tedy konečně rozhoduje až
+  v konečném exportu;
 - **při startu procesu** se žurnál nespustí ani se zapnutým flagem, pokud:
   - existuje značka `STOPPED`;
   - `control` obsahuje důvod;
@@ -421,49 +465,70 @@ před `T0` a je součástí hashe.
 - close žurnál `data/paper_open_positions.closes.sqlite` (`:3339`);
 - `closed_trades` v `cache.sqlite`.
 
-Společný atomický snímek všech tří bez zastavení bota neexistuje. Rev. 7 ho proto nepotřebuje: každý údaj má
-jediný doložitelný zdroj.
+Společný atomický snímek všech tří bez zastavení bota neexistuje. Rev. 8 proto zmrazí každý zdroj samostatně
+**konzistentním snímkem** v pevném pořadí a každý údaj odvodí z jediného snímku.
 
-- **Populace = sjednocení `trade_id`** se `entry_ts` v období (jen tři zdroje, deduplikace podle `trade_id`) ze tří
-  čtení **v tomto pořadí** v čase `t_read ≥` uzávěrky:
-  1. JSON (jedno čtení souboru nahrazovaného atomicky přes `os.replace`);
-  2. close žurnál (`mode=ro`, `query_only`, jedna čtecí transakce): `trade_id`, `position`, `closed_trade`,
-     `stage`, `created_at`;
-  3. `closed_trades` (`mode=ro`, `query_only`, jedna čtecí transakce): `trade_id`, `entry_ts`, `pnl_pct`,
-     `pnl_usd`, `outcome`, `created_at`.
+- **Pořízení snímků** v čase `t_snap ≥` uzávěrky, v tomto pořadí:
+  1. JSON: jedno čtení souboru nahrazovaného atomicky přes `os.replace` a uložení kopie bajtů;
+  2. close žurnál: `sqlite3` backup API (`src.backup(dst, pages=-1)`, jeden krok), zdroj otevřený `mode=ro`
+     s `query_only`, cíl je nový soubor mimo produkční adresáře;
+  3. `cache.sqlite` stejným způsobem.
+  - Obě DB běží v režimu `journal_mode=delete` (ověřeno read-only 2026-12-02: cache 20,8 MB, close žurnál
+    58,9 MB). Jednokrokový backup drží sdílený zámek jen po dobu kopie. E2 změří jeho délku na dvojnásobné
+    velikosti souborů a souběžný close musí doběhnout v limitech `busy_timeout` (cache 2 s, close žurnál 10 s).
+    Kopie delší než 0,5 s v E2 = před aktivací přejít na jiný způsob snímku a nechat ho znovu posoudit;
+  - okamžik uzávěrky P/L = začátek čtecí transakce backupu `cache.sqlite` (zaznamená se). Do uzávěrky patří
+    přesně projekce potvrzené před ní;
+  - uloží se kopie, jejich SHA-256 a časy. **Všechna další čtení a opakování vyhodnocení čtou jen z kopií.**
+  - Selhání pořízení: celé pořadí se opakuje po 60 s, nejvýš 10× (pravidlo předem pevné, nezávislé na datech).
+    Jinak `INSUFFICIENT_DATA`.
   - Vlastní export, ne `read_entries()` (filtr na jeden den, limit 1 001).
+- **Populace = sjednocení `trade_id`** se `entry_ts` v období ze tří snímků (jen tři zdroje, deduplikace podle
+  `trade_id`).
 - **Důkaz pokrytí** (z pořadí zápisů executoru, ověřuje E1):
   - otevření je v JSON od úspěšného `_require_paper_state_save()` (`:2467`), ještě před návratem;
   - close nejdřív commitne `prepare` do close žurnálu (`:3411`), pak zapíše projekci (`:3366`) a teprve potom
     odebere pozici z JSON (`:3368–3370`);
   - close žurnál řádky nemaže (`paper_close_journal.py` nemá `DELETE`).
-  - Otevření s `entry_ts` < `T_end` je proto v čase čtení JSON buď v JSON, nebo už v close žurnálu, kde zůstane
-    i při jeho pozdějším čtení.
+  - Otevření s `entry_ts` < `T_end`, jehož volání executoru **už skončilo**, je proto v čase snímku JSON buď
+    v JSON, nebo už v close žurnálu, kde zůstane i v jeho pozdějším snímku.
+- **Podmínky platnosti důkazu** (jinak je úplnost populace neověřená a výsledek `INSUFFICIENT_DATA`; u snímku
+  TRAIN nový `T0`):
+  - **žádné probíhající otevření s časem před hranicí období.** Platí, když existuje bariérový záznam (A0 bod 6)
+    procesu, který v době snímku běží:
+    - je zapsaný **před** snímkem JSON a nejdřív 10 min po hranici období (`T0+21 d` u TRAIN, `T_end` u TEST).
+      10 min pokrývá `worker_lag_s ≤ 30` i krok hodin;
+    - má `barrier_ok`, `_PENDING_FAULT = 0` a `oldest_pending_boundary_wall` prázdné nebo ≥ hranice.
+    - Hodnota sledovače je ≤ `entry_wall`, takže otevření s `entry_ts` < hranice by se v něm ukázalo. Procesy
+      ukončené dřív své rozpracované otevření skončily s nimi (neuložené otevření neexistuje).
+  - **žádný restart hostitele:** `btime` z `/proc/stat` je menší než začátek období (`T0` u TRAIN, začátek TEST
+    u TEST) a snímky proběhnou v témže bootu. Uložení JSON synchronizuje soubor, ne adresář
+    (`paper_trade_executor.py:808`), takže výpadek napájení by mohl vrátit starší JSON. Restart jen služby bota
+    to neovlivní;
+  - **jediné místo otevření:** statická kontrola při review (§E4), že `open_paper_position` se pro tři zdroje
+    volá jen z `p0_8_plus_live_pipeline.py:348`.
 - **Křížová kontrola:** otevření známá žurnálu rozhodnutí (A3), která ve sjednocení chybí, se přidají jako
   `no_projection` (`journal_only`) a vykážou. Ruční zásah mimo executor tak nemůže populaci tiše zmenšit.
-- **`pnl_known`** = řádek `trade_id` v té **jediné** čtecí transakci `closed_trades`, jehož `created_at`
-  (UTC text `YYYY-MM-DD HH:MM:SS` z `CURRENT_TIMESTAMP`) je ≤ **pevné uzávěrky**.
-  - Pozdější nebo nečitelný `created_at` znamená `pnl_known = 0`.
-  - `INSERT OR REPLACE` při opakované projekci čas posune jen dopředu, což je konzervativní.
-  - Výsledek tedy nezávisí na tom, kdy přesně čtení proběhlo.
+- **`pnl_known`** = řádek `trade_id` ve **snímku** `cache.sqlite`. Hodnoty `pnl_pct`, `pnl_usd` a `outcome`
+  se berou z téhož snímku.
+  - `created_at` se nepoužívá. Zachycuje okamžik `INSERT`, ne `COMMIT`, a pozdější `REPLACE`
+    (`market_stream.py:168` → `trade_executor.py:1662`) ho přepíše.
+  - Pozdější `REPLACE` ve snímku už nic nezmění.
 - **`no_projection`** = doplněk `pnl_known` mezi jedinečnými otevřeními. Podkategorie podle priority:
-  1. `quarantine` (`closed_trade.quarantined` nebo `learning_skipped` v close žurnálu: executor projekci záměrně
+  1. `timeout_no_price` (`closed_trade.exit_reason`; executor u něj nastavuje i `learning_skipped`, `:2658`);
+  2. `quarantine` (`closed_trade.quarantined` nebo `learning_skipped` v close žurnálu: executor projekci záměrně
      nezapíše, `:3354`);
-  2. `timeout_no_price` (`closed_trade.exit_reason`);
   3. `in_flight` (řádek close žurnálu bez projekce do uzávěrky);
   4. `open` (jen v JSON);
   5. `journal_only`.
   - Přítomnost v JSON a `stage` close žurnálu se vykazují **samostatně**, klasifikaci nemění.
-- **Selhání čtení** (zámek, I/O): celé čtení se opakuje po 60 s, nejvýš 10×. Na výsledek to nemá vliv, protože
-  uzávěrka je pevná. Jinak je výsledek `INSUFFICIENT_DATA`.
 - Teprve k seznamu se připojí žurnál (snímek, štítek).
-- Uloží se surový export tří čtení, `t_read` a SHA-256.
 
 **Dostupnost** (zveřejní se po dnech a zdrojích):
 - `scoreable` = existuje zmrazený snímek hranice, kotace hranice je `binance_ws` a žádný modelový příznak nemá
   `null_kind=loss`;
 - `label_known` = štítek není `unknown`;
-- `pnl_known` = projekce s `created_at` ≤ pevné uzávěrky v jediné čtecí transakci `closed_trades` (výše).
+- `pnl_known` = projekce ve snímku `cache.sqlite` (výše).
 
 **Štítek `fast_bad`** (počítá worker z průběžného souhrnu, A0/A4):
 - `r = side_sign × 1e4 × (mid / entry_price − 1)` pro platné `binance_ws` ticky symbolu, tolerance `ε = 1e-9` bps;
@@ -516,16 +581,16 @@ s `entry_ts` v TRAIN, `scoreable=1` a `label_known`. Projekce P/L není podmínk
 - TRAIN = `[T0, T0+21 d)`, mezera = `[T0+21 d, T0+22 d)`, TEST = `[T0+22 d, T0+50 d)`, `T_end = T0+50 d`;
 - zařazení podle `entry_ts`;
 - **snímek TRAIN** v `T0+21 d + 1 h` (štítky jsou hotové 61 s po vstupu): read-only export fitovací populace
-  a nezávislého seznamu, SHA-256 uložen.
-  - **Vypořádání:** snímek je platný, jen pokud existuje řádek `health` běhu zapsaný po `T0+21 d + 1 h`
-    s `fault = 0` a `settled_mono` > mono posledního `label_end` TRAIN (A0 bod 6), a `fault_at` je prázdné.
-  - Jinak je TRAIN neplatný a je potřeba nový `T0`.
-  - Pozdější chyba nebo nečistý konec téhož běhu v TEST tak zneplatní jen TEST otevření. Data TRAIN zůstanou
-    platná, protože hooky, které je mohly ovlivnit, prokazatelně doběhly bez chyby;
+  a nezávislého seznamu, SHA-256 uložen. Podmínky platnosti důkazu pokrytí (výše) musí platit, jinak nový `T0`.
+  - Fit se zmrazí, ale **platnost TRAIN dat se konečně rozhoduje v konečném exportu**. Pokud běh, z něhož TRAIN
+    pochází, skončí jinak než `clean` nebo má `fault_at`, je výsledek B `INSUFFICIENT_DATA`. Výjimka pro TRAIN
+    z rev. 7 je zrušena;
 - **termín fitu:** fit, uložení naučených parametrů a jejich hashů nejpozději `T0+22 d − 1 h`. Zmeškání = TEST
   nezačne, kohorta končí `INSUFFICIENT_DATA` a je potřeba nový `T0`;
-- **konečný snímek:** pevná uzávěrka `T_end + 2 h`. Čtení proběhne v `t_read ≥ T_end + 2 h` postupem nezávislého
-  seznamu, SHA-256 uložen. Projekce s `created_at` po uzávěrce se ignorují;
+- **konečný snímek:** po uzavření běhu `period_end` v `T_end + 2 h` (A5). Snímky se pořídí od `T_end + 2 h +
+  5 min` postupem nezávislého seznamu, SHA-256 uložen. Uzávěrka P/L je začátek backupu `cache.sqlite`;
+  - export ověří, že běh pokrývající TEST má `end_kind='clean'` s `end_reason='period_end'` (nebo dřívější
+    řádné uzavření) a že podmínky platnosti důkazu pokrytí platí;
 - **pravidlo 2 %:** podíl TEST otevření `no_projection` (doplněk `pnl_known`) ze všech jedinečných TEST otevření
   sjednocení včetně `journal_only`. Nad 2 % je výsledek `INSUFFICIENT_DATA`. Podkategorie se vykážou zvlášť.
 - TRAIN snímek i konečný snímek používají stejný postup čtení. TRAIN snímek nepotřebuje `pnl_known`.
@@ -548,9 +613,13 @@ s `entry_ts` v TRAIN, `scoreable=1` a `label_known`. Projekce P/L není podmínk
   `T_end − stopped_at > 2 d`, výsledek je `INSUFFICIENT_DATA`;
 - **čistý restart** (`end_kind='clean'`, například řízený restart bota bez změny instalovaných souborů): okna
   nedokončená v době restartu jsou `scoreable=0` / `unknown`, sběr pokračuje. Výpadek se vykáže;
-- **`_FAULT`, `end_kind='fault'` nebo nečistý konec (`end_kind` NULL)** v TEST se posuzují stejně. TEST
-  otevření běhu mají `scoreable=0` a ponechají se. Pravidlo dvou dnů se počítá od začátku běhu nebo od začátku
-  TEST, je-li pozdější. Žurnál po nečistém konci zůstane zastavený (A5);
+- **`_FAULT`, `end_kind='fault'` nebo nečistý konec (`end_kind` NULL)** se posuzují stejně, pro celý běh včetně
+  TRAIN dat (A5):
+  - běh zahrnující TRAIN → `INSUFFICIENT_DATA`;
+  - běh jen v TEST (po čistém restartu): jeho TEST otevření mají `scoreable=0` a ponechají se. Pravidlo dvou dnů
+    se počítá od začátku běhu;
+  - žurnál po nečistém konci zůstane zastavený (A5);
+- **restart hostitele** po začátku TEST → `INSUFFICIENT_DATA` (důkaz pokrytí, výše);
 - v TRAIN nebo v mezeře: technické `stopped`, nečistý konec nebo `_FAULT` → po ručním obnovení nový `T0`.
 
 **Primární metrika (TEST):**
@@ -603,7 +672,10 @@ pohybu po stopu.
   s důkazem pokrytí a `pnl_known` z jediné transakce s pevnou uzávěrkou přes `created_at`);
 - automatické pokračování po nečistém konci běhu;
 - štítek jako shoda `L(m0) = L(m1)` (nahrazeno jádrem a pásmy kotvy);
-- konzervativní čas incidentu z posledního `health` (nahrazeno pravidlem `_FAULT` pro běh bez `clean`).
+- konzervativní čas incidentu z posledního `health` (nahrazeno pravidlem `_FAULT` pro běh bez `clean`);
+- mapa `_INFLIGHT` a `settled_mono` (nahrazeno bariérou přes zásobníky vláken);
+- výjimka pro TRAIN z vypořádaného snímku (zrušena);
+- `closed_trades.created_at` jako uzávěrka (nahrazeno snímkem backup API).
 
 ## E. Review kódu, nasazení, převzetí
 
@@ -643,9 +715,16 @@ pohybu po stopu.
        `pre_t0` po `activation_deadline` a po `T_end + 2 h` (sběr se neobnoví); jednorázový zápis `T0`/`T_end`
        převzatý běžícím hlídačem; deadline v běžícím procesu;
      - **export:**
-       - projekce zapsaná mezi čtením JSON a čtením cache;
-       - pozice odebraná z JSON mezi čtením JSON a čtením close žurnálu (zůstane v populaci);
-       - projekce s `created_at` po uzávěrce → `pnl_known=0`;
+       - projekce zapsaná mezi snímkem JSON a snímkem cache;
+       - pozice odebraná z JSON mezi snímkem JSON a snímkem close žurnálu (zůstane v populaci);
+       - transakce projekce otevřená přes začátek backupu → do snímku nepatří;
+       - zápis ve stejné sekundě po uzávěrce → do snímku nepatří;
+       - následný `REPLACE` původně včasné projekce nezmění výsledek opakovaného vyhodnocení (čte se kopie);
+       - **opožděné otevření:** otevření pozastavené mezi převzetím `entry_wall` < hranice a uložením JSON →
+         bariérový záznam ukáže probíhající otevření a výsledek je `INSUFFICIENT_DATA`. Totéž platí při
+         `_PENDING_FAULT`;
+       - `btime` ≥ začátek období → `INSUFFICIENT_DATA`;
+       - `TIMEOUT_NO_PRICE` s `learning_skipped` spadne do `timeout_no_price`;
        - `quarantine` / `learning_skipped` bez projekce;
        - otevření známé jen žurnálu (`journal_only`);
        - jeden řádek nemůže být zároveň `no_projection` i `pnl_known`;
@@ -659,13 +738,16 @@ pohybu po stopu.
        v jádru;
      - **zámek u značky:** worker zastavený v kritické sekci → `mark(boundary)` vrátí ≤ 5 ms po vypršení,
        `open_paper_position` je zavolán právě jednou, `_dispatch` zvlášť pokračuje; běh je `fault`;
-     - **ukončení a pád:**
-       - pád (SIGKILL) po potvrzení štítků a před zápisem `fault_at` → export celého běhu `scoreable=0` a `unknown`,
-         i dříve potvrzené výsledky;
-       - hook rozpracovaný při ukončení (`_INFLIGHT`) → `end_kind='fault'`;
+     - **ukončení, pád a bariéra:**
+       - pád (SIGKILL) po potvrzení štítků a před zápisem `fault_at` → export celého běhu včetně TRAIN
+         `scoreable=0` a `unknown`, i dříve potvrzené výsledky; B `INSUFFICIENT_DATA`;
+       - producent pozastavený mezi selháním **první** instrukce obalu a `_FAULT` → bariéra neprojde, nevznikne
+         `clean` ani platný bariérový záznam;
+       - hook rozpracovaný při uzavření → čekání na bariéru, po 0,5 s `end_kind='fault'`;
        - výjimka hooku těsně před `closed` → `fault`;
        - čisté ukončení bez chyby → `clean`;
-       - snímek TRAIN bez vypořádaného `health` → neplatný;
+       - zdravý průchod přes `T_end + 2 h` bez SIGTERM → `period_end` uzavře běh jako `clean`, bot běží dál;
+       - rozsahy obalů nejdou určit (chybí komentář) → žurnál se neaktivuje;
    - **bypass** statický i za běhu (žádné vstupní, výstupní ani publikační primitivy);
    - **mutace** jen s behaviorálními testy.
 2. **Měření před aktivací:**
@@ -673,7 +755,11 @@ pohybu po stopu.
      žurnálu, celá `_dispatch` (p50/p99), souběh značek, zpomalený worker (`worker_lag_s`);
    - zastavený worker a writer, zahlcené fronty;
    - bajty na pokus, otevření a cestu, projekce na 60 dní (≤ 3 GiB, A5), špička DB + WAL + SHM při dávce 2 MiB
-     včetně checkpointu.
+     včetně checkpointu;
+   - **snímky exportu:** délka jednokrokového backupu kopií produkčních DB zvětšených na dvojnásobek
+     (≤ 0,5 s) a souběžný close (projekce i `prepare`) dokončený v rámci `busy_timeout`, bez `FAILED`. Měří se
+     v `tmp_path`, ne na produkčních souborech;
+   - doba bariéry (`sys._current_frames()` a průchod zásobníků) při skutečném počtu vláken bota.
 3. **Ochrana runtime dat:**
    - `tests/conftest.py` + produkční cesty žurnálu (`-wal`, `-shm`, `-journal`), status JSON a jeho dočasný soubor,
      značka `STOPPED`;
@@ -685,6 +771,9 @@ pohybu po stopu.
    - **review** zahrnuje instalované soubory, testy a `tests/conftest.py` a samostatně změny nasazovacího nástroje:
      allowlist souborů a klíčů (`deploy/research_eval/deploy_bot_files.sh:55`, `deploy_pinned.sh:38`), validátor
      flagu (`deploy_env_check.py:123`) a instalaci nového souboru;
+   - **statická kontrola jediného místa otevření:** `open_paper_position` se pro tři zdroje B volá jen
+     z `p0_8_plus_live_pipeline.py:348` (§B, důkaz pokrytí). Kontrolují se i značky `DJ_HOOK_BEGIN/END`
+     u všech obalů;
    - instalace s připnutými preimage a postimage z manifestu odvozeného ze skutečného diffu, import z připnutého
      stromu;
    - **nový soubor:** ověřit nepřítomnost (včetně visícího symlinku) při preflightu i těsně před instalací;
@@ -757,3 +846,17 @@ pohybu po stopu.
 | 2 dva průchody nedokládají stav, dvojí klasifikace | B nezávislý seznam: sjednocení s důkazem pokrytí z pořadí zápisů, `pnl_known` z jediné transakce `closed_trades` s `created_at` ≤ pevné uzávěrky, `no_projection` = doplněk s prioritou podkategorií, JSON a `stage` jen popisně, `closed_trade` pro `quarantine` / `timeout_no_price`; E1 |
 | 3 čekání `mark(boundary)` na zámek | A0 bod 1: mez 5 ms pro všechny producenty (`ingest`, `mark`, události); E1 |
 | NIT ř. 120 vs. ř. 91 (spojení) | A0 bod 4: pokus podle `ref = (run_id, attempt_seq)`, cesta podle `trade_id` jen z úspěšného `opened` |
+
+## I. Mapování re-review R7 → rev. 8
+
+| R7 | Kde |
+|---|---|
+| 2 opožděné otevření (čas před hranicí, uložení po snímku JSON) | A0 bod 6 sledovač probíhajících otevření a bariérový záznam; B podmínky platnosti důkazu; E1 |
+| 2 výpadek napájení a JSON bez `fsync` adresáře | B podmínka `btime` < začátek období a snímky v témže bootu; B zastavení v TEST; E1 |
+| 2 `created_at` (INSERT vs. COMMIT, sekundové rozlišení, `REPLACE`) | B: snímky backup API, `pnl_known` = projekce ve snímku cache, uzávěrka = začátek backupu, opakování čtou kopie; E1 tři případy |
+| 3 selhání registrace hooku před `_FAULT` | §A bariéra přes `sys._current_frames()` a rozsahy obalů; `_FAULT` čten po bariéře; A5 uzavření běhu; výjimka TRAIN zrušena (A5, B kalendář); E1 pozastavený producent |
+| 4 `period_end` bez SIGTERM | A0 bod 6 a A5: uzavření běhu při `period_end` za běžícího bota; B konečný snímek ověří `end_reason`; E1 |
+| 4 dlouhé čtení živé SQLite (rollback journal) | ověřen `journal_mode=delete` u obou DB; B jednokrokový backup, kopie mimo produkci; E2 doba backupu ≤ 0,5 s a souběžný close |
+| NIT `TIMEOUT_NO_PRICE` vs. `learning_skipped` | B priorita podkategorií |
+| NIT A3 spojení | A3 poslední odstavec |
+| NIT formulace 5 ms | A0 bod 1 |
