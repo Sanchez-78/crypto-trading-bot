@@ -1,0 +1,203 @@
+{
+ "all_descriptive": {
+  "cum_net_bps": -17079.51,
+  "cum_pnl_usd": -12.8096325,
+  "flats": 407,
+  "losses": 1155,
+  "mean_ci": {
+   "blocks": 8,
+   "lower_bps": -10.051121731789566,
+   "upper_bps": -7.116567234848485
+  },
+  "mean_net_bps": -8.509970104633782,
+  "missing_pnl_usd": 0,
+  "n": 2007,
+  "pf": 0.3985475986816969,
+  "usd_status": "OK",
+  "wins": 445,
+  "wr_pct": 22.172396611858495
+ },
+ "below_current_cut": 0,
+ "calibration": {
+  "n": 2007,
+  "pearson": 0.08471628406288427,
+  "quintiles": [
+   {
+    "mean_predicted_bps": -17.07395977868454,
+    "mean_realized_bps": -11.500573566084787,
+    "n": 401,
+    "predicted_max": -13.793020897925704,
+    "predicted_min": -20.50560968830101
+   },
+   {
+    "mean_predicted_bps": -13.043781945878914,
+    "mean_realized_bps": -8.244164588528678,
+    "n": 401,
+    "predicted_max": -12.523395007441634,
+    "predicted_min": -13.789525534825964
+   },
+   {
+    "mean_predicted_bps": -11.873314149803749,
+    "mean_realized_bps": -8.387114427860697,
+    "n": 402,
+    "predicted_max": -11.000063078724867,
+    "predicted_min": -12.519613731771994
+   },
+   {
+    "mean_predicted_bps": -9.447215654492949,
+    "mean_realized_bps": -7.216882793017456,
+    "n": 401,
+    "predicted_max": -7.494823541668044,
+    "predicted_min": -10.998229827531455
+   },
+   {
+    "mean_predicted_bps": -1.5576515004192628,
+    "mean_realized_bps": -7.204676616915424,
+    "n": 402,
+    "predicted_max": 48.43078732718662,
+    "predicted_min": -7.491762829749
+   }
+  ],
+  "spearman": 0.05583502261625252
+ },
+ "contract": "threshold_window_eval_v2",
+ "cuts": {
+  "-10": {
+   "cum_net_bps": -4633.2,
+   "cum_pnl_usd": -3.4749,
+   "eligible": false,
+   "flats": 106,
+   "holm_rejected": false,
+   "kept_minus_newly_dropped": {
+    "lower_bps": -0.5313463323942518,
+    "p_one_sided": 0.06123469132716821,
+    "upper_bps": 4.450089175385658,
+    "valid_replicates": 4000
+   },
+   "losses": 365,
+   "mean_ci": {
+    "blocks": 8,
+    "lower_bps": -10.163697435830416,
+    "upper_bps": -4.429137448559669
+   },
+   "mean_net_bps": -7.106134969325153,
+   "missing_pnl_usd": 0,
+   "n": 652,
+   "newly_dropped": {
+    "cum_net_bps": -12446.31,
+    "cum_pnl_usd": -9.3347325,
+    "flats": 301,
+    "losses": 790,
+    "mean_ci": {
+     "blocks": 8,
+     "lower_bps": -10.207277179949394,
+     "upper_bps": -8.333963457484188
+    },
+    "mean_net_bps": -9.185468634686346,
+    "missing_pnl_usd": 0,
+    "n": 1355,
+    "pf": 0.35018158542137423,
+    "usd_status": "OK",
+    "wins": 264,
+    "wr_pct": 19.48339483394834
+   },
+   "pf": 0.49876617201758194,
+   "testable": true,
+   "usd_status": "OK",
+   "wins": 181,
+   "wr_pct": 27.76073619631902
+  },
+  "-25": {
+   "cum_net_bps": -17079.51,
+   "cum_pnl_usd": -12.8096325,
+   "eligible": false,
+   "flats": 407,
+   "holm_rejected": false,
+   "losses": 1155,
+   "mean_ci": {
+    "blocks": 8,
+    "lower_bps": -10.051121731789566,
+    "upper_bps": -7.116567234848485
+   },
+   "mean_net_bps": -8.509970104633782,
+   "missing_pnl_usd": 0,
+   "n": 2007,
+   "pf": 0.3985475986816969,
+   "usd_status": "OK",
+   "wins": 445,
+   "wr_pct": 22.172396611858495
+  },
+  "0": {
+   "cum_net_bps": -58.31000000000001,
+   "cum_pnl_usd": -0.04373249999999999,
+   "eligible": false,
+   "flats": 9,
+   "holm_rejected": false,
+   "kept_minus_newly_dropped": {
+    "lower_bps": 1.9734341384991614,
+    "p_one_sided": 0.008747813046738315,
+    "upper_bps": 13.697961878208325,
+    "valid_replicates": 4000
+   },
+   "losses": 45,
+   "mean_ci": {
+    "blocks": 7,
+    "lower_bps": -7.3753984375,
+    "upper_bps": 4.851770833333334
+   },
+   "mean_net_bps": -0.5950000000000001,
+   "missing_pnl_usd": 0,
+   "n": 98,
+   "newly_dropped": {
+    "cum_net_bps": -17021.2,
+    "cum_pnl_usd": -12.7659,
+    "flats": 398,
+    "losses": 1110,
+    "mean_ci": {
+     "blocks": 8,
+     "lower_bps": -10.278521377672208,
+     "upper_bps": -7.712963156534151
+    },
+    "mean_net_bps": -8.91629125196438,
+    "missing_pnl_usd": 0,
+    "n": 1909,
+    "pf": 0.37173547868203677,
+    "usd_status": "OK",
+    "wins": 401,
+    "wr_pct": 21.00576217915139
+   },
+   "pf": 0.9553077335786004,
+   "testable": false,
+   "usd_status": "OK",
+   "wins": 44,
+   "wr_pct": 44.89795918367347
+  }
+ },
+ "end": 1796202000,
+ "evaluated_at": 1796204595.4360123,
+ "family_alpha_one_sided": 0.025,
+ "gate_population": {
+  "cum_net_bps": -17079.51,
+  "cum_pnl_usd": -12.8096325,
+  "flats": 407,
+  "losses": 1155,
+  "mean_ci": {
+   "blocks": 8,
+   "lower_bps": -10.051121731789566,
+   "upper_bps": -7.116567234848485
+  },
+  "mean_net_bps": -8.509970104633782,
+  "missing_pnl_usd": 0,
+  "n": 2007,
+  "pf": 0.3985475986816969,
+  "usd_status": "OK",
+  "wins": 445,
+  "wr_pct": 22.172396611858495
+ },
+ "label": "NO_CHANGE",
+ "min_trades": 1000,
+ "missing_prediction": 0,
+ "recommended_cut": -25.0,
+ "t0": 1795597200,
+ "verdict": "KEEP_CURRENT"
+}

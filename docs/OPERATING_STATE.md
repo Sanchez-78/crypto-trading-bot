@@ -251,6 +251,14 @@ generátory dál určují, co vstoupí.
   - ponechané se porovnávají s nově vyřazenými, Holm přes řezy −10 a 0 (jednostranně 0,025);
   - `TIGHTEN` jen opravňuje navrhnout změnu `PAPER_PROBE_MIN_NET_BPS`; postimage drop-inu jde
     k samostatnému review Codexu, automatická změna konfigurace není.
+- **Výsledek okna (2026-12-02 09:43 UTC, jeden běh, rc 0): `KEEP_CURRENT` — práh −25 zůstává.**
+  - Report `_workspace/2026-12-02_threshold_window_result.md`; výstup
+    `_workspace/threshold_window_20261202/result.json` (`d9923250…8533`).
+  - G = 2 007 obchodů: WR 22,2 % (popis), průměr −8,51 bps (CI [−10,05; −7,12]), PF 0,40.
+  - Řez −10: p 0,061, nezamítnuto. Řez 0 je netestovatelný (98 < 100 ponechaných), popisně −0,60 bps oproti −8,92.
+  - Kalibrace predikce slabá (Spearman 0,056).
+  - Nic se nemění. Výsledek jde k auditu Codexu
+    (`docs/codex_prompts/CODEX_AUDIT_THRESHOLD_WINDOW_RESULT_2026-12-02.md`).
 
 ## Experiment C1 — UZAVŘEN 2026-11-16 17:48 UTC
 
