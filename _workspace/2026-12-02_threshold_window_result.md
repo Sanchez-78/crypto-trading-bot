@@ -43,7 +43,7 @@
   - Popisně je to nejsilnější rozdíl. Ponechané obchody mají −0,60 bps, CI [−7,38; +4,85] na 7 blocích, vyřazené −8,92.
   - Stejný směr ukázal smoke test na 7 dnech **před** T0: −4,02 vs −8,93, p 0,0147.
   - I tak je průměr ponechaných záporný a CI obsahuje nulu. Kladný P/L to neprokazuje.
-  - Řez by ponechal jen ~5 % vzorků: 98 z 2 007.
+  - Řezu 0 odpovídalo 98 z 2 007 obchodů tohoto okna (4,88 %). Zbývajících 95,12 % leželo pod tímto prahem.
 - **Holm:** u −10 nic nezamítá. Řez 0 nelze schválit, takže žádný řez není způsobilý → `KEEP_CURRENT`.
 
 ## Kalibrace `predicted_net_edge_bps` (G)
@@ -55,19 +55,24 @@
 
 ## Co z toho plyne (hypotézy, ne závěry)
 
-- **Současný průzkum ztrácí ~8,5 bps na obchod při WR ~22 %.** Žádný předem povolený řez prahu to nespraví.
-  Shoduje se to s předchozím zjištěním, že signály nemají edge (TIMEOUT dominance, MFE ≪ TP).
+- **V tomto okně měly G i obě ponechané skupiny záporný průměrný čistý výsledek** (G −8,51 bps při WR 22,2 %).
+  Pravidlo nedoporučilo zpřísnění a kladná očekávaná hodnota se neprokázala.
 - **Vyšší WR u přísnějších řezů je jen popis výběru**: 27,8 % u −10 a 44,9 % u 0. Kauzálním účinkem změny prahu to není.
   WR > 50 % ani kladný P/L žádný řez nedosáhl.
 - **Řez 0 je kandidát na hypotézu pro nové, samostatně předregistrované okno.** Zatím ho nelze použít:
   - vzorek je malý;
   - P/L je i tak záporný;
-  - zpřísnění by ubralo ~95 % PAPER vzorků pro učení.
+  - v tomto okně ležely pod nulovým prahem 95,12 % obchodů; budoucí objem sběru je jen odhad.
   - Případný návrh by šel ke Codexu jako nový protokol, ne jako výklad tohoto výsledku.
-- Data pro rozpoznání ztrátového vstupu má dodat žurnál rozhodnutí a cesty pozic (návrh rev. 6, review Codexu R6 čeká).
+- Data pro rozpoznání ztrátového vstupu má dodat žurnál rozhodnutí a cesty pozic (návrh rev. 8, re-review
+  Codexu R8 čeká).
 
 ## Akce
 
 - Konfigurace, TP/SL, náklady, REAL, Stonkfly ani sběrač **beze změny** (pravidlo: `KEEP_CURRENT` → nic).
 - Audit výsledku u Codexu: `docs/codex_prompts/CODEX_AUDIT_THRESHOLD_WINDOW_RESULT_2026-12-02.md` →
   `_workspace/2026-12-02_codex_audit_threshold_window_result.md`.
+  - Verdikt **`ACCEPT_RESULT`**. Tři formulace jsou opravené podle auditu: zobecnění za okno, přesný podíl vzorků
+    a revize žurnálu.
+  - Doporučení: ponechat −25 bps. Samostatné okno pro řez 0 teď nedoporučuje, protože průměr ponechaných byl
+    v obou obdobích záporný (−4,02 a −0,60 bps). Přednost má žurnál rozhodnutí a cesty pozic.
