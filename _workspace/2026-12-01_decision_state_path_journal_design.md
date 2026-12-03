@@ -1,6 +1,6 @@
-# Návrh: záznam stavu při rozhodnutí + 1s cesta PAPER pozic, s předregistrací filtru vstupu (rev. 13, 2026-12-03)
+# Návrh: záznam stavu při rozhodnutí + 1s cesta PAPER pozic, s předregistrací filtru vstupu (rev. 14, 2026-12-03)
 
-**Stav:** návrh k Codex re-review R13. Žádný kód není napsaný ani nasazený. Vyhodnocení měřicího okna proběhlo
+**Stav:** návrh k Codex re-review R14. Žádný kód není napsaný ani nasazený. Vyhodnocení měřicího okna proběhlo
 2026-12-02 09:43 UTC (`KEEP_CURRENT`), podmínka „po okně“ je tedy splněná; implementace čeká jen na APPROVE.
 
 ## 0. Na čem stojí platnost B (rev. 9)
@@ -35,6 +35,26 @@ tento kód počítá, včetně jeho chyb.
 **Důsledek:** odpadá bariéra přes zásobníky, zneplatnění celého běhu, sledovač probíhajících otevření, sémantika
 `clean` jako podmínka platnosti a podmínky na snímek TRAIN (§D). Detekce ztrát z A0 zůstává jako best-effort
 kvalita dat a vykazuje se.
+
+**Změny rev. 14** (R13 `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r13.md`, mapování v §O):
+1. **Chyba výzkumného zápisu nezastaví bota (R13 §1):**
+   - výzkumný `INSERT` běží v `SAVEPOINT` až po provozním `INSERT`. Jeho chyba vrátí jen savepoint a provozní close
+     se commitne beze změny;
+   - tabulku zakládá aktivace, ne `prepare`;
+   - chybějící výzkumný řádek člena znamená `INSUFFICIENT_DATA`;
+   - čítač chyb je v `health`.
+2. **Pořadí odečtů hlídače (R13 §2):** nejdřív lokální kopie `_LAST_PIPELINE_TICK`, potom `paper_open_seq`. Obě
+   hodnoty jdou do jednoho řádku `health`.
+3. **Přesná aritmetika (R13 §3):**
+   - sesouhlasení vyžaduje přesnou rovnost po skutečném mapování projekce;
+   - Δ, průměry a bootstrap se počítají v přesných zlomcích (`fractions.Fraction` z hodnot `float`);
+   - ostré `> 0` tak nemůže projít kvůli zaokrouhlovacímu šumu.
+4. **Dohled nad zapisovateli DB od převzetí do exportu (R13 §4):** samostatný proces s `fanotify` (`FAN_MODIFY`
+   nese PID) na obou DB:
+   - každá změna obsahu musí pocházet od `MainPID`;
+   - `(st_dev, st_ino)` se musí shodovat se stavem při převzetí;
+   - při převzetí se provede sken horkých žurnálů pod cizím jménem;
+   - mezera v dohledu, přetečení fronty nebo cizí zapisovatel → `INSUFFICIENT_DATA`.
 
 **Změny rev. 13** (R12 `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r12.md`, mapování v §N):
 1. **Identita běhu (R12 §1):**
@@ -214,7 +234,8 @@ v rev. 9 zrušené nebo nahrazené) (R7 `_workspace/2026-12-02_codex_rereview_de
 - rev. 10: `_workspace/2026-12-02_codex_rereview_decision_state_path_journal_r9.md`. Mapování R9 je v §K;
 - rev. 11: `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r10.md`. Mapování R10 je v §L;
 - rev. 12: `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r11.md`. Mapování R11 je v §M;
-- rev. 13: `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r12.md`. Mapování R12 je v §N.
+- rev. 13: `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r12.md`. Mapování R12 je v §N;
+- rev. 14: `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r13.md`. Mapování R13 je v §O.
 
 **Změny rev. 5** (zachované v rev. 6):
 1. **Úplnost:** mezery se ztrátou jsou **uzavřené** intervaly (v rev. 6 doplněno monotónní `invalid_before_mono`).
@@ -370,6 +391,12 @@ nearchivují (`raw_truncated` v prioritním záznamu). Štítek ani příznaky t
     `run_live_tick` (A2) jedním přiřazením n-tice `(time.monotonic_ns(), threading.get_ident())`, bez zámku a I/O;
   - **(rev. 12)** `paper_open_seq` a `foreign_json_writes` z čtecí funkce executoru (A3);
   - **(rev. 13)** `pid` (`os.getpid()`) a `proc_nonce` executoru (A3);
+  - **(rev. 14) pořadí odečtů:** hlídač nejdřív uloží lokální kopii `_LAST_PIPELINE_TICK` a **až potom** zavolá
+    čtecí funkci executoru (`paper_open_seq` atd.). Obě takto získané hodnoty zapíše do téhož řádku.
+    - Pipeline má jediné vlákno a `_OPEN_SEQ` se zvýší uvnitř volání executoru, které vrátí před dalším
+      `run_live_tick`;
+    - `H` v řádku proto zahrnuje každé otevření dokončené před průchodem zapsaným v témže řádku;
+  - **(rev. 14)** `research_write_errors` = počet chyb výzkumného zápisu v `prepare` (A3);
 
   Pro B se z `health` používá potvrzení průchodu (P3) a kontinuita řádků (nedostupnost). Chybějící
   nebo `NULL` hodnoty znamenají nedoloženo, tedy `INSUFFICIENT_DATA`;
@@ -491,9 +518,20 @@ nic nemění:
   - `PaperCloseJournal.prepare(closed_trade, position, pnl, research=None)` dostane volitelný argument;
   - executor předá `position` **bez** klíče `research`, tedy se stejnými bajty jako s vypnutým flagem;
   - do argumentu `research` předá `{"research": …, "research_close": {boot_id, pid, proc_nonce, mono_ns}}`;
-  - v téže transakci `BEGIN IMMEDIATE` se po `INSERT` do `paper_close_journal` zapíše řádek
-    `paper_close_research(trade_id PRIMARY KEY, research TEXT NOT NULL)`. Tabulka vzniká
-    `CREATE TABLE IF NOT EXISTS` jen při `research is not None`;
+  - v téže transakci `BEGIN IMMEDIATE` se **po** provozním `INSERT` do `paper_close_journal` zapíše řádek
+    `paper_close_research(trade_id PRIMARY KEY, research TEXT NOT NULL)`;
+  - **(rev. 14) izolace chyby:**
+    - výzkumný `INSERT` běží uvnitř `SAVEPOINT research` ... `RELEASE`;
+    - jakákoli výjimka v tomto úseku (`sqlite3.Error`, chyba serializace) se zachytí a provede se `ROLLBACK TO
+      research` a `RELEASE`;
+    - čítač `_RESEARCH_WRITE_ERRORS += 1`, výjimka se nepropaguje;
+    - provozní `INSERT` zůstane v transakci a commitne se stejně jako bez flagu;
+    - selže-li samotný `ROLLBACK TO`, výjimka se propaguje jako chyba `prepare`. To je stejná třída chyb jako
+      selhání provozní transakce bez flagu (DB nepoužitelná);
+  - **(rev. 14)** tabulku zakládá **aktivace** samostatným `CREATE TABLE IF NOT EXISTS` ve vlastní krátké
+    transakci, ne `prepare`. Selhání = žurnál `stopped` (A0) a `prepare` dostane `research=None`;
+  - nejistý výsledek commitu se řeší stávajícím kódem (načtení existujícího close). Výzkumný řádek pak buď existuje,
+    nebo chybí, a chybějící doklad člena znamená `INSUFFICIENT_DATA` (§B);
   - u existujícího řádku (obnova, `:108`) se nic nepřepisuje;
   - s vypnutým flagem je `research=None` a SQL i bajty zůstávají beze změny;
   - provozní čtenáři (`read_entries()`, `pending()`, `get()`) novou tabulku nečtou. Pole `position` má tedy
@@ -504,9 +542,10 @@ nic nemění:
   porovná `st_ino` aktuálního souboru s inodem, který sám zapsal minule (`fstat` dočasného souboru před
   `os.replace`). Neshoda → `_FOREIGN_JSON_WRITES += 1`. Je to jen `os.stat` a porovnání, výjimka v obalu §A =
   hodnota `NULL`;
-- **čítač pro hlídače (rev. 12/13):** executor při aktivaci zaregistruje v žurnálu čtecí funkci `(_OPEN_SEQ,
-  _FOREIGN_JSON_WRITES, pid, proc_nonce)`. Hlídač ji volá bez zámku (jen čte hodnoty) a zapisuje je do `health`
-  (`paper_open_seq`, `foreign_json_writes`, `pid`, `proc_nonce`);
+- **čítač pro hlídače (rev. 12/13/14):** executor při aktivaci zaregistruje v žurnálu čtecí funkci `(_OPEN_SEQ,
+  _FOREIGN_JSON_WRITES, _RESEARCH_WRITE_ERRORS, pid, proc_nonce)`. Hlídač ji volá bez zámku (jen čte hodnoty),
+  **až po** kopii `_LAST_PIPELINE_TICK` (A0 bod 6). Hodnoty zapisuje do `health` (`paper_open_seq`,
+  `foreign_json_writes`, `research_write_errors`, `pid`, `proc_nonce`);
 - **pole se nepřenášejí** do `closed_trades`, outboxu, Firebase ani vstupů učení. Současný kód by je přenesl:
   - běžný close kopíruje `**pos` do `closed_trade` (`paper_trade_executor.py:3657`) a ten jde přes
     `market_stream.py:168` → `trade_executor.py:1653` do Firebase `.add()` (`:1671`);
@@ -710,6 +749,44 @@ Exportér proto živé DB nikdy neotevírá přes SQLite a nedrží na nich žá
     - `MainPID` používá jméno bez odkazu (krok 0) a `st_nlink = 1`. Jeho rollback žurnál je proto právě
       `<dir>/<name>-journal`, který krok 3 najde.
     DB pod jiným jménem (symbolický nebo pevný odkaz) neprojde kroky 0 a 1.
+  - **Případ R13 (rev. 14):** cizí zapisovatel pod dočasným jménem přelije stránku a spadne. Horký žurnál pak leží
+    pod zaniklým jménem a stránku nikdo nedrží. Kroky 0–5 to nevidí. Vylučuje to dohled níže: každá změna obsahu
+    DB od převzetí pochází od `MainPID`, a ten používá jediné kanonické jméno.
+- **Dohled nad zapisovateli DB (rev. 14)**, samostatná jednotka `cryptomaster-research-dbwatch` (root, jen čte,
+  bot na ni nečeká, hashovaná a spuštěná **před převzetím**):
+  - **fanotify:** `fanotify_init(FAN_CLASS_NOTIF, O_RDONLY)` a `fanotify_mark(FAN_MARK_ADD, FAN_MODIFY |
+    FAN_CLOSE_WRITE)` na soubory obou DB. Značka je vázaná na inode, ne na jméno. Každá událost nese PID
+    procesu, který soubor změnil, bez ohledu na jméno, pod kterým ho otevřel;
+  - **pravidlo:** každá událost `FAN_MODIFY` / `FAN_CLOSE_WRITE` od převzetí do konce posledního exportu má
+    `pid` = aktuální `MainPID` služby `cryptomaster`:
+    - dohled drží poslední známý `MainPID`;
+    - při neshodě jednou znovu přečte `systemctl show -p MainPID,ExecMainStartTimestampMonotonic`;
+    - shoda s novou hodnotou = zaznamenaná změna `MainPID` (restart služby; po `freeze` ho P1 stejně zneplatní);
+    - událost od jiného PID → záznam `foreign_db_write` (PID, `comm`, čas);
+    - `FAN_Q_OVERFLOW` → záznam `overflow`;
+  - **identita souboru:** dohled každých 10 s ověří, že `(st_dev, st_ino)` provozní cesty = stav při převzetí
+    a `st_nlink = 1`. Změna → záznam `db_replaced` / `nlink_changed`;
+  - **kontinuita:** dohled zapisuje každých 60 s heartbeat do vlastního souboru `research_archive/dbwatch.log`
+    (append, `fsync`). Jako `gap` se zaznamená:
+    - mezera mezi heartbeaty > 5 min;
+    - chybějící start před převzetím;
+    - **každý další start dohledu po převzetí** (zápisy během restartu dohledu nejsou pozorované);
+    - neúspěšné `fanotify_mark`;
+  - **výchozí stav při převzetí:** jednorázový sken všech lokálních připojených souborových systémů (`findmnt
+    -t ext4,xfs,btrfs,tmpfs`, `find -xdev -name '*-journal' -size +0`). Za vadný se považuje každý soubor
+    s hlavičkou horkého žurnálu (prvních 8 B `d9 d5 05 f9 20 a1 63 d7`), jehož základní jméno:
+    - neexistuje;
+    - nebo se rozvine na inode některé z obou DB pod jiným než kanonickým jménem.
+    Nález → převzetí se nepotvrdí;
+  - **vyhodnocení:** export (TRAIN i konečný) přečte `dbwatch.log` po svém R2 (u TRAIN po R1). Jakýkoli záznam
+    `foreign_db_write`, `overflow`, `db_replaced`, `nlink_changed` nebo `gap` od převzetí do konce exportu znamená
+    `INSUFFICIENT_DATA` pro TEST (u TRAIN snímku nový `T0`). Log je součástí archivu.
+
+  **Proč to stačí:** nepotvrzená stránka v DB vzniká jen zápisem (`write()`), a ten vyvolá `FAN_MODIFY`
+  s PID zapisovatele. Od převzetí tedy každou stránku zapsal `MainPID`. Ten DB otevírá jen pod kanonickým jménem
+  (krok 0, E4), takže jeho rollback žurnál je vždy `<dir>/<name>-journal`, který krok 3 najde. Pád `MainPID`
+  znamená restart a podle P1 `INSUFFICIENT_DATA`. Stav před převzetím pokrývá sken horkých žurnálů. Data TRAIN
+  i TEST navíc vznikají až po převzetí.
 - **Místo pro archiv:** archiv se zapisuje do `research_archive/` (mimo `data/`). Před exportem musí být volno ≥
   6 GiB + 3 × součet velikostí kopírovaných souborů, jinak `INSUFFICIENT_DATA`. Rezerva bota (A5) se tak nezmenší.
 - **JSON:** jedno čtení souboru nahrazovaného atomicky přes `os.replace` (otevřený deskriptor drží jednu verzi).
@@ -858,13 +935,14 @@ Exportér proto živé DB nikdy neotevírá přes SQLite a nedrží na nich žá
     - `closed_trade` bez `learning_skipped`, bez `quarantined` a s `exit_reason ≠ TIMEOUT_NO_PRICE`. To jsou
       větve, které projekci záměrně nezapisují (`paper_trade_executor.py:3354`, `:2658`).
 
-    Shodovat se musí:
-    - `entry_ts` a `exit_ts`;
-    - `pnl_usd`;
-    - `pnl_pct` podle mapování projekce z `net_pnl_pct` (`local_persistent_cache.py:354`);
-    - `outcome` podle téže funkce kanonického kontraktu, kterou volá projekce.
+    **Přesná shoda (rev. 14)** po skutečném mapování projekce (`local_persistent_cache.py:305–309`, `:358`):
+    - `entry_ts`, `exit_ts` a `pnl_usd` přímo;
+    - `pnl_pct` = `closed_trade.pnl_pct`, pokud není `None`, jinak `closed_trade.net_pnl_pct`;
+    - `outcome` = `closed_trade.outcome`, pokud není `None`, jinak `classify_outcome(pnl_pct).value`.
 
-    Porovnání je přesné, u desetinných čísel na relativní rozdíl ≤ 1e-12.
+    Čísla musí být konečná a rovnat se přesně (`==` na `float` po načtení z JSON a z SQLite `REAL`; JSON
+    serializace `repr` i SQLite `REAL` zachovávají double beze ztráty). Shodovat se musí i typ `NULL` /
+    hodnota. Žádná tolerance se nepoužívá.
   - Evaluátor volá stejnou mapovací funkci z hashovaného stromu. E1 ověří, že výsledek je shodný se skutečně
     zapsaným řádkem.
   - `INSUFFICIENT_DATA` znamená:
@@ -987,7 +1065,7 @@ s `entry_ts` v TRAIN, `scoreable=1` a `label_known`. Projekce P/L není podmínk
 **Hashe:**
 - **před `T0`** SHA-256 tohoto návrhu, všech nasazených instalovaných souborů (§E4: nový modul a šest
   hookovaných souborů, které určují `src`, hranici, kotvu, důvod učení a výzkumná pole executoru), kódu modelu, vyhodnocovacího skriptu,
-  **exportéru a jednotky jeho časovače** (pravidlo prvního automatického pokusu, pořadí kroků, pořadí ID podle
+  **exportéru a jednotky jeho časovače**, jednotky a skriptu dohledu DB (rev. 14) (pravidlo prvního automatického pokusu, pořadí kroků, pořadí ID podle
   `trade_id`). Vše se uloží do `_workspace/`;
 - **po fitu a před TEST** zvlášť SHA-256 naučených transformací, sloupců, koeficientů a číselného prahu.
 
@@ -1015,6 +1093,12 @@ s `entry_ts` v TRAIN, `scoreable=1` a `label_known`. Projekce P/L není podmínk
 - populace = otevření nezávislého seznamu v TEST s `pnl_known`;
 - `Δ = [Σ_i (keep_i ? net_i : 0) − Σ_i net_i] / N`, `keep_i` podle tříd `frozen` / `stopped_before` /
   `disputed` (výše);
+- **přesná aritmetika (rev. 14):**
+  - `net_i` = `100 × Fraction(pnl_pct)`, tedy přesná racionální hodnota sesouhlaseného `float` (§B `pnl_known`);
+  - USD = `Fraction(pnl_usd)`;
+  - všechny součty, poměry, průměry, dolní meze přes přípustná přiřazení a porovnání s nulou se počítají ve
+    `fractions.Fraction`. Zaokrouhlení vznikne jen při zobrazení;
+  - verdikt tak závisí jen na potvrzených hodnotách executoru, ne na pořadí sčítání v plovoucí čárce;
 - párový bootstrap po celých dnech TEST podle mono (všechny symboly dne spolu, stejné dny pro obě politiky):
   - statistika: poměr součtů;
   - B = 2000, `numpy.random.default_rng(7)`, výběr 28 dní s vracením;
@@ -1151,6 +1235,17 @@ pohybu po stopu.
          (`st_nlink = 2`) a pro odkaz ve složce adresáře;
        - **(rev. 13) cizí držitel:** stejný stojící zapisovatel bez odkazu, ale v jiném procesu než simulovaný
          `MainPID` → krok 3a, neplatný pokus. Se zapisovatelem `MainPID` najde krok 3 `-journal`;
+       - **(rev. 14) dohled `fanotify`** (Linux, root, souborový systém v kontejneru testu):
+         - **protipříklad R13 §4:** cizí proces otevře DB přes dočasný pevný odkaz, přelije nepotvrzenou stránku
+           projekce a spadne (`SIGKILL`). Odkaz zanikne **před** instalací sledování exportéru. Kopie projde
+           `quick_check = ok`, ale dohled má `foreign_db_write` → `INSUFFICIENT_DATA`;
+         - totéž přes symbolický odkaz a přes knihovnu SQLite, která odkazy nerozvíjí;
+         - zápis simulovaného `MainPID` → bez záznamu. Restart simulované služby se změnou `MainPID` →
+           zaznamenaná změna, bez `foreign_db_write`;
+         - náhrada DB (`os.replace`), přidání pevného odkazu, `SIGKILL` dohledu a jeho nový start, přetečení
+           fronty → `db_replaced`, `nlink_changed`, `gap`, `overflow` → `INSUFFICIENT_DATA`;
+         - sken při převzetí najde horký žurnál pod zaniklým jménem i pod jménem odkazu na DB → převzetí se
+           nepotvrdí. Prázdný žurnál a žurnál s nulovou hlavičkou nevadí;
        - **`ftruncate`** DB během kopie → `IN_MODIFY` → kopie se zahodí;
        - **kopie hlídaná přes `inotify`:**
          - zapisovatel commitne během kopírování;
@@ -1216,8 +1311,18 @@ pohybu po stopu.
            - projekci bez řádku `paper_close_research`;
            - projekci u `quarantined`;
          - **(rev. 13) mapovací funkce:** hodnoty, které evaluátor odvodí z `closed_trade` close žurnálu, jsou
-           shodné se skutečně zapsaným řádkem `closed_trades` pro běžný close i recovery (souhlas na 100 % případů
-           testu);
+           přesně shodné se skutečně zapsaným řádkem `closed_trades` pro běžný close i recovery (souhlas na 100 %
+           případů testu). Testují se i případy `pnl_pct = None` a `outcome = None` a hranice ±0,05 p. b.;
+         - **(rev. 14) protipříklad R13 §3:**
+           - 28 dní po 40 obchodech, z toho 8 doloženě vynechaných (4× `+0,125 %`, 4× `−0,125 %`);
+           - projekce jednoho záporného obchodu denně obsahuje `−0,12500000000006 %`.
+
+           Sesouhlasení → `INSUFFICIENT_DATA`. Bez podvržené projekce je Δ přesně 0 a verdikt není `FILTER_HELPS`.
+           Výsledek nezávisí na pořadí sčítání (permutace vstupu);
+         - **(rev. 14) pořadí odečtů hlídače:** test vynutí přepnutí vláken mezi odečtem `_LAST_PIPELINE_TICK`
+           a čítače. Mezi nimi pipeline dokončí otevření 1 201 a zahájí další průchod. Řádek `health` musí mít
+           `H ≥ 1201`. Ztráta dokladu 1 201 před R2 → `INSUFFICIENT_DATA`. Obrácené pořadí odečtů (mutace) test
+           shodí;
          - sirotek v `closed_trades` → `INSUFFICIENT_DATA`;
        - **výzkumná pole:** s vypnutým flagem je JSON pozice bajtově shodný se současným kódem. Se zapnutým flagem
          jsou se stavem s vypnutým flagem shodné:
@@ -1231,8 +1336,17 @@ pohybu po stopu.
            131 072 znaků. `current_reason()` a `pacing_reason()` dávají s flagem zapnutým i vypnutým stejný výsledek
            (`allow`). Pozice s 131 073 znaky dál dává `oversized_probe_position` (zachovaný test
            `tests/test_paper_learning_budget.py:258`);
-         - `prepare` s `research` zapíše oba řádky v jedné transakci. Při chybě vloženého `INSERT` nevznikne ani
-           jeden řádek a výjimka se chová jako chyba `prepare` bez flagu. Při obnově se nic nepřepíše;
+         - `prepare` s `research` zapíše oba řádky v jedné transakci. Při obnově se nic nepřepíše;
+         - **(rev. 14) injekce chyby jen do výzkumného zápisu** (zakázaný `INSERT` do `paper_close_research`,
+           chyba serializace), běžný close i `TIMEOUT_NO_PRICE` se skutečným `prepare` a obsluhou chyb executoru.
+           Očekává se:
+           - právě jeden potvrzený provozní řádek se stejnými bajty jako bez flagu;
+           - jedna finalizace a stav PAPER `READY`;
+           - další `open_paper_position()` projde;
+           - `research_write_errors = 1`;
+           - u člena TEST chybí výzkumný doklad → `INSUFFICIENT_DATA`.
+
+           Skutečná chyba provozního `INSERT` nebo commitu dál vede k `FAILED` jako bez flagu;
        - **původ:** pozice tří zdrojů s `rde_decision = "RDE_TAKE"` v TEST → `INSUFFICIENT_DATA`, v TRAIN se
          vyřadí;
        - **`keep_i` (V4):**
@@ -1281,6 +1395,9 @@ pohybu po stopu.
      - `research_close` (`paper_close_research`) u všech close;
      - sesouhlasení všech projekcí s close hlavního běhu (rev. 13);
      - kroky 0 a 3a kopie na serveru: kanonickou cestu, `st_nlink = 1` a jediného držitele `MainPID`;
+     - **(rev. 14)** dohled `fanotify` za celé `pre_t0` bez záznamu `foreign_db_write`, `gap` a `overflow`.
+       Zapisuje-li do některé DB legitimně jiný proces (např. dashboard), návrh se před `T0` přepracuje;
+     - **(rev. 14)** `research_write_errors = 0`;
      - potvrzení průchodu.
      Selhání = oprava před `T0`.
 3. **Ochrana runtime dat:**
@@ -1309,7 +1426,10 @@ pohybu po stopu.
        - výchozí unixový VFS;
        - **(rev. 13)** bot otevírá obě DB jen přes konstanty z kroku 0 (seznam všech `sqlite3.connect` na tyto
          cesty v instalovaném stromu). `WorkingDirectory` služby ani složky `data/` nejsou symbolické odkazy;
-         exportér běží jako root kvůli čtení `/proc/*/fd`.
+         exportér běží jako root kvůli čtení `/proc/*/fd`;
+       - **(rev. 14)** jádro podporuje `fanotify` (`CONFIG_FANOTIFY`, zkušební `fanotify_init` jako root
+         a událost `FAN_MODIFY` s PID na zkušebním souboru téhož souborového systému). Jednotka dohledu, její
+         skript a sken při převzetí jsou v hashi před `T0`.
        Nedoložený předpoklad = `INSUFFICIENT_DATA` pro export, nebo přepracování před `T0`;
      - výzkumná pole executoru se nedostanou do `closed_trades`, outboxu, Firebase ani učení.
      - Původ pozic se navíc ověřuje za běhu z uloženého `rde_decision` (§B), statická kontrola `RDE_TAKE` tedy
@@ -1322,6 +1442,8 @@ pohybu po stopu.
    - restart jen při nule otevřených pozic, **bez `ALLOW_OPEN_POSITIONS=1`**;
    - **převzetí:**
      - PAPER, oba REAL vypnuté, nová kohorta;
+     - **(rev. 14)** dohled DB běží a zaznamenal `MainPID` a `(st_dev, st_ino)` obou DB. Sken horkých žurnálů je bez
+       nálezu;
      - účinný flag u téhož `MainPID`: z `/proc/<pid>/environ` se čte jen jediný klíč a porovná se s `pid` ve
        stavovém souboru;
      - první řetězec pokus → kotva → `trade_id` → štítek → hook close → projekce v `closed_trades` → `completed=1`;
@@ -1463,3 +1585,12 @@ pohybu po stopu.
 | 2 `foreign_json_writes` a sken sirotků nedokládají původ P/L | §B `pnl_known`: sesouhlasení každé projekce s potvrzeným close hlavního běhu (`trade_id`, `proc_nonce`, časy, `pnl_pct`, `pnl_usd`, `outcome` podle mapování projekce); projekce u close, který ji vynechává, chybějící close nebo rozpor → `INSUFFICIENT_DATA`; P4 zdůvodnění detekce; E1 protipříklad druhé instance s `TIMEOUT_NO_PRICE`, mapovací funkce; E2 dry run |
 | 3 `research` mění výsledek `read_entries()` (limit 131 072) | A3: `paper_close_research` v téže transakci `prepare`, pole `position` beze změny; `get_open_positions()` bez `research`; `paper_close_journal.py` mezi instalovanými soubory (E4) a v hashi; E1 hranice 131 072 s `current_reason()` a zachovaný test limitu |
 | 4 rollback žurnál pod jiným jménem (symbolický odkaz) | §B kopie: krok 0 (cesta bota bez odkazů, kanonický adresář), krok 1 `O_NOFOLLOW`, `S_ISREG`, `st_nlink = 1`, krok 3a jediný držitel `MainPID` přes `/proc/*/fd`, opakování v kroku 5; „Proč to stačí“ případ R12; E4 konstanty cest a `WorkingDirectory`; E1 odkaz s přelitou stránkou, pevný odkaz, cizí držitel, upřesněné časování záměny adresáře |
+
+## O. Mapování re-review R13 → rev. 14
+
+| R13 | Kde |
+|---|---|
+| 1 chyba výzkumného `INSERT` zablokuje PAPER vstupy | A3: `SAVEPOINT research` po provozním `INSERT`, chyba vrátí jen savepoint a nepropaguje se; tabulka zakládaná při aktivaci; `research_write_errors` v `health`; chybějící doklad člena → `INSUFFICIENT_DATA`; E1 injekce chyby (jeden provozní close, jedna finalizace, `READY`, další otevření projde; skutečná provozní chyba dál `FAILED`); E2 dry run |
+| 2 potvrzující `health` se starým `H` | A0 bod 6 a A3: hlídač čte `_LAST_PIPELINE_TICK` před čítačem a obojí zapíše do jednoho řádku; E1 vynucené přepnutí vláken a mutace pořadí |
+| 3 tolerance finančních polí změní `FILTER_HELPS` | §B `pnl_known`: přesná rovnost po skutečném mapování (`pnl_pct` / `net_pnl_pct`, `outcome` / `classify_outcome`); primární metrika v `fractions.Fraction`; E1 protipříklad 28 × 40 s rozdílem `6e-14`, nulová Δ a permutace pořadí |
+| 4 nepotvrzená stránka po pádu cizího zapisovatele bez držitele | §B dohled `fanotify` (`FAN_MODIFY` s PID) od převzetí do konce exportu, identita `(st_dev, st_ino)` a `st_nlink`, kontinuita (heartbeat, každý další start = `gap`), sken horkých žurnálů při převzetí; „Proč to stačí“; E1 protipříklad pádu přes dočasný odkaz; E2 dry run bez cizích zápisů; E4 podpora `fanotify` a hash dohledu; převzetí |
