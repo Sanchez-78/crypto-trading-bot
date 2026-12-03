@@ -1,6 +1,6 @@
-# Návrh: záznam stavu při rozhodnutí + 1s cesta PAPER pozic, s předregistrací filtru vstupu (rev. 11, 2026-12-03)
+# Návrh: záznam stavu při rozhodnutí + 1s cesta PAPER pozic, s předregistrací filtru vstupu (rev. 12, 2026-12-03)
 
-**Stav:** návrh k Codex re-review R11. Žádný kód není napsaný ani nasazený. Vyhodnocení měřicího okna proběhlo
+**Stav:** návrh k Codex re-review R12. Žádný kód není napsaný ani nasazený. Vyhodnocení měřicího okna proběhlo
 2026-12-02 09:43 UTC (`KEEP_CURRENT`), podmínka „po okně“ je tedy splněná; implementace čeká jen na APPROVE.
 
 ## 0. Na čem stojí platnost B (rev. 9)
@@ -35,6 +35,28 @@ tento kód počítá, včetně jeho chyb.
 **Důsledek:** odpadá bariéra přes zásobníky, zneplatnění celého běhu, sledovač probíhajících otevření, sémantika
 `clean` jako podmínka platnosti a podmínky na snímek TRAIN (§D). Detekce ztrát z A0 zůstává jako best-effort
 kvalita dat a vykazuje se.
+
+**Změny rev. 12** (R11 `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r11.md`, mapování v §M):
+1. **Čas hranice (R11 §2):**
+   - `research_ref` nese `boundary_mono_ns` odečtený při vytvoření značky;
+   - doložená akce (třídy 1 a 2) vyžaduje `TEST_start_mono ≤ boundary_mono_ns ≤ open_mono_ns < T_end_mono`,
+     jinak `disputed`.
+2. **Úplná řada otevření (R11 §3):**
+   - `health` nese skutečný čítač `paper_open_seq` = `H`;
+   - čísla `1 … H` hlavního procesu musí mít v R1 ∪ R2 právě jedno `trade_id`, takže se odhalí i ztracený konec řady;
+   - kontrola cizího zápisu JSON přes inode při každém vlastním uložení (`foreign_json_writes`);
+   - procesní zámek se nepoužívá, protože by měnil chování při vypnutém flagu; detekce pokrývá všechny cesty
+     zásahu do dat hlavního procesu.
+3. **Únik `research` (R11 §4):**
+   - `closed_trade` (běžný close i `TIMEOUT_NO_PRICE`) a vstup následných účinků dostanou očištěnou kopii;
+   - E1 porovná skutečné argumenty Firebase `.add()` a `learner.record_close()`.
+4. **Kopie přes držené deskriptory (R11 §5):**
+   - `openat` a sledování na `/proc/self/fd`;
+   - shoda `(st_dev, st_ino)` na obou koncích;
+   - fronta vyčtená do `EAGAIN`;
+   - `ftruncate` se počítá jako `IN_MODIFY`;
+   - E4 ověří knihovnu Pythonu bota (bez atomického zápisu, `mmap_size = 0`, `ext4`, `delete`).
+5. **NIT:** nesoulad UTC a mono se jen vykáže (§B i E1). Sken sirotků spojuje se všemi autoritativními ID.
 
 **Změny rev. 11** (R10 `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r10.md`, mapování v §L):
 1. **`POSITIVE_PL` se spornými obchody (R10.1):**
@@ -157,7 +179,8 @@ v rev. 9 zrušené nebo nahrazené) (R7 `_workspace/2026-12-02_codex_rereview_de
 - rev. 8: `_workspace/2026-12-02_codex_rereview_decision_state_path_journal_r7.md`. Mapování R7 je v §I;
 - rev. 9: `_workspace/2026-12-02_codex_rereview_decision_state_path_journal_r8.md`. Mapování R8 je v §J;
 - rev. 10: `_workspace/2026-12-02_codex_rereview_decision_state_path_journal_r9.md`. Mapování R9 je v §K;
-- rev. 11: `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r10.md`. Mapování R10 je v §L.
+- rev. 11: `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r10.md`. Mapování R10 je v §L;
+- rev. 12: `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r11.md`. Mapování R11 je v §M.
 
 **Změny rev. 5** (zachované v rev. 6):
 1. **Úplnost:** mezery se ztrátou jsou **uzavřené** intervaly (v rev. 6 doplněno monotónní `invalid_before_mono`).
@@ -311,6 +334,7 @@ nearchivují (`raw_truncated` v prioritním záznamu). Štítek ani příznaky t
   - `wall`, `mono`, `boot_id`, čítače, `_FAULT`, `worker_lag_s`, `stopped`;
   - **(rev. 10)** `last_pipeline_tick_mono` a `last_pipeline_tick_thread`. Zapisuje je hook na začátku
     `run_live_tick` (A2) jedním přiřazením n-tice `(time.monotonic_ns(), threading.get_ident())`, bez zámku a I/O;
+  - **(rev. 12)** `paper_open_seq` a `foreign_json_writes` z čtecí funkce executoru (A3);
 
   Pro B se z `health` používá potvrzení průchodu (P3) a kontinuita řádků (nedostupnost). Chybějící
   nebo `NULL` hodnoty znamenají nedoloženo, tedy `INSUFFICIENT_DATA`;
@@ -368,9 +392,11 @@ zpráva události ≤ 8 KiB, ukončení ≤ 2 s.
 - **Hranice:**
   - U otevření se značka `boundary` vloží **po úspěšné finální revalidaci, těsně před kotvou vstupu (A3)
     a `open_paper_position`**.
-  - **(rev. 11)** Tentýž hook přečte `collecting = not stopped and not _FAULT` (modulové proměnné) a přidá do
-    `extra` hodnotu `research_ref = (run_id, attempt_seq, collecting)`. Selhání hooku v obalu §A znamená, že
-    `research_ref` chybí (třída `disputed`). Volání executoru proběhne beze změny.
+  - **(rev. 11/12)** Tentýž hook **v rámci vytvoření značky** přečte `collecting = not stopped and not _FAULT`
+    (modulové proměnné) a `boundary_mono_ns` (týž `mono_ns`, který dostane značka; při `stopped` se značka do toku
+    nevloží, odečet se provede stejně). Do `extra` přidá `research_ref = (run_id, attempt_seq, collecting,
+    boundary_mono_ns)`. Selhání hooku v obalu §A znamená, že `research_ref` chybí (třída `disputed`). Volání
+    executoru proběhne beze změny.
   - U odmítnutých pokusů se vloží v okamžiku zpracování (`boundary_kind=late`). Jejich příznaky jsou jen auditní.
 - **Příznaky** (zmrazené; `m_b`, `bid_b`, `ask_b` = kotace hranice; okna v monotónním čase končí v `t_b`; každé
   okno musí být úplné podle A0, jinak ztrátový `NULL`):
@@ -424,9 +450,25 @@ nic nemění:
   `None`, tedy anomálie původu;
 - pod `_POSITION_LOCK` těsně před `_require_paper_state_save()`: `_OPEN_SEQ += 1`, `research.open_seq =
   _OPEN_SEQ`. Při `OSError` (`:2469`) se ve stejném zamčeném úseku `_OPEN_SEQ -= 1`;
-- v `prepare` close (`:3411`) se do ukládané `position` přidá `research_close = {boot_id, pid, mono_ns}`;
-- pole se **nepřenášejí** do `closed_trades`, outboxu, Firebase ani vstupů učení. E1 ověří bajtovou shodu těchto
-  výstupů se stavem s vypnutým flagem;
+- v `prepare` close (`:3411`) se do kopie `position` ukládané do close žurnálu přidá `research_close = {boot_id,
+  pid, mono_ns}`. Při obnově už připraveného close (`paper_close_journal.py:108`) se zachová původní;
+- **kontrola cizího zápisu JSON (rev. 12):** při každém vlastním uložení JSON executor těsně před `os.replace`
+  porovná `st_ino` aktuálního souboru s inodem, který sám zapsal minule (`fstat` dočasného souboru před
+  `os.replace`). Neshoda → `_FOREIGN_JSON_WRITES += 1`. Je to jen `os.stat` a porovnání, výjimka v obalu §A =
+  hodnota `NULL`;
+- **čítač pro hlídače (rev. 12):** executor při aktivaci zaregistruje v žurnálu čtecí funkci `(_OPEN_SEQ,
+  _FOREIGN_JSON_WRITES)`. Hlídač ji volá bez zámku (čtení dvou celých čísel) a zapisuje do `health`
+  (`paper_open_seq`, `foreign_json_writes`);
+- **pole se nepřenášejí** do `closed_trades`, outboxu, Firebase ani vstupů učení. Současný kód by je přenesl:
+  - běžný close kopíruje `**pos` do `closed_trade` (`paper_trade_executor.py:3657`) a ten jde přes
+    `market_stream.py:168` → `trade_executor.py:1653` do Firebase `.add()` (`:1671`);
+  - `learner.record_close` dostane sloučené `**pos` (`:3317`, `:3527`).
+
+  Proto se při sestavení `closed_trade` v běžné větvi (`:3657`) i ve větvi `TIMEOUT_NO_PRICE` (`:2653`) vyjmou
+  klíče `research` a `research_close`. Pro následné účinky (`:3382`, včetně recovery) se předá očištěná kopie
+  `entry["position"]`. Úplná výzkumná pozice zůstane jen v otevřeném JSON a v poli `position` close žurnálu.
+  E1 porovná se stavem s vypnutým flagem skutečný argument Firebase `.add()`, `learner.record_close()`, řádek SQL
+  a V5 událost;
 - jsou to jen přiřazení a čtení monotónních hodin, žádné I/O navíc (pole se uloží v existujícím zápisu JSON
   a close žurnálu).
 
@@ -565,23 +607,33 @@ Exportér proto živé DB nikdy neotevírá přes SQLite a nedrží na nich žá
 
 - **Kopie DB bez zámků** (obě DB běží v `journal_mode=delete`, ověřeno read-only 2026-12-02: cache 20,8 MB, close
   žurnál 58,9 MB). Pro každou DB:
-  1. založ `inotify` (Linux, `ctypes`):
-     - na souboru DB: `IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF`;
-     - na jeho adresáři: `IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO`;
-  2. ověř, že `<db>-journal` neexistuje;
-  3. zkopíruj bajty souboru (`O_RDONLY`, bloky 1 MiB) do archivu;
-  4. ověř, že `<db>-journal` stále neexistuje, a neblokujícím čtením, že **ve frontě inotify není žádná událost**
-     týkající se DB nebo jejího `-journal` (včetně `IN_Q_OVERFLOW`);
-  5. jinak kopii zahoď a opakuj po 1 s, nejvýš 30 pokusů. Pak `INSUFFICIENT_DATA` (u TRAIN nový `T0`);
-  6. nad kopií v archivu proběhne `PRAGMA quick_check` (`mode=ro`) s výsledkem `ok`.
+  1. otevři adresář DB (`O_DIRECTORY`) a DB přes `openat(dirfd, name, O_RDONLY)`. Oba deskriptory drž po celý
+     pokus a ověř, že `(st_dev, st_ino)` obou odpovídá `os.stat` provozní cesty;
+  2. založ `inotify` (Linux, `ctypes`) na **tytéž objekty** přes `/proc/self/fd/<fd>`:
+     - na DB: `IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF`;
+     - na adresáři: `IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF`;
+  3. ověř, že `<db>-journal` neexistuje (`os.stat(name + "-journal", dir_fd=dirfd)`);
+  4. zkopíruj bajty **z drženého deskriptoru DB** (`os.pread`, bloky 1 MiB) do archivu;
+  5. ověř:
+     - `<db>-journal` relativně k drženému adresáři stále neexistuje;
+     - `(st_dev, st_ino)` provozní cesty adresáře i DB se stále shoduje s drženými deskriptory;
+     - fronta `inotify` přečtená neblokujícím čtením až do `EAGAIN` **neobsahuje žádnou událost** týkající se DB,
+       jejího `-journal` ani adresáře samotného (včetně `IN_IGNORED`, `IN_Q_OVERFLOW`); chyba čtení fronty
+       = neplatné;
+  6. jinak kopii zahoď a opakuj po 1 s, nejvýš 30 pokusů. Pak `INSUFFICIENT_DATA` (u TRAIN nový `T0`);
+  7. nad kopií v archivu proběhne `PRAGMA quick_check` (`mode=ro`) s výsledkem `ok`. Kontroluje jen strukturu,
+     původ P/L dokládají kroky 1–5.
 
-  **Proč to stačí:**
-  - Soubor DB mění jen `write()`: zápis transakce, přelití cache před commitem, rollback i obnova horkého journalu.
-    Bot nepoužívá `mmap` (`PRAGMA mmap_size = 0`, ověří E4 na serverovém `sqlite3`, žádný kód ho nemění).
-  - Každý `write()` vyvolá `IN_MODIFY`. Kopie bez události je tedy bajtovým obrazem souboru, který se během
-    kopírování neměnil.
-  - Bez `-journal` na začátku neběží žádná zapisující transakce, která by už soubor změnila. Režim `delete` zapisuje
-    do DB jen při existujícím `-journal`. Obraz je proto poslední potvrzený stav.
+  **Proč to stačí** (za předpokladů ověřených v E4: lokální `ext4`, standardní unixový VFS knihovny, kterou používá
+  Python bota, bez `SQLITE_ENABLE_ATOMIC_WRITE` / `SQLITE_ENABLE_BATCH_ATOMIC_WRITE` v `PRAGMA compile_options`,
+  `mmap_size = 0`, obě DB v `journal_mode=delete`; jinak `INSUFFICIENT_DATA`):
+  - Obsah souboru DB se mění jen `write()` a délka jen `ftruncate()`. Obojí vyvolá `IN_MODIFY` na sledovaném
+    inodu. Kopie bez události je tedy bajtovým obrazem téhož souboru, který se během kopírování neměnil.
+  - Bez atomického zápisu VFS zapisuje SQLite v režimu `delete` do DB jen při existujícím `-journal`, který
+    vzniká v témže adresáři. Neexistence `-journal` na začátku a žádné vytvoření během kopie znamenají, že kopie
+    je poslední potvrzený stav.
+  - Záměna adresáře nebo DB za jinou kopii mezi kroky změní `(st_dev, st_ino)` provozní cesty, nebo vyvolá
+    `IN_MOVE_SELF` / `IN_DELETE_SELF`. Kopie se zahodí.
   - Případ R10 (přelitá nepotvrzená stránka a pak `ROLLBACK`) vyvolá `IN_MODIFY` a kopie se zahodí.
 - **Místo pro archiv:** archiv se zapisuje do `research_archive/` (mimo `data/`). Před exportem musí být volno ≥
   6 GiB + 3 × součet velikostí kopírovaných souborů, jinak `INSUFFICIENT_DATA`. Rezerva bota (A5) se tak nezmenší.
@@ -677,12 +729,28 @@ Exportér proto živé DB nikdy neotevírá přes SQLite a nedrží na nich žá
       `research_close.mono_ns` leží v `[freeze, R2]` v témže bootu, má `research.pid` a `research_close.pid` =
       `MainPID`. Close člena bez `research_close` nebo s jiným PID → `INSUFFICIENT_DATA`. Druhá instance (např.
       `python main.py`, `main.py:28`) se zapnutým flagem zapíše svůj PID. S vypnutým flagem zapíše pozici či close
-      bez pole. Obojí se odhalí, i když běžela kratší dobu než minutu;
-    - **kontinuita:** množina `research.open_seq` všech pozic (všech zdrojů) s `(boot_id, pid) = (freeze.boot_id,
-      MainPID)` v sjednocení kopií R1 a R2 je přesně `{1, …, max}`. Mezera znamená ztracené otevření (obnova
-      úložiště, přepsání JSON cizím procesem) → `INSUFFICIENT_DATA`. Nezávisí to na inode ani velikosti souborů;
+      bez pole;
+    - **cizí zápis JSON:** `foreign_json_writes` ve všech řádcích `health` od `freeze` do R2 je 0. Jinak
+      `INSUFFICIENT_DATA`;
+    - **úplná řada otevření až po skutečný čítač:** potvrzující řádek `health` (P3) nese `H = paper_open_seq`
+      hlavního procesu. V sjednocení kopií R1 a R2 musí mít každé číslo `1 … H` pozic s `(boot_id, pid) =
+      (freeze.boot_id, MainPID)` **právě jedno** `trade_id`. Čísla > H (otevření po odečtu) se jen vykážou.
+      Ztráta posledního otevření bez následujícího otevření se tak odhalí. Nezávisí to na
+      inode ani velikosti souborů. Čítač se zvyšuje těsně před uložením, takže `H` přečtené během rozpracovaného
+      uložení může vést jen ke konzervativnímu `INSUFFICIENT_DATA`;
+    - **proč stačí detekce a ne procesní zámek:**
+      - zámek by měnil chování bota i s vypnutým flagem (rozpor s §A);
+      - zámek by mohl zablokovat další procesy, které importují executor (dashboard, testy).
+      Populace jsou jen rozhodnutí `MainPID`. Ztracené otevření cizí instance do ní nepatří. Cizí zásah do dat
+      hlavního procesu se odhalí:
+      - v JSON přes `foreign_json_writes` a R2;
+      - v close žurnálu přes `research_close`;
+      - v `closed_trades` přes sken sirotků;
+      - ztráta vlastních otevření přes řadu `1 … H`;
     - **sken sirotků:** v kopii `cache.sqlite` z R1 se projdou všechny řádky `closed_trades` se `entry_ts` v TEST
-      a jedním ze tří zdrojů. Řádek, jehož `trade_id` není v populaci R1, znamená `INSUFFICIENT_DATA`.
+      a jedním ze tří zdrojů. Nejdřív se spojí se **všemi** `trade_id` z JSON a close žurnálu (R1 ∪ R2, bez filtru
+      populace). Řádek bez autoritativního ID znamená `INSUFFICIENT_DATA`. U dohledaného ID rozhoduje o členství
+      mono (výše).
 - **Křížová kontrola:** otevření známá žurnálu rozhodnutí (A3), která ve sjednocení chybí, se přidají jako
   `no_projection` (`journal_only`) a vykážou.
 - **`pnl_known`** = řádek `trade_id` v **archivované kopii** `cache.sqlite` z R1. Hodnoty `pnl_pct`, `pnl_usd`
@@ -709,6 +777,11 @@ Exportér proto živé DB nikdy neotevírá přes SQLite a nedrží na nich žá
 - `pnl_known` = projekce v archivované kopii `cache.sqlite` z R1 (výše).
 
 **Akce filtru `keep_i` v TEST (V4, rev. 10/11)**, třídy podle priority:
+**Podmínka doložené akce (rev. 12):** třídy 1 a 2 platí jen pro pozici s `research.ref` ze stejného bootu a
+s `TEST_start_mono ≤ ref.boundary_mono_ns ≤ research.open_mono_ns < T_end_mono` (u třídy 1 navíc `boundary_mono`
+snímku = `ref.boundary_mono_ns`). Hranice před `TEST_start_mono` (pipeline pozastavená mezi značkou a executorem
+přes fit), chybějící nebo nekonzistentní `ref` → třída 3. Model se tak nikdy nepoužije na hranici před `freeze`.
+
 1. **`frozen`:** trvale uložený snímek hranice spojený s `trade_id` existuje.
    - `keep_i = (scoreable = 0) or (skóre ≤ práh)`;
    - platí bez ohledu na pozdější pád, zastavení nebo interval od posledního `health`.
@@ -901,7 +974,11 @@ pohybu po stopu.
   - zařazení TEST podle `entry_ts` je nahrazeno monotónním `open_mono_ns` od `freeze`;
   - `bot_pids`, `st_ino`/`st_size` a `btime` jsou nahrazeny poli `research` (PID, `open_seq`) a
     `ExecMainStartTimestampMonotonic` < `freeze`;
-  - kontroly `-journal` + čítač na offsetu 24 jsou nahrazeny kopií hlídanou přes `inotify`.
+  - kontroly `-journal` + čítač na offsetu 24 jsou nahrazeny kopií hlídanou přes `inotify`;
+- **rev. 12:**
+  - kontrola řady `{1, …, max}` je nahrazena řadou `1 … H` se skutečným čítačem;
+  - sledování podle cesty je nahrazeno drženými deskriptory;
+  - pravidlo E1 „nesoulad UTC/mono → `INSUFFICIENT_DATA`“ je nahrazeno vykázáním.
 
 ## E. Review kódu, nasazení, převzetí
 
@@ -943,6 +1020,9 @@ pohybu po stopu.
        `pre_t0` po `activation_deadline` a po `T_end + 3 h` (sběr se neobnoví); jednorázový zápis `T0`/`T_end`
        převzatý běžícím hlídačem; deadline v běžícím procesu;
      - **export** (nad soubory v `tmp_path`, souběžný zapisovatel v **jiném procesu**):
+       - **záměna adresáře** mezi založením sledování a otevřením zdroje, s rollbackem v náhradní DB → neshoda
+         `(st_dev, st_ino)` nebo `IN_MOVE_SELF` → kopie se zahodí;
+       - **`ftruncate`** DB během kopie → `IN_MODIFY` → kopie se zahodí;
        - **kopie hlídaná přes `inotify`:**
          - zapisovatel commitne během kopírování;
          - je rozpracovaný při kroku 2 nebo 4;
@@ -967,8 +1047,9 @@ pohybu po stopu.
            last_pipeline_tick_mono < R2_start_mono` → `INSUFFICIENT_DATA`. Po uvolnění se člen objeví v R2 →
            `INSUFFICIENT_DATA`;
          - **otevření zahájené po `t1`, které je už v obou čteních** (krok UTC zpět, `entry_ts` v TEST): do populace
-           nepatří, protože `open_mono_ns ≥ T_end_mono`. Je anomálií původu, pokud `entry_ts` leží v TEST, tedy
-           `INSUFFICIENT_DATA`;
+           nepatří, protože `open_mono_ns ≥ T_end_mono`. Nesoulad UTC a mono se jen vykáže (členství určuje mono);
+         - **pozastavení po vytvoření značky a před vstupem do executoru** přes kopii TRAIN, fit a `TEST_start_mono`:
+           `boundary_mono_ns < TEST_start_mono ≤ open_mono_ns` → člen populace, třída `disputed`;
          - **přechodný krok UTC vpřed v TRAIN:** otevření s datem TEST, ale `open_mono_ns` < `freeze`, se do TEST
            nezařadí a fit nepoužije žádná data fyzicky po kopii TRAIN;
          - `trade_id` z R1 chybí v R2 → `INSUFFICIENT_DATA`;
@@ -985,9 +1066,17 @@ pohybu po stopu.
          - **obnova obsahu close žurnálu nebo JSON při stejném inode a velikosti:** chybějící `open_seq` →
            `INSUFFICIENT_DATA`;
          - `OSError` při uložení vrátí čítač, řada `open_seq` zůstane souvislá;
+         - **ztráta posledního otevření** (obnova close žurnálu i JSON, číslo `H` bez následujícího otevření) →
+           chybí `trade_id` pro číslo `H` → `INSUFFICIENT_DATA`;
+         - **druhá instance přepíše JSON a hlavní proces ho vzápětí přepíše zpět:** `foreign_json_writes > 0` →
+           `INSUFFICIENT_DATA`;
          - sirotek v `closed_trades` → `INSUFFICIENT_DATA`;
        - **výzkumná pole:** s vypnutým flagem je JSON pozice bajtově shodný se současným kódem. Se zapnutým flagem
-         jsou `closed_trades`, outbox a Firebase payloady bajtově shodné se stavem s vypnutým flagem;
+         jsou se stavem s vypnutým flagem shodné:
+         - skutečný argument Firebase `.add()` z `_save_paper_trade_closed`;
+         - argument `learner.record_close()`;
+         - řádek `closed_trades` a V5 událost;
+         - to vše v běžném close, `TIMEOUT_NO_PRICE` i recovery;
        - **původ:** pozice tří zdrojů s `rde_decision = "RDE_TAKE"` v TEST → `INSUFFICIENT_DATA`, v TRAIN se
          vyřadí;
        - **`keep_i` (V4):**
@@ -1053,8 +1142,13 @@ pohybu po stopu.
      - `run_live_tick` volá jen vlákno `p0-8-plus-live-pipeline` (`:461`, včetně synchronních volání neurálního
        plánovače z téhož vlákna) a spouštěcí funkce vlákna se v procesu volá jednou (`bot2/main.py:1719`);
      - značka průchodu je první příkaz `run_live_tick`;
-     - **(rev. 11)** bot nikde nenastavuje `PRAGMA mmap_size` a serverový `sqlite3` vrací pro nové spojení
-       `mmap_size = 0` (předpoklad kopie hlídané `inotify`);
+     - **(rev. 11/12)** předpoklady kopie hlídané `inotify`, ověřené na knihovně SQLite, kterou načítá **Python
+       bota** (`sqlite3.sqlite_version`, `PRAGMA compile_options`):
+       - bez `ENABLE_ATOMIC_WRITE` a `ENABLE_BATCH_ATOMIC_WRITE`;
+       - pro nové spojení `mmap_size = 0` a bot ho nikde nenastavuje;
+       - obě DB v `journal_mode=delete` na lokálním `ext4` (`findmnt`);
+       - výchozí unixový VFS.
+       Nedoložený předpoklad = `INSUFFICIENT_DATA` pro export, nebo přepracování před `T0`;
      - výzkumná pole executoru se nedostanou do `closed_trades`, outboxu, Firebase ani učení.
      - Původ pozic se navíc ověřuje za běhu z uloženého `rde_decision` (§B), statická kontrola `RDE_TAKE` tedy
        není jediným důkazem. Neplatí-li to, P3 se před aktivací přepracuje a jde znovu k review;
@@ -1185,3 +1279,16 @@ pohybu po stopu.
 | 4 kopie s přelitou nepotvrzenou stránkou a `ROLLBACK` | §B kopie hlídaná přes `inotify` (`IN_MODIFY` na DB, vytvoření `-journal`), `mmap_size = 0` (E4); E1 případ R10 a obnova horkého journalu mezi kontrolami |
 | 4 místo pro archiv | §B `research_archive/` mimo `data/`, kontrola volna 6 GiB + 3 × velikost |
 | NIT archiv vstupů TRAIN | §B archiv: kopie výzkumné DB backup API v okně TRAIN, hash se snímkem TRAIN |
+
+## M. Mapování re-review R11 → rev. 12
+
+| R11 | Kde |
+|---|---|
+| 2 hranice před fitem, otevření v TEST (look-ahead) | A2 `research_ref.boundary_mono_ns` z vytvoření značky; §B podmínka doložené akce `TEST_start_mono ≤ boundary ≤ open < T_end_mono`, jinak `disputed`; E1 pozastavení mezi značkou a executorem přes fit |
+| 3 ztráta posledního otevření | A0 `health.paper_open_seq`; §B P4 řada `1 … H` s právě jedním `trade_id`; E1 |
+| 3 druhá instance přepsaná hlavním procesem | A3 kontrola inode při vlastním uložení JSON (`foreign_json_writes`), P4; zdůvodnění, proč detekce místo zámku; E1 |
+| 4 `research` uniká do Firebase a `learner.record_close` | A3 vyjmutí z `closed_trade` (`:3657`, `:2653`) a očištěná kopie pro účinky (`:3382`, recovery); E1 skutečné argumenty `.add()` a `record_close()` |
+| 5 sledování podle cesty, záměna adresáře | §B kopie: `O_DIRECTORY` + `openat`, `inotify` na `/proc/self/fd`, `pread` z drženého fd, `(st_dev, st_ino)` na obou koncích, fronta do `EAGAIN`, `IN_IGNORED`/`IN_Q_OVERFLOW`; E1 záměna adresáře |
+| 5 `ftruncate`, atomický zápis VFS | §B „Proč to stačí“ s předpoklady; E4 `compile_options`, `mmap_size`, `ext4`, `delete` u knihovny Pythonu bota; E1 `ftruncate` |
+| 1 `stopped_before`: odečet součástí vytvoření značky | A2 (rev. 11/12) |
+| NIT nesoulad UTC/mono, sken sirotků | §B vykázání; sken nejdřív se všemi autoritativními ID; E1 sjednoceno |
