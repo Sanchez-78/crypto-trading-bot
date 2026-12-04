@@ -781,3 +781,229 @@ def test_freeze_row_uses_one_snapshot_of_items():
     row = SwappingRow(payload=None)
     frozen = pdj.DecisionJournal._freeze_row(row)
     assert frozen == {"payload": None} and row.calls == 1
+
+
+# ── phase 1b: anchor join, fast_bad label, path segments (A3, A4, §B label) ─────────────────────────────
+import struct as _struct
+import zlib as _zlib
+
+PX = 100.0
+
+
+def _tick_at(j, clock, t_ns, bps=0.0, src="binance_ws", sym="A"):
+    """Tick whose mid is PX * (1 + bps/1e4) at absolute mono t_ns."""
+    clock.t = t_ns
+    mid = PX * (1 + bps / 1e4)
+    j.ingest(sym, mid - 0.005, mid + 0.005, 1.0, 1.0, True, src)
+
+
+def _open_path(j, clock, t0, m1_off_ns=10_000_000, entry_ts=None, side="BUY", tid="T1", sym="A", hold_s=600):
+    m0, m1 = t0, t0 + m1_off_ns
+    wall = 1_800_000_000.5
+    j.put_event("attempt", {"attempt_seq": 1, "run_ref": "x", "status": "opened", "trade_id": tid,
+                            "anchor": {"m0": m0, "m1": m1, "entry_wall": wall}})
+    j.put_event("open", {"trade_id": tid, "symbol": sym, "side": side, "entry_price": PX,
+                         "entry_ts": wall if entry_ts is None else entry_ts, "effective_hold_s": hold_s})
+    j.worker_step()
+    return m0, m1
+
+
+def _run_label(tmp_path, offsets_bps, m1_off_ns=10_000_000, **kw):
+    """Ticks every second 10 s before entry .. 75 s after, overridden at given offsets (s -> bps)."""
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    base = 10_000 * NS
+    for k in range(-10, 0):
+        _tick_at(j, clock, base + k * NS)
+    j.worker_step()
+    m0, m1 = _open_path(j, clock, base, m1_off_ns=m1_off_ns, **kw)
+    times = {int(base + k * NS): 0.0 for k in range(1, 76)}
+    for off_s, bps in offsets_bps.items():
+        times[int(base + off_s * NS)] = bps
+    for t_ns in sorted(times):
+        _tick_at(j, clock, t_ns, times[t_ns])
+        j.worker_step()
+    clock.t = m1 + 72 * NS
+    j.worker_step()          # schedules label_end and raw0_end marks
+    j.worker_step()          # processes them
+    j.put_event("close", {"trade_id": kw.get("tid", "T1"), "exit_reason": "TIMEOUT", "close_mono_ns": clock.t})
+    j.worker_step()
+    flush(j)
+    return j
+
+
+def _path(j, tid="T1"):
+    cur = j._conn.execute("SELECT label, label_unknown, completed, expected_parts, start_lost, end_reason "
+                          "FROM paths WHERE trade_id=?", (tid,))
+    return cur.fetchone()
+
+
+def test_label_fast_bad_down_touch_in_core(tmp_path):
+    j = _run_label(tmp_path, {30: -11.0})
+    label, why, completed, parts, start_lost, end = _path(j)
+    assert (label, why, completed, start_lost, end) == (1, None, 1, 0, "TIMEOUT")
+    segs = [p["segment"] for p in json.loads(parts)]
+    assert "raw0" in segs
+
+
+def test_label_zero_when_up_touch_in_core(tmp_path):
+    j = _run_label(tmp_path, {20: 6.0, 30: -11.0})
+    assert _path(j)[:2] == (0, None)
+
+
+def test_label_zero_when_minus_ten_not_reached(tmp_path):
+    j = _run_label(tmp_path, {30: -9.0})
+    assert _path(j)[:2] == (0, None)
+
+
+def test_r6_band_touches_make_label_ambiguous(tmp_path):
+    # anchor [0, 40 ms]; +6 bps at 10 ms (band [m0, m1)), -11 at 30 s, +6 at 60.030 s (band (m0+60, m1+60])
+    j = _run_label(tmp_path, {0.010: 6.0, 30: -11.0, 60.030: 6.0}, m1_off_ns=40_000_000)
+    assert _path(j)[:2] == (None, "anchor_ambiguous")
+
+
+def test_touch_exactly_at_m1_and_m0_plus_60_is_core(tmp_path):
+    j = _run_label(tmp_path, {0.040: -11.0}, m1_off_ns=40_000_000)
+    assert _path(j)[:2] == (1, None)
+    (tmp_path / "b").mkdir()
+    pdj._reset_for_tests()
+    j2 = _run_label(tmp_path / "b", {60: 6.0, 30: -11.0}, m1_off_ns=40_000_000)
+    assert _path(j2)[:2] == (0, None)
+
+
+def test_unconfirmed_and_uncertain_anchor_unknown(tmp_path):
+    j = _run_label(tmp_path, {30: -11.0}, entry_ts=1_800_000_000.25)
+    assert _path(j)[:2] == (None, "anchor_unconfirmed")
+    (tmp_path / "u").mkdir()
+    pdj._reset_for_tests()
+    j2 = _run_label(tmp_path / "u", {30: -11.0}, m1_off_ns=60_000_000)
+    assert _path(j2)[:2] == (None, "anchor_uncertain")
+
+
+def test_loss_inside_label_window_unknown(tmp_path, monkeypatch):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    base = 10_000 * NS
+    for k in range(-10, 0):
+        _tick_at(j, clock, base + k * NS)
+    j.worker_step()
+    m0, m1 = _open_path(j, clock, base)
+    for k in range(1, 76):
+        if k == 20:
+            monkeypatch.setattr(pdj, "TICK_CAP", 0)
+            _tick_at(j, clock, base + k * NS)       # dropped -> gap
+            monkeypatch.setattr(pdj, "TICK_CAP", 20_000)
+            continue
+        _tick_at(j, clock, base + k * NS, -11.0 if k == 30 else 0.0)
+        j.worker_step()
+    clock.t = m1 + 72 * NS
+    j.worker_step()
+    j.worker_step()
+    j.put_event("close", {"trade_id": "T1", "exit_reason": "SL", "close_mono_ns": clock.t})
+    j.worker_step()
+    flush(j)
+    assert _path(j)[:2] == (None, "incomplete_window")
+
+
+def _label_with(tmp_path, skip=(), rest_at=()):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    base = 10_000 * NS
+    for k in range(-10, 0):
+        _tick_at(j, clock, base + k * NS)
+    j.worker_step()
+    m0, m1 = _open_path(j, clock, base)
+    for k in range(1, 76):
+        if k in skip:
+            continue
+        _tick_at(j, clock, base + k * NS, -11.0 if k == 30 else 0.0,
+                 src="binance_rest" if k in rest_at else "binance_ws")
+        j.worker_step()
+    clock.t = m1 + 72 * NS
+    j.worker_step()
+    j.worker_step()
+    j.put_event("close", {"trade_id": "T1", "exit_reason": "TP", "close_mono_ns": clock.t})
+    j.worker_step()
+    flush(j)
+    return _path(j)[:2]
+
+
+def test_mixed_source_unknown(tmp_path):
+    assert _label_with(tmp_path, rest_at={10}) == (None, "mixed_source")
+
+
+def test_coverage_gap_over_5s_unknown(tmp_path):
+    assert _label_with(tmp_path, skip=set(range(40, 47))) == (None, "coverage")
+
+
+def test_late_first_tick_coverage_unknown(tmp_path):
+    assert _label_with(tmp_path, skip=set(range(1, 7))) == (None, "coverage")
+
+
+def test_raw0_part_roundtrip(tmp_path):
+    j = _run_label(tmp_path, {30: -11.0})
+    seg, n, sha, data = j._conn.execute(
+        "SELECT segment, n, sha256, data FROM path_parts WHERE trade_id='T1' AND segment='raw0'").fetchone()
+    raw = _zlib.decompress(data)
+    assert hashlib_sha(raw) == sha and len(raw) == n * _struct.calcsize("<QqddB")
+    mono = [_struct.unpack_from("<QqddB", raw, i * 33)[1] for i in range(n)]
+    assert mono == sorted(mono)
+
+
+def hashlib_sha(b):
+    import hashlib
+    return hashlib.sha256(b).hexdigest()
+
+
+def test_close_before_open_copy_is_joined(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    j.put_event("close", {"trade_id": "T1", "exit_reason": "SL", "close_mono_ns": 5})
+    j.worker_step()
+    _open_path(j, clock, clock.t)
+    assert j.paths["T1"].close["exit_reason"] == "SL"
+
+
+def test_path_capacity_refuses_beyond_64(tmp_path, monkeypatch):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    monkeypatch.setattr(pdj, "MAX_ACTIVE_PATHS", 1)
+    _open_path(j, clock, clock.t, tid="T1")
+    _open_path(j, clock, clock.t, tid="T2")
+    flush(j)
+    assert j._conn.execute("SELECT path_refused FROM paths WHERE trade_id='T2'").fetchone() == ("capacity",)
+
+
+def test_shutdown_writes_orphan_path_incomplete(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    _open_path(j, clock, clock.t)
+    j.shutdown()
+    assert _path(j)[1:3] == ("partial_shutdown", 0)
+
+
+def test_hold_end_without_close(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    base = 10_000 * NS
+    for k in range(-10, 0):
+        _tick_at(j, clock, base + k * NS)
+    j.worker_step()
+    m0, m1 = _open_path(j, clock, base, hold_s=100)
+    for k in range(1, 76):
+        _tick_at(j, clock, base + k * NS)
+        j.worker_step()
+    clock.t = m1 + 400 * NS
+    j.worker_step()
+    j.worker_step()
+    flush(j)
+    row = _path(j)
+    assert row[2] == 1 and row[5] == "no_close"
+
+
+def test_path_queue_overflow_writes_drop_note(tmp_path, monkeypatch):
+    monkeypatch.setattr(pdj, "PATH_QUEUE_ITEMS", 0)
+    j = _run_label(tmp_path, {30: -11.0})
+    notes = j._conn.execute("SELECT kind FROM notes").fetchall()
+    assert ("path_part_dropped",) in notes
+    assert j._conn.execute("SELECT COUNT(*) FROM path_parts").fetchone() == (0,)

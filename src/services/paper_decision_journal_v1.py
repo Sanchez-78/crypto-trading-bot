@@ -18,9 +18,11 @@ import math
 import os
 import queue
 import sqlite3
+import struct
 import tempfile
 import threading
 import time
+import zlib
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -51,6 +53,7 @@ WRITER_ROWS = 500
 WRITER_BYTES = 2 * 1024 * 1024
 ROW_OVERHEAD = 512
 MAX_EVENT_BYTES = 8 * 1024
+JOIN_CAP = 1_000
 GIB = 1024 ** 3
 MIB = 1024 ** 2
 
@@ -129,18 +132,21 @@ class _SymState:
         if mono > self.invalid_before:
             self.invalid_before = mono
 
-    def note_item(self, mono: int, drops: int) -> None:
-        """Gap bookkeeping for a processed tick or mark of this symbol (A0 bod 4)."""
+    def note_item(self, mono: int, drops: int) -> Optional[tuple]:
+        """Gap bookkeeping for a processed tick or mark of this symbol (A0 bod 4). Returns a new gap."""
+        gap = None
         if not self.seen:
             self.seen = True
             self.raise_invalid(mono if drops > 0 else mono - 1)
         elif drops > self.last_seen_drops:
+            gap = (self.prev_mono, mono)
             if len(self.gaps) >= GAP_CAP:
                 self.raise_invalid(mono)
             else:
-                self.gaps.append((self.prev_mono, mono))
+                self.gaps.append(gap)
         self.last_seen_drops = max(self.last_seen_drops, drops)
         self.prev_mono = mono
+        return gap
 
     def add_tick(self, t: tuple) -> None:
         self.ring.append(t)
@@ -283,6 +289,169 @@ def features_input_digest(ticks, t_b: int) -> str:
     return h.hexdigest()
 
 
+# ── A3/A4: label summary and position path (phase 1b) ──────────────────────────────────────────────────────
+_SRC_CODE = {"binance_ws": 0, "binance_rest": 1, "coingecko": 2, "unknown": 3}
+EPS_BPS = 1e-9
+LABEL_DOWN_BPS = -10.0
+LABEL_UP_BPS = 5.0
+ANCHOR_MAX_NS = 50_000_000
+PRE_NS = 5 * NS
+LABEL_SPAN_NS = 60 * NS
+LABEL_END_DELAY_NS = 61 * NS
+RAW0_END_NS = 70 * NS
+BUCKETS_END_NS = 300 * NS
+PART_MAX = 4_096
+PATH_RAW_MAX = 1024 * 1024
+PATHS_RAW_MAX = 64 * 1024 * 1024
+PATH_QUEUE_BYTES = 64 * 1024 * 1024
+PATH_QUEUE_ITEMS = 2_000
+MAX_ACTIVE_PATHS = 64
+CROSS_LEVELS = (5, 10, 15, 20, 30, 40)
+RAW_STRUCT = struct.Struct("<QqddB")          # seq, mono_ns, bid, ask, src_code (33 B)
+BUCKET_STRUCT = struct.Struct("<idddddd")     # index, O, H, L, C mid, last bid, last ask
+
+
+def side_sign_of(side) -> Optional[int]:
+    s = str(side or "").upper()
+    if s in ("BUY", "LONG"):
+        return 1
+    if s in ("SELL", "SHORT"):
+        return -1
+    return None
+
+
+class _Label:
+    """Running fast_bad summary (A0 bod 4, §B). Constant work per tick; never holds the tick list."""
+
+    def __init__(self, m0: int, m1: int, side_sign: int, entry_price: float):
+        self.m0, self.m1, self.side, self.px = m0, m1, side_sign, entry_price
+        self.lo, self.hi = m0 - PRE_NS, m1 + LABEL_SPAN_NS
+        self.core_down = self.core_up = self.band_touch = False
+        self.mixed = self.loss = False
+        self.n = 0
+        self.first = self.last = None
+        self.max_gap = 0
+        self.seq_min = self.seq_max = None
+        self.digest = hashlib.sha256()
+        self.unknown: Optional[str] = None
+
+    def add(self, t: tuple) -> None:
+        mono = t[T_MONO]
+        if mono < self.lo or mono > self.hi:
+            return
+        self.digest.update(f"{t[T_SEQ]},{mono},{t[T_SRC]},{t[T_BID]!r},{t[T_ASK]!r}\n".encode("utf-8"))
+        self.seq_min = t[T_SEQ] if self.seq_min is None else min(self.seq_min, t[T_SEQ])
+        self.seq_max = t[T_SEQ] if self.seq_max is None else max(self.seq_max, t[T_SEQ])
+        if t[T_SRC] != MODEL_SOURCE:
+            self.mixed = True
+            return
+        if not tick_valid(t[T_BID], t[T_ASK]) or mono < self.m0:
+            return
+        if self.last is not None:
+            self.max_gap = max(self.max_gap, mono - self.last)
+        if self.first is None:
+            self.first = mono
+        self.last = mono
+        self.n += 1
+        r = self.side * 1e4 * (_mid(t) / self.px - 1.0)
+        touch_down, touch_up = r <= LABEL_DOWN_BPS + EPS_BPS, r >= LABEL_UP_BPS - EPS_BPS
+        if not (touch_down or touch_up):
+            return
+        if self.m1 <= mono <= self.m0 + LABEL_SPAN_NS:
+            self.core_down |= touch_down
+            self.core_up |= touch_up
+        else:                                   # [m0, m1) or (m0 + 60 s, m1 + 60 s]
+            self.band_touch = True
+
+    def result(self, st: "_SymState", fault_or_stopped: bool) -> tuple:
+        """(label or None, unknown_reason or None) per §B, evaluated at label_end."""
+        reason = self.unknown
+        if reason is None and fault_or_stopped:
+            reason = "fault_or_stopped"
+        if reason is None and (self.loss or not st.window_complete(self.lo, self.hi)):
+            reason = "incomplete_window"
+        if reason is None and self.mixed:
+            reason = "mixed_source"
+        if reason is None and (self.n == 0 or self.first > self.m0 + 5 * NS or self.last < self.m1 + 55 * NS
+                               or self.max_gap > 5 * NS):
+            reason = "coverage"
+        if reason is None and self.band_touch:
+            reason = "anchor_ambiguous"
+        if reason is not None:
+            return None, reason
+        return (1 if (self.core_down and not self.core_up) else 0), None
+
+
+class _Path:
+    """Descriptive path of one opened position (A4)."""
+
+    def __init__(self, trade_id: str, sym: str, attempt: dict, open_copy: dict):
+        anchor = attempt.get("anchor") or {}
+        self.trade_id, self.sym = trade_id, sym
+        self.attempt_seq = attempt.get("attempt_seq")
+        self.m0, self.m1 = anchor.get("m0"), anchor.get("m1")
+        self.entry_wall = anchor.get("entry_wall")
+        self.side = side_sign_of(open_copy.get("side"))
+        self.px = open_copy.get("entry_price")
+        self.hold_ns = int(float(open_copy.get("effective_hold_s") or 0) * NS)
+        self.start_lost = False
+        self.unknown: Optional[str] = None
+        self.raw: list = []
+        self.raw_bytes = 0
+        self.raw_truncated = False
+        self.buckets: dict = {}
+        self.buckets10: dict = {}
+        self.cross: dict = {}
+        self.exec_60s = None
+        self.close_mono: Optional[int] = None
+        self.close: Optional[dict] = None
+        self.label: Optional[_Label] = None
+        self.label_done = False
+        self.label_result: tuple = (None, None)
+        self.due_marked: set = set()
+        self.raw0_done = False
+
+
+def _pack_parts(kind: str, elems: list, packer) -> list:
+    """Split into parts of <= 4096 elements; each part = zlib(level 6) over packed structs + metadata."""
+    parts = []
+    for i in range(0, len(elems), PART_MAX):
+        chunk = elems[i:i + PART_MAX]
+        raw = b"".join(packer(e) for e in chunk)
+        seqs = [e[0] for e in chunk] if kind == "raw0" else [s for e in chunk for s in e[-1]]
+        parts.append({"segment": kind, "part": i // PART_MAX, "n": len(chunk),
+                      "seq_min": min(seqs) if seqs else None, "seq_max": max(seqs) if seqs else None,
+                      "sha256": hashlib.sha256(raw).hexdigest(), "data": zlib.compress(raw, 6)})
+    return parts
+
+
+def _bucket_add(store: dict, idx: int, t: tuple) -> None:
+    m = _mid(t)
+    b = store.get(idx)
+    if b is None:
+        store[idx] = [m, m, m, m, t[T_BID], t[T_ASK], [t[T_SEQ]]]
+    else:
+        b[1] = max(b[1], m)
+        b[2] = min(b[2], m)
+        b[3], b[4], b[5] = m, t[T_BID], t[T_ASK]
+        if len(b[6]) < 2:
+            b[6].append(t[T_SEQ])
+        else:
+            b[6][1] = t[T_SEQ]
+
+
+def _bucket_elems(store: dict) -> list:
+    return [(idx, *store[idx][:6], store[idx][6]) for idx in sorted(store)]
+
+
+def _pack_bucket(e) -> bytes:
+    return BUCKET_STRUCT.pack(e[0], e[1], e[2], e[3], e[4], e[5], e[6])
+
+
+def _pack_raw(e) -> bytes:
+    return RAW_STRUCT.pack(*e)
+
+
 # ── schema (A5) ────────────────────────────────────────────────────────────────────────────────────────────
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs(run_id INTEGER PRIMARY KEY, start_wall_ns INTEGER, start_mono_ns INTEGER,
@@ -301,6 +470,12 @@ CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, run_id INTEGER, kind T
 CREATE TABLE IF NOT EXISTS research_close(trade_id TEXT PRIMARY KEY, run_id INTEGER, research TEXT,
   research_close TEXT);
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, run_id INTEGER, kind TEXT, payload TEXT);
+CREATE TABLE IF NOT EXISTS paths(run_id INTEGER, trade_id TEXT, symbol TEXT, attempt_seq INTEGER,
+  path_refused TEXT, start_lost INTEGER, label INTEGER, label_unknown TEXT, label_ticks_n INTEGER,
+  seq_min INTEGER, seq_max INTEGER, label_digest TEXT, crossings TEXT, exec_60s TEXT, expected_parts TEXT,
+  raw_truncated INTEGER, end_reason TEXT, completed INTEGER, PRIMARY KEY(run_id, trade_id));
+CREATE TABLE IF NOT EXISTS path_parts(run_id INTEGER, trade_id TEXT, segment TEXT, part INTEGER, n INTEGER,
+  seq_min INTEGER, seq_max INTEGER, sha256 TEXT, data BLOB, PRIMARY KEY(run_id, trade_id, segment, part));
 """
 
 
@@ -359,6 +534,13 @@ class DecisionJournal:
         self.priority: "queue.Queue" = queue.Queue(maxsize=PRIORITY_CAP)
         self._carry: Optional[tuple] = None
         self._overflow: collections.deque = collections.deque()   # internal items kept when queue full
+        self.attempt_by_tid: dict = {}
+        self.open_by_tid: dict = {}
+        self.pending_close: dict = {}
+        self.paths: dict = {}
+        self.raw_total = 0
+        self.path_q: collections.deque = collections.deque()
+        self.path_q_bytes = 0
         self.seq = 0
         self.drops: dict = collections.defaultdict(int)
         self.syms: dict = {}
@@ -497,7 +679,7 @@ class DecisionJournal:
 
     def _drained(self) -> bool:
         return (not self.stream and not self.events and self.priority.empty() and self._carry is None
-                and not self._overflow)
+                and not self._overflow and not self.path_q)
 
     def _finalize(self, reason: str, deadline: float, caller) -> None:
         """Drain and confirm the end. Runs on its own thread; end_kind stays NULL unless everything held."""
@@ -509,6 +691,9 @@ class DecisionJournal:
             return
         while self._ext_inflight and time.monotonic() < deadline:
             time.sleep(0.001)                      # settle external puts that started before the close
+        while time.monotonic() < deadline and self.worker_step():
+            pass
+        self.flush_orphan_paths("partial_shutdown")
         while time.monotonic() < deadline:
             moved = self.worker_step()
             wrote = self.writer_step()
@@ -744,6 +929,8 @@ class DecisionJournal:
                 self._process_tick(it)
         for ev in evs:
             self._process_event(ev)
+        if self.paths and not self.stopped:
+            self._schedule_due_marks()
         self.worker_beat = self.cfg.mono_ns()
         return len(items) + len(evs)
 
@@ -755,16 +942,24 @@ class DecisionJournal:
 
     def _process_tick(self, t: tuple) -> None:
         st = self._sym(t[T_SYM])
-        st.note_item(t[T_MONO], t[T_DROPS])
+        gap = st.note_item(t[T_MONO], t[T_DROPS])
+        if gap is not None:
+            self._paths_on_gap(t[T_SYM], *gap)
         if not tick_valid(t[T_BID], t[T_ASK]):
             self.counters["invalid_tick"] += 1
         st.add_tick(t)
+        if self.paths:
+            self._paths_on_tick(t)
 
     def _process_mark(self, m: tuple) -> None:
         seq, _, kind, sym, mono, _wall, drops, ref = m
         st = self._sym(sym)
-        st.note_item(mono, drops)
-        if kind == "boundary":
+        gap = st.note_item(mono, drops)
+        if gap is not None:
+            self._paths_on_gap(sym, *gap)
+        if kind in ("label_end", "path_due"):
+            self._on_path_mark(kind, ref)
+        elif kind == "boundary":
             ref = ref or {}
             frozen_ok = not (self.stopped or _FAULT)
             feats = compute_boundary_features(st, mono, ref) if frozen_ok else None
@@ -784,9 +979,203 @@ class DecisionJournal:
         if len(text.encode("utf-8")) > MAX_EVENT_BYTES:
             self.counters["event_truncated"] += 1
             text = json.dumps({"truncated": True, "trade_id": payload.get("trade_id")})
-        self.put_priority("events", internal=True, row={"run_id": self.run_id, "kind": kind, "trade_id": payload.get("trade_id"),
-                                     "run_ref": str(payload.get("run_ref")) if payload.get("run_ref") else None,
-                                     "payload": text})
+        self.put_priority("events", internal=True, row={
+            "run_id": self.run_id, "kind": kind, "trade_id": payload.get("trade_id"),
+            "run_ref": str(payload.get("run_ref")) if payload.get("run_ref") else None, "payload": text})
+        if not (self.stopped or _FAULT):
+            self._on_event(kind, payload)
+            for d in (self.attempt_by_tid, self.open_by_tid, self.pending_close):
+                while len(d) > JOIN_CAP:
+                    d.pop(next(iter(d)))
+                    self.counters["join_evicted"] += 1
+
+    # ── A3/A4 joins, label, path (phase 1b) ───────────────────────────────────────────────────────────────
+    def _on_event(self, kind: str, payload: dict) -> None:
+        """Join attempt result (anchor, trade_id) with the executor's open copy by trade_id (A3)."""
+        tid = payload.get("trade_id")
+        if kind == "attempt":
+            if payload.get("status") == "opened" and tid:
+                if tid in self.attempt_by_tid or tid in self.paths:
+                    self.counters["duplicate_opened"] += 1
+                    return
+                self.attempt_by_tid[tid] = payload
+                self._maybe_start_path(tid)
+        elif kind == "open" and tid:
+            if tid in self.open_by_tid or tid in self.paths:
+                self.counters["duplicate_open_copy"] += 1
+                return
+            self.open_by_tid[tid] = payload
+            self._maybe_start_path(tid)
+        elif kind == "close" and tid:
+            p = self.paths.get(tid)
+            if p is None:
+                self.pending_close[tid] = payload
+            elif p.close is None:
+                p.close, p.close_mono = payload, payload.get("close_mono_ns")
+                self._maybe_finish_path(p)
+
+    def _maybe_start_path(self, tid: str) -> None:
+        att, opn = self.attempt_by_tid.get(tid), self.open_by_tid.get(tid)
+        if att is None or opn is None:
+            return
+        del self.attempt_by_tid[tid], self.open_by_tid[tid]
+        sym = opn.get("symbol")
+        if len(self.paths) >= MAX_ACTIVE_PATHS:
+            self.counters["path_refused_capacity"] += 1
+            self._emit_path_row(tid, sym, att.get("attempt_seq"), {"path_refused": "capacity", "completed": 1})
+            return
+        p = _Path(tid, sym, att, opn)
+        st = self._sym(sym)
+        if p.m0 is None or p.m1 is None or p.side is None or not _finite(p.px) or p.px <= 0:
+            p.start_lost, p.unknown = True, "anchor_missing"
+        else:
+            if p.m1 - p.m0 > ANCHOR_MAX_NS:
+                p.start_lost, p.unknown = True, "anchor_uncertain"
+            elif opn.get("entry_ts") != p.entry_wall:
+                p.start_lost, p.unknown = True, "anchor_unconfirmed"
+            if not p.m0 - PRE_NS > st.invalid_before or not st.window_complete(p.m0 - PRE_NS, self._now_stream(sym)):
+                p.start_lost = True
+                p.unknown = p.unknown or "start_lost"
+            p.label = _Label(p.m0, p.m1, p.side, p.px)
+            p.label.unknown = p.unknown
+            for t in st.ring:                      # backfill from entry_m0 - 5 s (A4 zpětný start)
+                if t[T_MONO] >= p.m0 - PRE_NS:
+                    self._path_tick(p, t)
+        self.paths[tid] = p
+        close = self.pending_close.pop(tid, None)
+        if close is not None:
+            p.close, p.close_mono = close, close.get("close_mono_ns")
+
+    def _now_stream(self, sym) -> int:
+        st = self.syms.get(sym)
+        return st.prev_mono if st is not None and st.prev_mono is not None else self.cfg.mono_ns()
+
+    def _path_tick(self, p: _Path, t: tuple) -> None:
+        if p.label is not None and not p.label_done:
+            p.label.add(t)
+        if p.m1 is None:
+            return
+        rel = t[T_MONO] - p.m1
+        if p.m0 - PRE_NS <= t[T_MONO] <= p.m1 + RAW0_END_NS and not p.raw0_done:
+            if not p.raw_truncated:
+                if p.raw_bytes + RAW_STRUCT.size > PATH_RAW_MAX or self.raw_total + RAW_STRUCT.size > PATHS_RAW_MAX:
+                    p.raw_truncated = True
+                    self.counters["raw_truncated"] += 1
+                else:
+                    p.raw.append((t[T_SEQ], t[T_MONO], float(t[T_BID]) if _finite(t[T_BID]) else math.nan,
+                                  float(t[T_ASK]) if _finite(t[T_ASK]) else math.nan, _SRC_CODE.get(t[T_SRC], 3)))
+                    p.raw_bytes += RAW_STRUCT.size
+                    self.raw_total += RAW_STRUCT.size
+        if t[T_SRC] != MODEL_SOURCE or not tick_valid(t[T_BID], t[T_ASK]):
+            return
+        if p.close_mono is not None and t[T_MONO] > p.close_mono:
+            return
+        if RAW0_END_NS <= rel < BUCKETS_END_NS:
+            _bucket_add(p.buckets, rel // NS, t)
+        elif rel >= BUCKETS_END_NS and (p.hold_ns <= 0 or rel <= p.hold_ns):
+            _bucket_add(p.buckets10, rel // (10 * NS), t)
+        if rel >= 0 and p.side is not None and _finite(p.px) and p.px > 0:
+            r = p.side * 1e4 * (_mid(t) / p.px - 1.0)
+            for lvl in CROSS_LEVELS:
+                for sgn in (1, -1):
+                    key = f"{'+' if sgn > 0 else '-'}{lvl}"
+                    if key not in p.cross and sgn * r >= lvl - EPS_BPS:
+                        p.cross[key] = {"seq": t[T_SEQ], "rel_ns": rel}
+            if p.exec_60s is None and LABEL_SPAN_NS < rel <= LABEL_SPAN_NS + 5 * NS:
+                p.exec_60s = {"seq": t[T_SEQ], "rel_ns": rel, "mid": _mid(t)}
+
+    def _paths_on_tick(self, t: tuple) -> None:
+        for p in self.paths.values():
+            if p.sym == t[T_SYM]:
+                self._path_tick(p, t)
+
+    def _paths_on_gap(self, sym, lo: int, hi: int) -> None:
+        for p in self.paths.values():
+            if p.sym == sym and p.label is not None and not p.label_done and lo <= p.label.hi and hi >= p.label.lo:
+                p.label.loss = True
+
+    def _schedule_due_marks(self) -> None:
+        """Insert label_end / segment-end marks once monotonic time passes them (A0 bod 2)."""
+        now = self.cfg.mono_ns()
+        for p in list(self.paths.values()):
+            if p.m1 is None:
+                continue
+            for stage, due in (("label_end", p.m1 + LABEL_END_DELAY_NS), ("raw0_end", p.m1 + RAW0_END_NS + NS),
+                               ("hold_end", p.m1 + max(p.hold_ns, BUCKETS_END_NS) + 60 * NS)):
+                if stage not in p.due_marked and now >= due:
+                    mono, inserted = self.mark("label_end" if stage == "label_end" else "path_due", p.sym,
+                                               {"trade_id": p.trade_id, "stage": stage})
+                    if inserted:
+                        p.due_marked.add(stage)
+
+    def _on_path_mark(self, kind: str, ref: dict) -> None:
+        p = self.paths.get((ref or {}).get("trade_id"))
+        if p is None:
+            return
+        stage = ref.get("stage")
+        if kind == "label_end" and not p.label_done:
+            p.label_done = True
+            if p.label is None:
+                p.label_result = (None, p.unknown or "anchor_missing")
+            else:
+                p.label_result = p.label.result(self._sym(p.sym), self.stopped or _FAULT)
+        elif stage == "raw0_end":
+            p.raw0_done = True
+        elif stage == "hold_end" and p.close is None:
+            p.close = {"end_reason": "no_close"}
+        self._maybe_finish_path(p)
+
+    def _maybe_finish_path(self, p: _Path, forced: Optional[str] = None) -> None:
+        if forced is None:
+            if p.m1 is not None and not (p.label_done and p.raw0_done):
+                return
+            if p.close is None:
+                return
+        self.paths.pop(p.trade_id, None)
+        self.raw_total -= p.raw_bytes
+        parts = []
+        if p.raw:
+            parts += _pack_parts("raw0", p.raw, _pack_raw)
+        if p.buckets:
+            parts += _pack_parts("buckets", _bucket_elems(p.buckets), _pack_bucket)
+        if p.buckets10:
+            parts += _pack_parts("buckets10", _bucket_elems(p.buckets10), _pack_bucket)
+        label, why = p.label_result if p.label_done else (None, forced or "label_not_final")
+        lab = p.label
+        expected = [{"segment": x["segment"], "part": x["part"], "n": x["n"], "sha256": x["sha256"]} for x in parts]
+        for x in parts:
+            self._put_path_part({"run_id": self.run_id, "trade_id": p.trade_id, **x})
+        self._emit_path_row(p.trade_id, p.sym, p.attempt_seq, {
+            "start_lost": int(p.start_lost), "label": label, "label_unknown": why,
+            "label_ticks_n": lab.n if lab else None, "seq_min": lab.seq_min if lab else None,
+            "seq_max": lab.seq_max if lab else None, "label_digest": lab.digest.hexdigest() if lab else None,
+            "crossings": json.dumps(p.cross, sort_keys=True), "exec_60s": json.dumps(p.exec_60s),
+            "expected_parts": json.dumps(expected), "raw_truncated": int(p.raw_truncated),
+            "end_reason": forced or (p.close or {}).get("end_reason") or (p.close or {}).get("exit_reason"),
+            "completed": 0 if forced else 1})
+
+    def _emit_path_row(self, tid, sym, attempt_seq, fields: dict) -> None:
+        row = {"run_id": self.run_id, "trade_id": tid, "symbol": sym, "attempt_seq": attempt_seq,
+               "path_refused": None, "completed": 0}
+        row.update(fields)
+        self.put_priority("paths", row, internal=True)
+
+    def _put_path_part(self, row: dict) -> None:
+        """Path queue (A0 bod 5): bounded by 64 MiB / 2000 items, dropped before the priority queue."""
+        size = len(row["data"]) + 256
+        if len(self.path_q) >= PATH_QUEUE_ITEMS or self.path_q_bytes + size > PATH_QUEUE_BYTES:
+            self.counters["path_part_dropped"] += 1
+            self.put_priority("notes", {"run_id": self.run_id, "kind": "path_part_dropped",
+                                        "payload": json.dumps({"trade_id": row["trade_id"], "segment": row["segment"],
+                                                               "part": row["part"], "dropped": 1})}, internal=True)
+            return
+        self.path_q.append(row)
+        self.path_q_bytes += size
+
+    def flush_orphan_paths(self, reason: str) -> None:
+        """Clean restart / shutdown: orphan paths are written as completed=0 with unknown labels (A5)."""
+        for p in list(self.paths.values()):
+            self._maybe_finish_path(p, forced=reason)
 
     def worker_lag_s(self) -> float:
         now = self.cfg.mono_ns()
@@ -878,9 +1267,14 @@ class DecisionJournal:
                 try:
                     item = self.priority.get_nowait()   # older than anything in _overflow
                 except queue.Empty:
-                    if not self._overflow:
+                    if self._overflow:
+                        item = self._overflow.popleft()
+                    elif self.path_q:                   # path parts only after all priority rows (A0 bod 5)
+                        row = self.path_q.popleft()
+                        self.path_q_bytes -= len(row["data"]) + 256
+                        item = ("path_parts", row)
+                    else:
                         break
-                    item = self._overflow.popleft()
             frozen = self._freeze_row(item[1])
             b = None if frozen is None else self._row_bytes(frozen)
             if frozen is not None:
@@ -919,7 +1313,7 @@ class DecisionJournal:
         try:
             for table, row in batch:
                 cols = list(row.keys())
-                verb = "INSERT OR IGNORE" if table in ("research_close", "snapshots") else "INSERT"
+                verb = "INSERT OR IGNORE" if table in ("research_close", "snapshots", "paths", "path_parts") else "INSERT"
                 conn.execute(f"{verb} INTO {table}({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
                              [row[c] for c in cols])
             conn.execute("COMMIT")

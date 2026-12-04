@@ -2,7 +2,7 @@
 
 **Stav:** **APPROVE_DESIGN** v Codex re-review R16 (2026-12-04,
 `_workspace/2026-12-04_codex_rereview_decision_state_path_journal_r16.md`). Jediný NIT, formulace rezervy disku
-v A3, je zapracovaný. **Implementace (2026-12-04):** fáze 1 (jádro `src/services/paper_decision_journal_v1.py`, bez hooků, nenasazeno) má Codex `APPROVE_PHASE1` po 8 kolech; fáze 1b (kotva, štítek, cesta) a 2–4 čekají. Vyhodnocení měřicího okna proběhlo
+v A3, je zapracovaný. **Implementace (2026-12-04):** fáze 1 (jádro `src/services/paper_decision_journal_v1.py`, bez hooků, nenasazeno) má Codex `APPROVE_PHASE1` po 8 kolech; fáze 1b (kotva, štítek, cesta) je v code review; 2–4 čekají. Vyhodnocení měřicího okna proběhlo
 2026-12-02 09:43 UTC (`KEEP_CURRENT`). Další krok je implementace podle §E: review kódu, nasazení vypnutého
 kódu, aktivace a převzetí.
 
@@ -583,8 +583,8 @@ nic nemění:
   - pole `position` close žurnálu;
   - výsledek `current_reason()`;
   - návrat `get_open_positions()`;
-- jsou to jen přiřazení a čtení monotónních hodin. Jediné I/O navíc je jeden `INSERT` v už otevřené transakci
-  `prepare` (rev. 13). Pole se jinak uloží v existujícím zápisu JSON.
+- jsou to jen přiřazení a čtení monotónních hodin. Žádné I/O navíc: `research_close` jde přes `put_nowait` do fronty
+  žurnálu (rev. 16). Pole se jinak uloží v existujícím zápisu JSON.
 
 **Kopie po uložení:** pasivní kopie skalárních hodnot **po úspěšném návratu `_require_paper_state_save()`**
 (`paper_trade_executor.py:2467`), stále pod `_POSITION_LOCK`. Při `OSError` (`:2469`) se nic nekopíruje. Předání
