@@ -178,3 +178,65 @@ def test_pipeline_anchor_and_boundary(tmp_path):
 def test_pipeline_flag_off_no_research(tmp_path):
     out = run(tmp_path, "pipeline", False)
     assert out["research_ref"] is None and out["tick"] is False and isinstance(out["ts"], float)
+
+
+# ── phase 2b ───────────────────────────────────────────────────────────────────────────────────────────────
+def test_pipeline_audit_one_final_record_per_candidate(tmp_path):
+    out = run(tmp_path, "pipeline_audit", True)
+    assert out["opens"] == ["sig-p"] and out["ctx_after"] and out["fault"] is False
+    a = sorted(out["attempts"], key=lambda p: p["attempt_seq"])
+    assert [(p["stage"], p["outcome"]) for p in a] == [
+        ("router", "reject"), ("quote", "reject"), ("quote", "reject"), ("probe", "reject"), ("open", "pass")]
+    assert [p["reason"] for p in a[:4]] == ["REJECT_COST", "quote_synthetic", "quote_aged_out",
+                                            "paper_probe_symbol_cap"]
+    assert a[0]["eval_pre"]["expected_cost_bps"] is None and a[0]["eval_pre"]["net_expected_edge_bps"] is None
+    assert a[3]["eval_pre"]["net_expected_edge_bps"] == 5.0
+    assert a[0]["learning"] == {"status": "learning_not_recorded"}
+    assert a[3]["learning"] == a[4]["learning"] == {"action_before_budget": "BUY", "budget_reason": "allow",
+                                                    "allowed": True}
+    assert a[4]["status"] == "opened" and a[4]["trade_id"] == "T-sig-p" and "anchor" in a[4]
+    assert a[4]["decision_id"] == "sig-p"
+    assert out["late_marks"] == [p["attempt_seq"] for p in a[:4]] and out["open_marks"] == [a[4]["attempt_seq"]]
+    assert out["eval"] == [{"symbol": "BTCUSDT", "counters": {"insufficient_candles": 0, "generator_error": 0,
+                                                              "router_error": 1},
+                            "error": None, "learning_dropped": 0}]
+
+
+def test_pipeline_audit_flag_off_same_opens(tmp_path):
+    out = run(tmp_path, "pipeline_audit", False)
+    assert out["opens"] == ["sig-p"] and out["ctx_after"] and "attempts" not in out
+
+
+def test_evaluator_counts_only_inside_run_live_tick(tmp_path):
+    out = run(tmp_path, "evaluator_insufficient_candles", True)
+    assert out["shadow"] == [] and out["fault"] is False
+    assert [e["counters"]["insufficient_candles"] for e in out["eval"]] == [1]
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_learning_reason_recorded_and_return_unchanged(tmp_path, flag):
+    out = run(tmp_path, "learning_reason", flag)
+    assert out["returns"] == [{"allowed": False, "action": "HOLD", "probability": 0.0},
+                              {"allowed": True, "action": "BUY", "probability": 0.7},
+                              {"allowed": True, "action": "BUY", "probability": 0.7}]
+    assert out["after_fault"] == {"allowed": True, "action": "BUY", "probability": 0.7}
+    if flag:
+        assert out["learning"] == {
+            "s1": {"action_before_budget": "BUY", "budget_reason": "symbol_cap", "allowed": False},
+            "s2": {"action_before_budget": "BUY", "budget_reason": "allow", "allowed": True},
+            "s3": {"action_before_budget": "BUY", "budget_reason": "not_checked", "allowed": True}}
+        assert out["fault"] is True
+    else:
+        assert out["learning"] is None
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_stop_move_event_after_lock(tmp_path, flag):
+    out = run(tmp_path, "stop_move", flag)
+    assert out["res"] is None and out["sl"] == 99.5
+    if flag:
+        assert len(out["moves"]) == 1
+        m = out["moves"][0]
+        assert (m["trade_id"], m["old_sl"], m["new_sl"]) == ("T-1", 99.0, 99.5) and m["mono_ns"] > 0
+    else:
+        assert "moves" not in out

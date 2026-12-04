@@ -12,6 +12,7 @@ acquire(timeout=0.005); a timeout or any exception sets _FAULT and stops the jou
 from __future__ import annotations
 
 import collections
+import contextvars
 import hashlib
 import json
 import math
@@ -877,9 +878,12 @@ class DecisionJournal:
         finally:
             self.lock.release()
 
-    def mark(self, kind: str, sym, ref: Optional[dict] = None) -> tuple:
+    def mark(self, kind: str, sym, ref: Optional[dict] = None, cap: Optional[int] = None) -> tuple:
         """Insert a mark into the tick stream. Returns (mono_ns, inserted); scalars of ref are copied under
-        the lock so later caller mutations cannot change the frozen snapshot."""
+        the lock so later caller mutations cannot change the frozen snapshot. A cap below MARK_CAP marks an
+        optional (audit) mark: when the queue is that full it is skipped and counted, the journal keeps going."""
+        optional = cap is not None and cap < MARK_CAP
+        cap = MARK_CAP if cap is None else cap
         if self.stopped:
             return self.cfg.mono_ns(), False
         if not self.lock.acquire(timeout=LOCK_TIMEOUT_S):
@@ -887,7 +891,7 @@ class DecisionJournal:
             return self.cfg.mono_ns(), False
         try:
             mono = self.cfg.mono_ns()
-            if self.stopped or self.n_marks >= MARK_CAP:
+            if self.stopped or self.n_marks >= cap:
                 inserted = False
             else:
                 self.seq += 1
@@ -898,7 +902,10 @@ class DecisionJournal:
         finally:
             self.lock.release()
         if not inserted and not self.stopped:
-            self.request_stop("marker_overflow")
+            if optional:
+                self.counters["late_mark_skipped"] += 1
+            else:
+                self.request_stop("marker_overflow")
         return mono, inserted
 
     def put_event(self, kind: str, payload: dict) -> None:
@@ -1716,3 +1723,95 @@ def activate_runtime() -> Optional["DecisionJournal"]:
     except Exception:
         hook_fault()
     return j
+
+
+# ── phase 2b: audit hooks (rejected attempts, evaluator counters, learning reason, stop move) ────────────
+# Everything here is passive: scalars into per-call collectors or the event queue, no lock held by the bot,
+# no I/O, no return value the bot uses. B needs none of it (design A2: audit only).
+EVAL_CTX: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar("paper_decision_journal_eval",
+                                                                           default=None)
+EVAL_COUNTERS = ("insufficient_candles", "generator_error", "router_error")
+LEARNING_CAP = 256
+
+
+def scalar(v):
+    """JSON-safe scalar or None (finite numbers, bool, str up to 200 chars)."""
+    if v is None or type(v) is bool:
+        return v
+    if type(v) is int:
+        return v if -2 ** 63 <= v < 2 ** 63 else None
+    if type(v) is float:
+        return v if math.isfinite(v) else None
+    if type(v) is str:
+        return v[:200]
+    return None
+
+
+def eval_begin() -> tuple:
+    """run_live_tick around evaluate_symbol (A2): fresh collector for this one call. Returns (coll, token)."""
+    if not _ENABLED:
+        return None, None
+    coll = {"counters": dict.fromkeys(EVAL_COUNTERS, 0), "learning": {}, "learning_dropped": 0}
+    return coll, EVAL_CTX.set(coll)
+
+
+def eval_reset(token) -> None:
+    if token is not None:
+        EVAL_CTX.reset(token)
+
+
+def eval_count(name: str) -> None:
+    """Passive evaluator counter; only the active run_live_tick collector counts (shadow loop: no-op)."""
+    coll = EVAL_CTX.get()
+    if coll is not None:
+        c = coll["counters"]
+        c[name] = c.get(name, 0) + 1
+
+
+def note_learning(signal_id, action_before_budget, budget_reason, allowed) -> None:
+    """paper_source_learning.evaluate, right before its return (A2): scalars into the active collector."""
+    coll = EVAL_CTX.get()
+    if coll is None:
+        return
+    lr = coll["learning"]
+    if type(signal_id) is not str or signal_id in lr or len(lr) >= LEARNING_CAP:
+        coll["learning_dropped"] += 1
+        return
+    lr[signal_id] = {"action_before_budget": scalar(action_before_budget), "budget_reason": scalar(budget_reason),
+                     "allowed": allowed if type(allowed) is bool else None}
+
+
+def take_learning(coll, signal_id) -> Optional[dict]:
+    """The attempt takes the record with its own signal_id from its own call, once."""
+    if coll is None:
+        return None
+    rec = coll["learning"].pop(signal_id, None) if type(signal_id) is str else None
+    return rec if rec is not None else {"status": "learning_not_recorded"}
+
+
+def put_eval(symbol, coll, error) -> None:
+    """One event per evaluate_symbol call, only when something happened before any candidate returned."""
+    j = _JOURNAL
+    if coll is None or not _ENABLED or j is None or j.stopped:
+        return
+    if error is None and not any(coll["counters"].values()) and not coll["learning_dropped"]:
+        return
+    j.put_event("eval", {"symbol": scalar(symbol), "counters": dict(coll["counters"]), "error": scalar(error),
+                         "learning_dropped": coll["learning_dropped"]})
+
+
+def boundary_late(sym, ref: dict) -> Optional[int]:
+    """Late boundary of a rejected attempt (A2, boundary_kind=late): optional mark, features audit only."""
+    j = _JOURNAL
+    if not _ENABLED or j is None or _STOPPED or _FAULT or j.stopped:
+        return None
+    r = dict(ref)
+    r["boundary_kind"] = "late"
+    mono, inserted = j.mark("boundary", sym, r, cap=MARK_CAP // 2)   # never the open boundary's room
+    return mono if inserted else None
+
+
+def put_stop_move(payload: dict) -> None:
+    j = _JOURNAL
+    if _ENABLED and j is not None and not j.stopped:
+        j.put_event("stop_move", payload)

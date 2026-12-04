@@ -1310,3 +1310,18 @@ def test_pending_overflow_only_on_early_removal(tmp_path, monkeypatch):
         _tick_at(j, clock, base + k * NS)
         j.worker_step()
     assert not j.paths["T1"].pending_overflow
+
+
+def test_late_boundary_is_optional_and_never_takes_open_room(tmp_path, monkeypatch):
+    """Phase 2b: audit marks stop at MARK_CAP // 2 with a counter; the journal keeps collecting."""
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    pdj._ENABLED = True
+    monkeypatch.setattr(pdj, "MARK_CAP", 4)
+    assert pdj.boundary_late("A", {"attempt_seq": 1}) is not None
+    assert pdj.boundary_late("A", {"attempt_seq": 2}) is not None
+    assert pdj.boundary_late("A", {"attempt_seq": 3}) is None          # half full: skipped, not stopped
+    assert j.counters["late_mark_skipped"] == 1 and not j.stopped
+    assert pdj.boundary("A", REF)["collecting"] is True                # open boundary still has room
+    kinds = [it[-1].get("boundary_kind") for it in j.stream if it[1] == pdj.MARK]
+    assert kinds == ["late", "late", None]

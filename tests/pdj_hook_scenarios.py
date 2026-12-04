@@ -328,6 +328,164 @@ def scenario_activate_off_main_thread():
             "missing": j.counters.get("sigterm_handler_missing")}
 
 
+
+# ── phase 2b scenarios ─────────────────────────────────────────────────────────────────────────────────────
+def _ev(admitted=True, code="ADMIT", seg="BTCUSDT:BULL:BUY", cost=4.0, net=5.0):
+    import types
+    return types.SimpleNamespace(admitted=admitted, decision_code=code, gross_expected_move_bps=12.0,
+                                 expected_cost_bps=cost, uncertainty_buffer_bps=3.0, net_expected_edge_bps=net,
+                                 p0_segment_key=seg, p0_strict_ev=False, p0_readiness_eligible=False,
+                                 risk_allowed=admitted, risk_reason="ok", evaluated_at_ms=0, learning_metadata={})
+
+
+def _cand(sid, symbol="BTCUSDT", quote="live", ev=None):
+    import types
+    sig = types.SimpleNamespace(reference_price=100.0, signal_id=sid, learning_source="trend_cost_aware_paper_probe_v2",
+                                gross_expected_move_bps=12.0, uncertainty_buffer_bps=3.0,
+                                market_data_event_time_ms=0)
+    return types.SimpleNamespace(symbol=symbol, strategy_id="trend_cost_aware_v2", side="LONG", regime="BULL_TREND",
+                                 quote_source=quote, signal=sig, evaluation=ev or _ev())
+
+
+def scenario_pipeline_audit():
+    """One final record per returned candidate: router / quote / quote / probe rejects and one open (A2)."""
+    pdj = load("paper_decision_journal_v1")
+    ex = load("paper_trade_executor")
+    load("market_stream")
+    se = load("p0_8_plus_shadow_evaluator")
+    ln = load("paper_source_learning")
+    pl = load("p0_8_plus_live_pipeline")
+    opens = []
+
+    def fake_open(signal, price, ts, reason=None, extra=None):
+        opens.append(signal.get("trade_id"))
+        return {"status": "opened", "trade_id": "T-" + str(signal.get("trade_id"))}
+    ex.open_paper_position = fake_open
+    cands = [_cand("sig-r", ev=_ev(admitted=False, code="REJECT_COST", seg="", cost=0.0, net=0.0)),
+             _cand("sig-s", quote="synthetic"), _cand("sig-a", symbol="XRPUSDT"), _cand("sig-x"), _cand("sig-p")]
+
+    def fake_eval(symbol, cache=None):
+        se._pdj_count("router_error")
+        ln._pdj_note("sig-p", "BUY", "allow", True)
+        ln._pdj_note("sig-x", "BUY", "allow", True)
+        return cands
+
+    def fake_probe(r, q, now_ms):
+        if r.signal.signal_id == "sig-x":
+            raise ValueError("paper_probe_symbol_cap")
+        return r
+    pl.evaluate_symbol = fake_eval
+    pl.live_quote_cache_v1.ensure_subscribed = lambda: None
+    pl.live_quote_cache_v1.get_last_quote = lambda sym, **k: None if sym == "XRPUSDT" else _Quote()
+    pl.ensure_registered = lambda syms: None
+    pl._revalidate_paper_probe = fake_probe
+    pl._map_to_legacy_signal = lambda r, price: ({"symbol": r.symbol, "trade_id": r.signal.signal_id},
+                                                 {"paper_source": pl.PAPER_SOURCE, "strategy_id": r.strategy_id})
+    j = pdj.activate(pdj.JournalConfig(), start_threads=False) if pdj.flag_enabled() else None
+    pl.run_live_tick(symbols=("BTCUSDT",))
+    out = {"opens": opens, "ctx_after": pdj.EVAL_CTX.get() is None}
+    se._pdj_count("router_error")                     # outside run_live_tick (shadow loop): no collector
+    if j is not None:
+        evs = list(j.events)
+        out["attempts"] = [p for (_m, k, p) in evs if k == "attempt"]
+        out["eval"] = [p for (_m, k, p) in evs if k == "eval"]
+        marks = [it[-1] for it in j.stream if it[1] == pdj.MARK and it[2] == "boundary"]
+        out["late_marks"] = [m.get("attempt_seq") for m in marks if m.get("boundary_kind") == "late"]
+        out["open_marks"] = [m.get("attempt_seq") for m in marks if m.get("boundary_kind") != "late"]
+        out["fault"] = pdj._FAULT
+    return out
+
+
+def scenario_evaluator_insufficient_candles():
+    """Real evaluate_symbol counts insufficient candles only inside run_live_tick's collector."""
+    pdj = load("paper_decision_journal_v1")
+    load("paper_trade_executor")
+    load("market_stream")
+    se = load("p0_8_plus_shadow_evaluator")
+    load("paper_source_learning")
+    pl = load("p0_8_plus_live_pipeline")
+
+    class EmptyCache:
+        def get_candles(self, symbol, completed_only=False):
+            return []
+    pl.live_quote_cache_v1.ensure_subscribed = lambda: None
+    pl.ensure_registered = lambda syms: None
+    j = pdj.activate(pdj.JournalConfig(), start_threads=False)
+    shadow = se.evaluate_symbol("BTCUSDT", cache=EmptyCache())      # shadow-loop style call: no collector
+    pl.run_live_tick(symbols=("BTCUSDT",), cache=EmptyCache())
+    return {"shadow": shadow, "eval": [p for (_m, k, p) in j.events if k == "eval"], "fault": pdj._FAULT}
+
+
+def scenario_learning_reason():
+    """paper_source_learning.evaluate: unchanged return, learning reason into the active collector only."""
+    import dataclasses
+    import types
+    pdj = load("paper_decision_journal_v1")
+    ln = load("paper_source_learning")
+    from src.services import paper_learning_budget as plb, paper_neural_context as pnc
+
+    @dataclasses.dataclass(frozen=True)
+    class D:
+        allowed: bool
+        action: str
+        probability: float
+    ln.enabled = lambda env=None: True
+    ln.validate_config = lambda env=None: None
+    ln.probe_signal_valid = lambda s: True
+    ln.read_outcomes = lambda *a, **k: []
+    ln.decide = lambda *a, **k: D(True, "BUY", 0.7)
+    ln.profile_signature = lambda: "sig"
+    pnc.for_signal = lambda s: {}
+    sys.modules["src.services.local_persistent_cache"] = types.SimpleNamespace(LOCAL_DB_PATH="x.sqlite")
+    reasons = iter(["symbol_cap", "allow"])
+    plb.current_reason = lambda symbol, now_ms: next(reasons)
+    probe = sorted(ln.PROBE_SOURCES)[0]
+
+    def sig(sid, source):
+        return types.SimpleNamespace(signal_id=sid, learning_source=source, shadow_only=False, evidence_only=True,
+                                     side="LONG", strategy_version="v", exit_profile="trend", symbol="BTCUSDT",
+                                     regime="BULL_TREND", generated_processing_time_ms=1)
+    pdj.activate(pdj.JournalConfig(), start_threads=False) if pdj.flag_enabled() else None
+    coll, tok = pdj.eval_begin()
+    d1 = ln.evaluate(sig("s1", probe))
+    d2 = ln.evaluate(sig("s2", probe))
+    d3 = ln.evaluate(sig("s3", sorted(set(ln.SOURCES) - set(ln.PROBE_SOURCES))[0]))
+    pdj.eval_reset(tok)
+    out = {"returns": [dataclasses.asdict(d) for d in (d1, d2, d3)],
+           "learning": coll["learning"] if coll else None}
+    pdj.note_learning = lambda *a: (_ for _ in ()).throw(RuntimeError("hook"))
+    coll2, tok2 = pdj.eval_begin()
+    plb.current_reason = lambda symbol, now_ms: "allow"
+    out["after_fault"] = dataclasses.asdict(ln.evaluate(sig("s4", probe)))
+    pdj.eval_reset(tok2)
+    out["fault"] = pdj._FAULT
+    return out
+
+
+def scenario_stop_move():
+    """Trailing stop update: old sl read in the same locked section, event put after the lock (A4)."""
+    import types
+    pdj = load("paper_decision_journal_v1")
+    ex = load("paper_trade_executor")
+    ex._PAPER_STATE_STATUS = "READY"
+    fake = types.ModuleType("src.services.dynamic_trend_exit_v1")
+    fake.ExitEvaluationInput = lambda **kw: kw
+    fake.evaluate_exit = lambda inp: types.SimpleNamespace(new_stop_price=99.5, trigger_price=None,
+                                                           detail="trail", reason_code=None)
+    fake.legacy_exit_label = lambda c: c
+    sys.modules["src.services.dynamic_trend_exit_v1"] = fake
+    j = pdj.activate(pdj.JournalConfig(), start_threads=False) if pdj.flag_enabled() else None
+    pos = {"trade_id": "T-1", "symbol": "BTCUSDT", "side": "BUY", "entry_price": 100.0, "sl": 99.0, "tp": 101.0,
+           "entry_ts": 1_800_000_000.0, "timeout_s": 900, "regime": "BULL_TREND",
+           "_dyn_exit_features_ts": 1_800_000_010.0, "_dyn_exit_trend_features": {"x": 1}, "_dyn_exit_atr_bps": 10.0}
+    ex._POSITIONS["T-1"] = dict(pos)
+    res = ex._evaluate_p0_8_plus_dynamic_exit("T-1", dict(pos), 100.4, 1_800_000_011.0)
+    out = {"res": res, "sl": ex._POSITIONS["T-1"]["sl"]}
+    if j is not None:
+        out["moves"] = [p for (_m, k, p) in j.events if k == "stop_move"]
+    return out
+
+
 if __name__ == "__main__":
     result = globals()["scenario_" + sys.argv[1]]()
     print("RESULT " + json.dumps(result, default=str, sort_keys=True))

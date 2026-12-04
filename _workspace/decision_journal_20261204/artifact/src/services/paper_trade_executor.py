@@ -2967,9 +2967,19 @@ def _evaluate_p0_8_plus_dynamic_exit(
 
         if decision.new_stop_price is not None and decision.trigger_price is None:
             # Non-terminal: trailing-stop update only, position stays open.
+            _pdj_mv = None
             with _POSITION_LOCK:
                 if trade_id in _POSITIONS:
+                    if _PDJ_ON:
+                        _pdj_mv = (_POSITIONS[trade_id].get("sl"), time.monotonic_ns(), time.time())
                     _POSITIONS[trade_id]["sl"] = decision.new_stop_price
+            if _pdj_mv is not None:
+                try:
+                    _pdj.put_stop_move({"trade_id": trade_id, "mono_ns": _pdj_mv[1], "wall": _pdj_mv[2],
+                                        "old_sl": _pdj.scalar(_pdj_mv[0]),
+                                        "new_sl": _pdj.scalar(decision.new_stop_price)})
+                except Exception:
+                    _pdj_fault()
             log.info(
                 "[P0_8_PLUS_DYNAMIC_EXIT] %s trailing stop updated: %s",
                 symbol, decision.detail,

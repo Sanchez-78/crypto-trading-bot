@@ -108,6 +108,68 @@ def _pdj_fault() -> None:
     except Exception:
         pass
 
+
+_PDJ_EVAL_KEYS = ("admitted", "decision_code", "gross_expected_move_bps", "expected_cost_bps",
+                  "uncertainty_buffer_bps", "net_expected_edge_bps", "p0_segment_key", "p0_strict_ev",
+                  "p0_readiness_eligible", "risk_allowed", "risk_reason", "evaluated_at_ms")
+
+
+def _pdj_next_attempt():
+    """attempt_seq for one returned candidate while the journal is enabled (A2), else None."""
+    try:
+        if _pdj is not None and _pdj._ENABLED:
+            _PDJ_SEQ[1] += 1
+            return _PDJ_SEQ[1]
+    except Exception:
+        _pdj_fault()
+    return None
+
+
+def _pdj_eval_scalars(ev):
+    """Evaluation values as scalars; the router's placeholder zeros of an unexecuted stage become None."""
+    out = {k: _pdj.scalar(getattr(ev, k, None)) for k in _PDJ_EVAL_KEYS}
+    if out["admitted"] is False and out["p0_segment_key"] == "" and out["expected_cost_bps"] == 0.0 \
+            and out["net_expected_edge_bps"] == 0.0:
+        out["expected_cost_bps"] = out["net_expected_edge_bps"] = None
+    return out
+
+
+def _pdj_quote(q):
+    if q is None:
+        return None
+    return {k: _pdj.scalar(getattr(q, k, None)) for k in ("bid", "ask", "received_at_s")}
+
+
+def _pdj_audit(seq, r0, r, coll, stage, outcome, reason, quote=None, result=None, anchor=None):
+    """One final record per returned candidate (A2); rejected ones also get a late audit boundary."""
+    if seq is None:
+        return
+    try:
+        sg = r0.signal
+        sid = getattr(sg, "signal_id", None)
+        rec ={"run_id": _PDJ_SEQ[0], "attempt_seq": seq, "symbol": r0.symbol, "strategy_id": r0.strategy_id,
+               "signal_id": _pdj.scalar(sid), "stage": stage, "outcome": outcome, "reason": _pdj.scalar(reason),
+               "quote_source": _pdj.scalar(r0.quote_source), "eval_pre": _pdj_eval_scalars(r0.evaluation),
+               "eval_post": _pdj_eval_scalars(r.evaluation) if r is not r0 else None,
+               "learning": _pdj.take_learning(coll, sid), "entry_quote": _pdj_quote(quote)}
+        if result is not None:
+            rec.update(result)
+        if anchor is not None:
+            rec["anchor"] = anchor
+        elif stage != "open":                      # an open stage already placed its boundary mark
+            _pdj.boundary_late(r0.symbol, {"run_id": _PDJ_SEQ[0], "attempt_seq": seq, "signal_id": rec["signal_id"],
+                                           "side_sign": 1 if _normalize_side(r0.side) == "BUY" else -1})
+        _pdj.put_attempt(rec)
+    except Exception:
+        _pdj_fault()
+
+
+def _pdj_fail_kind(stage, exc):
+    """Revalidation rejects by ValueError (A2: own reason); anything else is an error of that stage."""
+    if isinstance(exc, ValueError) and stage in ("neural", "probe"):
+        return "reject", str(exc)[:120]
+    return "error", type(exc).__name__
+
 # Distinct identifiers for this pipeline's positions in dashboards, segment
 # stats, and the audit trail. NEVER reuse "PAPER_STARVATION_DISCOVERY" --
 # that is the unrelated legacy starvation-exploration mechanism this same
@@ -313,12 +375,37 @@ def run_live_tick(
     ensure_registered(syms)
     opened: List[dict] = []
     for symbol in syms:
+        _pdj_coll = _pdj_tok = None
+        if _pdj is not None:
+            try:
+                _pdj_coll, _pdj_tok = _pdj.eval_begin()
+            except Exception:
+                _pdj_fault()
         try:
-            results = evaluate_symbol(symbol, cache=cache)
+            try:
+                results = evaluate_symbol(symbol, cache=cache)
+            finally:
+                if _pdj_tok is not None:
+                    try:
+                        _pdj.eval_reset(_pdj_tok)
+                    except Exception:
+                        _pdj_fault()
         except Exception as exc:
+            if _pdj_coll is not None:
+                try:
+                    _pdj.put_eval(symbol, _pdj_coll, type(exc).__name__)
+                except Exception:
+                    _pdj_fault()
             log.warning("[P0_8_PLUS_LIVE] evaluate_symbol failed for %s: %r", symbol, exc)
             continue
+        if _pdj_coll is not None:
+            try:
+                _pdj.put_eval(symbol, _pdj_coll, None)
+            except Exception:
+                _pdj_fault()
         for r in results:
+            _pdj_seq = _pdj_next_attempt()
+            _pdj_r0 = r
             log.info(
                 "[P0_8_PLUS_LIVE] %s %s %s regime=%s quote=%s admitted=%s code=%s net_edge=%.2fbps data_age_ms=%d",
                 r.symbol, r.strategy_id, r.side, r.regime, r.quote_source,
@@ -326,6 +413,7 @@ def run_live_tick(
                 r.evaluation.evaluated_at_ms - r.signal.market_data_event_time_ms,
             )
             if not r.evaluation.admitted:
+                _pdj_audit(_pdj_seq, _pdj_r0, r, _pdj_coll, "router", "reject", r.evaluation.decision_code)
                 continue
             if r.quote_source != "live":
                 # A synthetic candle-close spread is good enough for shadow
@@ -336,6 +424,7 @@ def run_live_tick(
                     "waiting for a real quote, not opening",
                     r.symbol, r.strategy_id,
                 )
+                _pdj_audit(_pdj_seq, _pdj_r0, r, _pdj_coll, "quote", "reject", "quote_synthetic")
                 continue
             # 2026-08-17 (trading-safety-agent review, _workspace/33): the
             # evaluated CandidateEvaluation only records that a live quote
@@ -358,26 +447,29 @@ def run_live_tick(
                     "[P0_8_PLUS_LIVE_SKIP] %s %s live quote aged out between evaluation and open -- not opening",
                     r.symbol, r.strategy_id,
                 )
+                _pdj_audit(_pdj_seq, _pdj_r0, r, _pdj_coll, "quote", "reject", "quote_aged_out")
                 continue
             price = live_quote.ask if _normalize_side(r.side) == "BUY" else live_quote.bid
+            _pdj_stage = "neural"
             try:
                 if r.evaluation.learning_metadata.get("neural_version"):
                     from src.services.paper_neural_context import FIELDS, revalidate
                     revalidate({key: r.evaluation.learning_metadata[key] for key in FIELDS},
                                quote=live_quote, now_ms=int(time.time() * 1000))
+                _pdj_stage = "probe"
                 r = _revalidate_paper_probe(r, live_quote, now_ms=int(time.time() * 1000))
+                _pdj_stage = "map"
                 signal_dict, extra = _map_to_legacy_signal(r, price)
                 _pdj_att = None
                 try:
-                    if _pdj is not None and _pdj._ENABLED:
-                        _PDJ_SEQ[1] += 1
+                    if _pdj_seq is not None:
                         _sg = r.signal
                         try:  # same identity rule as the executor; invalid identity -> executor blocks
                             from src.services.paper_trade_executor import _paper_decision_identity
                             _pdj_ident = _paper_decision_identity(signal_dict, extra) or {}
                         except ValueError:
                             _pdj_ident = {}
-                        _pdj_att = {"run_id": _PDJ_SEQ[0], "attempt_seq": _PDJ_SEQ[1],
+                        _pdj_att = {"run_id": _PDJ_SEQ[0], "attempt_seq": _pdj_seq,
                                     "decision_id": _pdj_ident.get("decision_id"),
                                     "decision_namespace": _pdj_ident.get("decision_namespace"),
                                     "decision_trade_id": _pdj_ident.get("trade_id"),
@@ -403,23 +495,21 @@ def run_live_tick(
                     _pdj_m1 = time.monotonic_ns() if _pdj_att is not None else None
                 except Exception:
                     _pdj_fault()
+                _pdj_stage = "open"
                 result = open_paper_position(
                     signal_dict, price, _entry_wall,
                     reason="P0_8_PLUS_EVIDENCE_COLLECTION",
                     extra=extra,
                 )
-                try:
-                    if _pdj_att is not None:
-                        _pdj.put_attempt({"attempt_seq": _pdj_att["attempt_seq"], "run_id": _pdj_att["run_id"],
-                                          "symbol": r.symbol, "strategy_id": r.strategy_id,
-                                          "decision_id": _pdj_att["decision_id"],
-                                          "decision_namespace": _pdj_att["decision_namespace"],
-                                          "decision_trade_id": _pdj_att["decision_trade_id"],
-                                          "status": result.get("status"), "reason": result.get("reason"),
-                                          "trade_id": result.get("trade_id"),
-                                          "anchor": {"m0": _pdj_m0, "m1": _pdj_m1, "entry_wall": _entry_wall}})
-                except Exception:
-                    _pdj_fault()
+                if _pdj_att is not None:
+                    _pdj_audit(_pdj_seq, _pdj_r0, r, _pdj_coll, "open",
+                               "pass" if result.get("status") == "opened" else "reject", None, quote=live_quote,
+                               result={"status": result.get("status"), "reason": result.get("reason"),
+                                       "trade_id": result.get("trade_id"),
+                                       "decision_id": _pdj_att["decision_id"],
+                                       "decision_namespace": _pdj_att["decision_namespace"],
+                                       "decision_trade_id": _pdj_att["decision_trade_id"]},
+                               anchor={"m0": _pdj_m0, "m1": _pdj_m1, "entry_wall": _entry_wall})
                 log.warning(
                     "[P0_8_PLUS_LIVE_OPEN] %s %s strategy=%s status=%s reason=%s",
                     r.symbol, r.side, r.strategy_id,
@@ -428,6 +518,12 @@ def run_live_tick(
                 if result.get("status") == "opened":
                     opened.append(result)
             except Exception as exc:
+                if _pdj_seq is not None:
+                    try:
+                        _pdj_o, _pdj_why = _pdj_fail_kind(_pdj_stage, exc)
+                    except Exception:
+                        _pdj_o, _pdj_why = "error", None
+                    _pdj_audit(_pdj_seq, _pdj_r0, r, _pdj_coll, _pdj_stage, _pdj_o, _pdj_why, quote=live_quote)
                 log.warning(
                     "[P0_8_PLUS_LIVE] open_paper_position failed for %s/%s: %r",
                     symbol, r.strategy_id, exc,
