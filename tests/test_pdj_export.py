@@ -21,7 +21,9 @@ TAKEOVER = 10 * NS
 class Host:
     """Fake host: a clock that only moves forward, live files in tmp, scripted copy failures and dbwatch log."""
 
-    def __init__(self, tmp, kind="train", wall_start=None, fail_copies=0, corrupt_copies=0, log=None, free=1 << 40):
+    def __init__(self, tmp, kind="train", wall_start=None, fail_copies=0, corrupt_copies=0, log=None, free=1 << 40,
+                 backup_delay=0.0):
+        self.backup_delay = backup_delay
         self.t = 0.0
         lo, _hi = ex.window(kind, T0)
         self.wall0 = (lo + 60) if wall_start is None else wall_start
@@ -94,7 +96,11 @@ class Host:
                       systemctl=lambda: {"MainPID": 42, "ExecMainStartTimestampMonotonic": 5},
                       read_json_once=lambda p: open(p, "rb").read(), copy_db_once=self.copy,
                       free_bytes=lambda p: self.free, size_of=os.path.getsize, read_dbwatch_log=self.read_log,
-                      backup_journal=lambda dst: shutil.copyfile(self.paths["journal"], dst), paths=self.paths)
+                      backup_journal=self.backup, paths=self.paths)
+
+    def backup(self, dst):
+        self.sleep(self.backup_delay)
+        shutil.copyfile(self.paths["journal"], dst)
 
 
 def export(tmp, kind="train", **kw):
@@ -154,8 +160,8 @@ def test_copy_failing_30_times_is_insufficient(tmp_path):
 
 
 def test_archive_space(tmp_path):
-    _h, _root, status = export(tmp_path, free=1)
-    assert status["reason"] == "archive_space"
+    _h, root, status = export(tmp_path, free=1)
+    assert status["reason"] == "archive_space" and not os.path.exists(root)      # without any write
 
 
 def test_unparseable_json(tmp_path):
@@ -269,8 +275,10 @@ def test_stalled_watcher_times_out(tmp_path):
 
 def test_train_backup_after_window_refused(tmp_path):
     lo, hi = ex.window("train", T0)
-    _h, _root, status = export(tmp_path, wall_start=hi - 0.05)
+    _h, root, status = export(tmp_path, wall_start=hi - 30, backup_delay=60.0)     # only the backup is late
     assert status == {"status": ex.INSUFFICIENT, "reason": "read_ended_after_window"}
+    steps = json.load(open(os.path.join(root, "meta.json")))["steps"]
+    assert steps[2]["end_wall"] <= hi < steps[3]["end_wall"]
 
 
 def test_space_counts_every_copy(tmp_path):
@@ -280,6 +288,7 @@ def test_space_counts_every_copy(tmp_path):
     need = 6 * ex.GIB + 3 * sum(os.path.getsize(h.paths[k]) for k in ("json", "closes", "cache", "journal"))
     h.free = need - 1
     status = ex.Exporter(h.env(), "train", T0, str(tmp_path / "arch"), TAKEOVER).run()
+    assert not os.path.exists(tmp_path / "arch")
     assert status["reason"] == "archive_space"
 
 
@@ -306,3 +315,47 @@ def test_archive_parent_must_be_real(tmp_path):
     h = Host(tmp_path)
     status = ex.Exporter(h.env(), "train", T0, str(tmp_path / "missing" / "arch"), TAKEOVER).run()
     assert status == {"status": "refused", "reason": "archive_parent_not_a_real_directory"}
+
+
+
+# ── round-3 regressions (Codex review 3a-2 round 2) ──────────────────────────────────────────────────────
+def test_negative_finding_time_is_invalid():
+    recs = [{"type": "start", "instance_nonce": "n", "mono": 0},
+            {"type": "heartbeat", "instance_nonce": "n", "mono": TAKEOVER + NS},
+            {"type": "finding", "kind": "foreign_db_write", "mono": -5},
+            {"type": "drained", "instance_nonce": "n", "drain_start_mono": TAKEOVER + 2 * NS,
+             "drain_end_mono": TAKEOVER + 3 * NS}]
+    with pytest.raises(ex.Insufficient, match="dbwatch_finding_time_invalid"):
+        ex.dbwatch_verdict(recs, TAKEOVER, TAKEOVER + NS, TAKEOVER + 10 * NS)
+
+
+def test_finalize_needs_the_exact_file_set(tmp_path):
+    h, root, _s = export(tmp_path, kind="final")
+    h.t += ex.period_end(T0) - h.wall0
+    with open(os.path.join(root, "manifest.sha256"), "w") as fh:
+        fh.write("")
+    assert ex.finalize(h.env(), root, T0)["reason"] == "manifest_file_set_mismatch"
+
+
+def test_finalize_existing_target_and_bad_schema(tmp_path):
+    h, root, _s = export(tmp_path / "a", kind="final")
+    h.t += ex.period_end(T0) - h.wall0
+    c = sqlite3.connect(h.paths["journal"])
+    c.execute("DROP TABLE runs")
+    c.commit()
+    c.close()
+    assert ex.finalize(h.env(), root, T0)["reason"] == "journal_copy_schema"
+    assert not os.path.exists(os.path.join(root, "decision_journal.sqlite"))
+
+
+def test_copy_target_created_exclusively(tmp_path):
+    h = Host(tmp_path)
+    seen = []
+
+    def copy(src, dst):
+        seen.append(os.path.getsize(dst))               # the exporter created it empty before the copy
+        return h.copy(src, dst)
+    env = h.env()
+    env.copy_db_once = copy
+    status = ex.Exporter(env, "train", T0, str(tmp_path / "arch"), TAKEOVER).run()
+    assert status == {"status": "archived"} and seen == [0, 0]

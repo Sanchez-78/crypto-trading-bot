@@ -72,11 +72,13 @@ class Env:
     sleep: Callable[[float], None]
     systemctl: Callable[[], dict]                         # {"MainPID": int, "ExecMainStartTimestampMonotonic": int}
     read_json_once: Callable[[str], bytes]                # one open + read of the atomically replaced JSON
-    copy_db_once: Callable[[str, str], CopyResult]       # one watched copy attempt (steps 0-5) to the dst path
+    copy_db_once: Callable[[str, str], CopyResult]       # one watched copy attempt (steps 0-5) into dst, which
+                                                          # the exporter created empty and exclusively; the
+                                                          # copier opens it O_WRONLY|O_NOFOLLOW, never O_CREAT
     free_bytes: Callable[[str], int]
     size_of: Callable[[str], int]
     read_dbwatch_log: Callable[[], bytes]
-    backup_journal: Callable[[str], None]                 # SQLite backup API of the research WAL DB into dst
+    backup_journal: Callable[[str], None]                 # SQLite backup API into dst (created empty, exclusive)
     paths: Dict[str, str] = field(default_factory=dict)   # json, closes, cache, journal (canonical live paths)
 
 
@@ -99,7 +101,8 @@ def parse_dbwatch(raw: bytes) -> List[dict]:
 
 
 def _int(v) -> bool:
-    return type(v) is int
+    """A monotonic reading: a plain non-negative int."""
+    return type(v) is int and v >= 0
 
 
 def dbwatch_verdict(records: List[dict], takeover_mono: int, t_last_read_mono: int, now_mono: int
@@ -178,15 +181,36 @@ def write_json_replace(path: str, obj) -> None:
             os.remove(tmp)
 
 
-def verify_manifest(root: str) -> None:
+def archive_files(root: str) -> set:
+    out = set()
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            rel = os.path.relpath(os.path.join(dirpath, name), root).replace("\\", "/")
+            if rel != "manifest.sha256":
+                out.add(rel)
+    return out
+
+
+def verify_manifest(root: str, required=()) -> None:
+    """The manifest lists exactly the files present (plus every required one) and every hash matches."""
     man = os.path.join(root, "manifest.sha256")
     need(os.path.isfile(man) and not os.path.islink(man), "manifest_missing")
+    listed = {}
     with open(man, encoding="utf-8") as fh:
         for line in fh:
             if line.strip():
                 digest, rel = line.rstrip("\n").split("  ", 1)
-                full = os.path.join(root, rel)
-                need(not os.path.islink(full) and sha256_file(full) == digest, "manifest_mismatch:" + rel)
+                listed[rel] = digest
+    need(set(listed) == archive_files(root), "manifest_file_set_mismatch")
+    need(all(r in listed for r in required), "manifest_missing_required_file")
+    for rel, digest in listed.items():
+        full = os.path.join(root, rel)
+        need(not os.path.islink(full) and sha256_file(full) == digest, "manifest_mismatch:" + rel)
+
+
+FINAL_PENDING = ("attempt.started", "meta.json", "dbwatch.log", "R1/paper_open_positions.json",
+                 "R1/paper_open_positions.closes.sqlite", "R1/cache.sqlite", "R2/paper_open_positions.json",
+                 "R2/paper_open_positions.closes.sqlite")
 
 
 def write_manifest(root: str) -> None:
@@ -290,8 +314,7 @@ class Exporter:
         def go():
             dst = os.path.join(self.root, sub, name)
             for attempt in range(1, COPY_ATTEMPTS + 1):
-                if os.path.lexists(dst):
-                    os.remove(dst)                     # a discarded attempt never stays in the archive
+                os.close(_open_excl(dst))              # exclusive empty target; fails if anything is there
                 res = e.copy_db_once(e.paths[key], dst)
                 if res.ok and quick_check(dst):
                     read.setdefault("copy_attempts", {})[name] = attempt
@@ -315,6 +338,12 @@ class Exporter:
         parent = os.path.dirname(os.path.abspath(self.root))
         if not real_dir(parent):
             return {"status": "refused", "reason": "archive_parent_not_a_real_directory"}
+        e = self.env
+        reads = 2 if self.kind == "final" else 1
+        sizes = (reads * (e.size_of(e.paths["json"]) + e.size_of(e.paths["closes"])) + e.size_of(e.paths["cache"])
+                 + e.size_of(e.paths["journal"]))      # every copy this export and its finalize will take
+        if e.free_bytes(parent) < 6 * GIB + 3 * sizes:
+            return {"status": INSUFFICIENT, "reason": "archive_space"}      # E1: without any write
         try:
             os.mkdir(self.root, 0o700)                 # private and new: an existing root = not the first attempt
         except FileExistsError:
@@ -332,10 +361,6 @@ class Exporter:
     def _run(self) -> dict:
         e = self.env
         self._in_window()
-        reads = 2 if self.kind == "final" else 1
-        sizes = (reads * (e.size_of(e.paths["json"]) + e.size_of(e.paths["closes"])) + e.size_of(e.paths["cache"])
-                 + e.size_of(e.paths["journal"]))      # every copy this export and its finalize will take
-        need(e.free_bytes(self.root) >= 6 * GIB + 3 * sizes, "archive_space")
         for sub in (("R1", "R2") if self.kind == "final" else ("R1",)):
             os.makedirs(os.path.join(self.root, sub))
         r1: dict = {"boot_id": e.boot_id(), "systemctl": e.systemctl()}
@@ -356,10 +381,10 @@ class Exporter:
             need(r2["end_wall"] <= window(self.kind, self.T0)[1], "read_ended_after_window")
         else:
             dst = os.path.join(self.root, "decision_journal.sqlite")
-            need(not os.path.lexists(dst), "journal_copy_exists")
             jb: dict = {}
 
             def backup():
+                os.close(_open_excl(dst))
                 self.env.backup_journal(dst)
                 seal_db(dst)
             self._step(jb, "journal_backup", backup)
@@ -385,7 +410,7 @@ def finalize(env: Env, root: str, T0: float) -> dict:
     """Final export only: verify the sealed archive, then add the decision-journal copy after period_end
     (taken from the archive's own T0) when the journal run of the export boot has an end_kind, and reseal."""
     try:
-        verify_manifest(root)
+        verify_manifest(root, FINAL_PENDING)
     except Insufficient as exc:
         return {"status": INSUFFICIENT, "reason": str(exc)}
     with open(os.path.join(root, "meta.json"), encoding="utf-8") as fh:
@@ -397,23 +422,33 @@ def finalize(env: Env, root: str, T0: float) -> dict:
     if env.wall() < period_end(meta["T0"]):
         return {"status": "refused", "reason": "before_period_end"}
     dst = os.path.join(root, "decision_journal.sqlite")
-    if os.path.lexists(dst):
-        return {"status": "refused", "reason": "journal_copy_exists"}
     if env.free_bytes(root) < 6 * GIB + 3 * env.size_of(env.paths["journal"]):
         return {"status": INSUFFICIENT, "reason": "archive_space"}
-    env.backup_journal(dst)
-    seal_db(dst)
+    try:
+        os.close(_open_excl(dst))                      # a concurrent finalize fails here
+    except FileExistsError:
+        return {"status": "refused", "reason": "journal_copy_exists"}
+    try:
+        env.backup_journal(dst)
+        seal_db(dst)
+    except Exception:
+        os.remove(dst)
+        return {"status": INSUFFICIENT, "reason": "journal_copy_failed"}
     if not quick_check(dst):
         os.remove(dst)
         return {"status": INSUFFICIENT, "reason": "journal_copy_quick_check"}
     boot = meta.get("reads", {}).get("R1", {}).get("boot_id")
     from pathlib import Path
-    conn = sqlite3.connect(Path(dst).resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
     try:
-        row = conn.execute("SELECT end_kind FROM runs WHERE boot_id=? ORDER BY run_id DESC LIMIT 1",
-                           (boot,)).fetchone()
-    finally:
-        conn.close()
+        conn = sqlite3.connect(Path(dst).resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+        try:
+            row = conn.execute("SELECT end_kind FROM runs WHERE boot_id=? ORDER BY run_id DESC LIMIT 1",
+                               (boot,)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        os.remove(dst)
+        return {"status": INSUFFICIENT, "reason": "journal_copy_schema"}
     if row is None or not row[0]:
         os.remove(dst)
         return {"status": INSUFFICIENT, "reason": "journal_end_kind_missing"}

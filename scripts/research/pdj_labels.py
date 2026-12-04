@@ -86,10 +86,10 @@ def recompute(ticks: List[tuple], m0: int, m1: int, sign: int, px: float) -> Tup
     digest = h.hexdigest()
     if mixed:
         return None, "mixed_source", digest
+    if band:                                    # proven by any kept tick, even when coverage is incomplete
+        return None, "anchor_ambiguous", digest
     if n == 0 or first > m0 + 5 * NS or last < m1 + 55 * NS or max_gap > 5 * NS:
         return None, "coverage", digest
-    if band:
-        return None, "anchor_ambiguous", digest
     return (1 if core_down and not core_up else 0), None, digest
 
 
@@ -112,11 +112,18 @@ def load_raw(conn, run_id: int, tid: str) -> dict:
         exp = None
     if not isinstance(exp, list):
         return out
-    expected = {e.get("part"): e for e in exp if isinstance(e, dict) and e.get("segment") == "raw0"}
+    raw_entries = [e for e in exp if isinstance(e, dict) and e.get("segment") == "raw0"]
+    nums = [e.get("part") for e in raw_entries]
+    if any(type(x) is not int for x in nums) or sorted(nums) != list(range(len(nums))):
+        return out                                  # numbering must be 0..k-1, each once
+    expected = {e["part"]: e for e in raw_entries}
     out["ok"], out["truncated"] = True, bool(comp[2])
     seen = set()
     for part, n, sha, data in rows:
         e = expected.get(part)
+        if e is None:
+            out["corrupt"] = True                   # a stored part the completion row does not list
+            continue
         seen.add(part)
         try:
             raw = zlib.decompress(data)
@@ -169,7 +176,8 @@ def check(journal_db: str) -> Dict[Tuple[int, str], dict]:
             m0, m1, sign, px = a.get("m0"), a.get("m1"), side_sign(o.get("side")), o.get("entry_price")
             wall, entry_ts = a.get("entry_wall"), o.get("entry_ts")
             anchor_ok = (type(m0) is int and type(m1) is int and 0 <= m1 - m0 <= ANCHOR_MAX_NS
-                         and isinstance(wall, float) and wall == entry_ts)
+                         and type(wall) in (int, float) and type(entry_ts) in (int, float)
+                         and math.isfinite(wall) and wall == entry_ts)
             if not (anchor_ok and sign and type(px) in (int, float) and math.isfinite(px) and px > 0):
                 out[key] = {"label": None, "status": "conflict"}       # a known label needs a confirmed anchor
                 continue

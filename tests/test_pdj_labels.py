@@ -50,6 +50,7 @@ def build(tmp, cases):
         raw = b""
         for t in ticks:
             lab.add(t)
+        for t in tweak.get("raw_ticks", ticks):         # what raw0 kept (may differ when truncated)
             raw += pdj.RAW_STRUCT.pack(t[pdj.T_SEQ], t[pdj.T_MONO], t[pdj.T_BID], t[pdj.T_ASK],
                                        pdj._SRC_CODE[t[pdj.T_SRC]])
         label, why = lab.result(False)
@@ -186,3 +187,33 @@ def test_symlinked_journal_path_refused(tmp_path):
         pytest.skip("symlinks not available")
     with pytest.raises(ValueError, match="journal_copy_path_not_a_real_file"):
         pl.check(link)
+
+
+
+def test_part_numbering_must_start_at_zero(tmp_path):
+    ticks = filler() + shifted(series(down_at=30), 9000)
+    path = build(tmp_path, [("x", ticks, {"drop_parts": (0,)})])
+    import sqlite3 as sq
+    conn = sq.connect(path)
+    exp = json.loads(conn.execute("SELECT expected_parts FROM path_complete").fetchone()[0])
+    conn.execute("UPDATE path_complete SET expected_parts=?", (json.dumps([e for e in exp if e["part"] != 0]),))
+    conn.commit()
+    conn.close()
+    assert pl.check(path)[(1, "x")] == {"label": None, "status": "unexplained_absence"}
+
+
+def test_band_touch_with_coverage_gap_is_conflict_when_truncated(tmp_path):
+    full = series(down_at=30)
+    kept = [t for t in full if not 40 * NS < t[pdj.T_MONO] - M0 < 50 * NS]                     # 10 s gap
+    path = build(tmp_path, [("x", full, {"truncated": 1, "raw_ticks": kept})])
+    assert pl.check(path)[(1, "x")] == {"label": 1, "status": "documented_absence"}            # gap only
+    p2 = tmp_path / "band"
+    p2.mkdir()
+    band = tick(9_999, M0 + 60 * NS + 10_000_000, PX * (1 + 6e-4))
+    path2 = build(p2, [("x", full, {"truncated": 1, "raw_ticks": kept + [band]})])
+    assert pl.check(path2)[(1, "x")] == {"label": None, "status": "conflict"}
+
+
+def test_integer_entry_wall_accepted():
+    import sqlite3 as sq
+    assert pl.recompute([], 0, 1, 1, 100.0)[1] == "coverage"
