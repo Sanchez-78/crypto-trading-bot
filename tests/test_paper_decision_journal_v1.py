@@ -1232,7 +1232,7 @@ def test_failed_part_batch_prevents_completed_flag(tmp_path, monkeypatch):
     monkeypatch.setattr(j, "_insert_batch", flaky)
     for _ in range(50):
         j.writer_step()
-    assert j._conn.execute("SELECT completed FROM path_complete").fetchone() in (None, (0,))
+    assert j._conn.execute("SELECT completed FROM path_complete").fetchone() == (0,)
 
 
 def sqlite3_error():
@@ -1276,3 +1276,33 @@ def test_known_close_cut_visible_in_stored_parts(tmp_path):
     raw = _zlib.decompress(data)
     idx = [_struct.unpack_from("<idddddd", raw, i * 52)[0] for i in range(n)]
     assert max(idx) == 30                            # bucket 31 (310-320 s) lies after the close
+
+
+def test_older_schema_refused_without_migration(tmp_path):
+    clock = Clock()
+    db = tmp_path / "j.sqlite"
+    con = pdj.sqlite3.connect(str(db))
+    con.execute("CREATE TABLE path_complete(run_id INTEGER, trade_id TEXT, completed INTEGER, crossings TEXT, "
+                "exec_60s TEXT, expected_parts TEXT, raw_truncated INTEGER, close_late INTEGER, end_reason TEXT, "
+                "PRIMARY KEY(run_id, trade_id))")
+    con.commit()
+    con.close()
+    j = activate(tmp_path, clock)
+    assert j.stopped_reason == "schema_mismatch"
+    cols = [r[1] for r in pdj.sqlite3.connect(str(db)).execute("PRAGMA table_info(path_complete)")]
+    assert "pending_overflow" not in cols
+
+
+def test_pending_overflow_only_on_early_removal(tmp_path, monkeypatch):
+    monkeypatch.setattr(pdj, "PENDING_MAX", 31)   # 30 s of 1 Hz ticks fit; normal expiry is not an overflow
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    base = 10_000 * NS
+    for k in range(-10, 0):
+        _tick_at(j, clock, base + k * NS)
+    j.worker_step()
+    _open_path(j, clock, base)
+    for k in range(1, 60):
+        _tick_at(j, clock, base + k * NS)
+        j.worker_step()
+    assert not j.paths["T1"].pending_overflow

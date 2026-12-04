@@ -549,6 +549,24 @@ def _fsync_dir(path: str) -> bool:
         return False
 
 
+def _expected_columns() -> dict:
+    mem = sqlite3.connect(":memory:")
+    try:
+        mem.executescript(SCHEMA)
+        return {t: [r[1] for r in mem.execute(f"PRAGMA table_info({t})")]
+                for (t,) in mem.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        mem.close()
+
+
+def schema_mismatch(conn) -> bool:
+    """True when an existing DB has a table whose columns differ from SCHEMA (A5: no in-place migration)."""
+    for table, cols in _expected_columns().items():
+        if [r[1] for r in conn.execute(f"PRAGMA table_info({table})")] != cols:
+            return True
+    return False
+
+
 class _StartRefused(Exception):
     pass
 
@@ -636,6 +654,8 @@ class DecisionJournal:
         conn.execute("PRAGMA journal_size_limit=%d" % (64 * MIB))
         conn.execute("PRAGMA wal_autocheckpoint=1000")
         conn.executescript(SCHEMA)
+        if schema_mismatch(conn):
+            raise _StartRefused("schema_mismatch")   # never migrate in place: older layouts stay untouched
         now_wall = cfg.wall_ns() / NS
         conn.execute("PRAGMA synchronous=FULL")
         conn.execute("BEGIN IMMEDIATE")
@@ -1135,8 +1155,11 @@ class DecisionJournal:
             return
         p.pending.append(t)
         self.pending_total += 1
-        while p.pending and (p.pending[0][T_MONO] <= t[T_MONO] - HOLDBACK_NS or self.pending_total > PENDING_MAX):
-            if self.pending_total > PENDING_MAX:
+        while p.pending:
+            due = p.pending[0][T_MONO] <= t[T_MONO] - HOLDBACK_NS
+            if not due and self.pending_total <= PENDING_MAX:
+                break
+            if not due:                              # removed before its holdback expired
                 p.pending_overflow = True
                 self.counters["pending_overflow"] += 1
             self.pending_total -= 1
