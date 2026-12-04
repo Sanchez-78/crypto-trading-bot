@@ -17,6 +17,7 @@ import json
 import math
 import os
 import queue
+import shutil
 import sqlite3
 import struct
 import tempfile
@@ -1306,8 +1307,11 @@ class DecisionJournal:
         if wal > cfg.wal_blocked_bytes:
             return "wal_blocked"
         try:
-            sv = (cfg.statvfs or (lambda p: os.statvfs(os.path.dirname(os.path.abspath(p)))))(cfg.db_path)
-            free = sv.f_bavail * sv.f_frsize
+            if cfg.statvfs is not None:
+                sv = cfg.statvfs(cfg.db_path)
+                free = sv.f_bavail * sv.f_frsize
+            else:   # shutil.disk_usage().free == f_bavail * f_frsize on POSIX; also works on Windows
+                free = shutil.disk_usage(os.path.dirname(os.path.abspath(cfg.db_path))).free
         except Exception:
             return "disk_skip"
         if size + 4 * u + cfg.wal_margin_bytes > cfg.db_limit_bytes:
@@ -1628,3 +1632,70 @@ def _reset_for_tests() -> None:
     global _ENABLED, _JOURNAL, _J, _FAULT, _FAULT_COUNT, _STOPPED, _LAST_PIPELINE_TICK
     _ENABLED, _JOURNAL, _J, _FAULT, _FAULT_COUNT, _STOPPED, _LAST_PIPELINE_TICK = (
         False, None, None, False, 0, True, None)
+
+
+# ── phase 2a: runtime activation and hook entry points (called only from wrapped hooks in bot files) ────
+def put_attempt(payload: dict) -> None:
+    j = _JOURNAL
+    if _ENABLED and j is not None and not j.stopped:
+        j.put_event("attempt", payload)
+
+
+def put_open(copy: dict) -> None:
+    j = _JOURNAL
+    if _ENABLED and j is not None and not j.stopped:
+        j.put_event("open", copy)
+
+
+def put_close(payload: dict) -> None:
+    j = _JOURNAL
+    if _ENABLED and j is not None and not j.stopped:
+        j.put_event("close", payload)
+
+
+def _install_sigterm(j: "DecisionJournal") -> bool:
+    """A5 end on SIGTERM (<= 2 s), then the previous disposition runs as before. Main thread only;
+    elsewhere no handler is installed and the next start refuses as unclean_previous_run (conservative)."""
+    import signal
+    try:
+        prev = signal.getsignal(signal.SIGTERM)
+
+        def _on_sigterm(signum, frame):
+            try:
+                j.shutdown("shutdown", timeout_s=2.0)
+            except Exception:
+                pass
+            try:
+                signal.signal(signal.SIGTERM, prev if prev is not None else signal.SIG_DFL)
+            except Exception:
+                pass
+            if callable(prev):
+                prev(signum, frame)
+            else:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        return True
+    except Exception:
+        return False
+
+
+def activate_runtime() -> Optional["DecisionJournal"]:
+    """Activation from p0_8_plus_live_pipeline.start_live_pipeline_thread (once per process, flag on only):
+    start the journal, pre-bind the market_stream ingest hook, register the executor counter reader."""
+    import logging
+    j = activate(JournalConfig(log=logging.getLogger("paper_decision_journal").warning))
+    if j is None or j.stopped:
+        return j
+    try:
+        from src.services import paper_trade_executor as _ex
+        register_executor_reader(_ex._pdj_counters)
+        from src.services import market_stream as _ms
+        _ms._J_FAULT = hook_fault
+        _ms._J = j.ingest
+    except Exception:
+        hook_fault()
+        return j
+    if not _install_sigterm(j):
+        j.counters["sigterm_handler_missing"] += 1
+    return j
