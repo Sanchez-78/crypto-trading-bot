@@ -432,3 +432,83 @@ def test_uri_with_hash_in_path(tmp_path):
     root = str(tmp_path / "x#y")
     ab.build(root, trades=ab.default_trades(n=5))
     assert len(ev.load_closes(os.path.join(root, "R1", "paper_open_positions.closes.sqlite"))) == 5
+
+
+# ── round-3 regressions (Codex review 3a-1 round 2) ──────────────────────────────────────────────────────
+def _train(tmp_path, n=400, labels=True):
+    import random
+    rnd = random.Random(11)
+    trades = []
+    for k in range(1, n + 1):
+        t = ab.Trade(k, 0, 0.1)
+        t.entry_ts = ab.T0 + (k % 20) * ab.DAY_S + 100
+        t.spread = rnd.gauss(0, 1)
+        trades.append(t)
+    root = str(tmp_path / "train")
+    ab.build(root, trades=trades, kind="train")
+    if labels:
+        _sql(root, *[("INSERT INTO labels(run_id, trade_id, label) VALUES (1, ?, ?)",
+                      (t.tid, 1 if t.spread > 0.4 else 0)) for t in trades])
+    return root, trades
+
+
+def test_train_snapshot_after_copy_excluded(tmp_path):
+    root, trades = _train(tmp_path, n=401)
+    a = ev.load_archive(root, "train")
+    t1 = a.meta["reads"]["R1"]["t1_mono"]
+    late = trades[0]
+    _sql(root, ("UPDATE snapshots SET boundary_mono_ns=? WHERE run_ref=?", (t1 + 1, "1:%d" % late.k)),
+         ("UPDATE research_close SET research=json_set(research, '$.ref.boundary_mono_ns', ?) WHERE trade_id=?",
+          (t1 + 1, late.tid)))
+    params = ev.fit(ev.load_archive(root, "train"), ab.T0, ab.FREEZE)
+    assert params["excluded"] == {late.tid: "snapshot_after_train_copy"} and params["n_fit"] == 400
+
+
+def test_train_identity_must_match_ref_run(tmp_path):
+    root, trades = _train(tmp_path, n=401)
+    _sql(root, ("INSERT INTO health(run_id, mono_ns, boot_id, pid, proc_nonce) VALUES (2, 1, ?, 77, 'other')",
+                (ab.BOOT,)),
+         ("UPDATE research_close SET research=json_set(research, '$.pid', 77, '$.proc_nonce', 'other') "
+          "WHERE trade_id=?", (trades[0].tid,)))
+    params = ev.fit(ev.load_archive(root, "train"), ab.T0, ab.FREEZE)
+    assert params["excluded"] == {trades[0].tid: "origin_anomaly"}      # identity of run 2, ref of run 1
+
+
+def test_wal_sidecar_in_archive_refused(tmp_path):
+    root = str(tmp_path / "a")
+    ab.build(root, trades=ab.default_trades(n=5))
+    open(os.path.join(root, "R1", "cache.sqlite-wal"), "wb").close()
+    with pytest.raises(ev.Insufficient, match="archive_db_sidecar_present:cache.sqlite-wal"):
+        ev.load_archive(root, "final")
+
+
+def test_r1_end_before_t1_refused(tmp_path):
+    root = str(tmp_path / "a")
+    ab.build(root)
+    _patch_meta(root, lambda m: m["reads"]["R1"].update(end_mono=m["reads"]["R1"]["t1_mono"] - 1))
+    assert evaluate(root)["reason"] == "R2_less_than_3_min_after_R1"
+
+
+def test_journal_only_pairs_per_run_before_dedup(tmp_path):
+    root = str(tmp_path / "a")
+    ab.build(root)
+    _sql(root,
+         ("INSERT INTO runs(run_id, boot_id, pid, proc_nonce) VALUES (0, 'old-boot', 1, 'x')",),
+         ("INSERT INTO events(run_id, kind, trade_id, payload) VALUES (0, 'open', 'ghost', ?)",
+          (json.dumps({"trade_id": "ghost", "learning_source": ab.SOURCE}),)),
+         ("INSERT INTO events(run_id, kind, trade_id, payload) VALUES (1, 'open', 'ghost', ?)",
+          (json.dumps({"trade_id": "ghost", "learning_source": ab.SOURCE}),)),
+         ("INSERT INTO events(run_id, kind, trade_id, payload) VALUES (1, 'attempt', 'ghost', ?)",
+          (json.dumps({"status": "opened", "trade_id": "ghost", "anchor": {"m0": ab.TEST_START + 10}}),)))
+    out = evaluate(root)
+    assert out["journal_only"] == ["ghost"] and out["no_projection"]["ghost"] == "journal_only"
+
+
+def test_snapshot_attempt_seq_mismatch_is_conflict(tmp_path):
+    root = str(tmp_path / "a")
+    trades = ab.default_trades()
+    ab.build(root, trades=trades)
+    _sql(root, ("UPDATE snapshots SET attempt_seq=attempt_seq+1 WHERE run_ref=?", ("1:%d" % trades[6].k,)))
+    a = ev.load_archive(root, "final")
+    research, _ = ev.research_of(trades[6].tid, a)
+    assert ev.snapshot_for(trades[6].tid, research, a.journal) == ("conflict", None)

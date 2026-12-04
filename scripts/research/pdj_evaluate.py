@@ -4,7 +4,8 @@ Offline: reads only a verified export archive (pdj_export layout) and, for `eval
 parameters. It never opens a live DB: every SQLite file is opened `mode=ro` with `PRAGMA query_only=ON`.
 
   python scripts/research/pdj_evaluate.py fit      --archive <train_archive> --T0 <unix> --out params.json
-  python scripts/research/pdj_evaluate.py evaluate --archive <final_archive> --params params.json --out result.json
+  python scripts/research/pdj_evaluate.py evaluate --archive <final_archive> --params params.json \
+      --params-sha256 <fingerprint stored before TEST> --out result.json
 
 Financial metrics are exact (fractions.Fraction of the reconciled floats); only the model score uses floats.
 Every failed precondition raises Insufficient(reason) -> verdict INSUFFICIENT_DATA with that reason.
@@ -68,7 +69,10 @@ def finite(v) -> bool:
 # ── archive (pdj_export layout) ──────────────────────────────────────────────────────────────────────────
 def ro_connect(path: str) -> sqlite3.Connection:
     from pathlib import Path
-    conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)   # read-only from the open
+    for side in ("-wal", "-shm", "-journal"):
+        need(not os.path.exists(path + side), "archive_db_sidecar_present:" + os.path.basename(path) + side)
+    # immutable=1: SQLite reads exactly the hashed main file and never consults a WAL or rollback journal
+    conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
     conn.execute("PRAGMA query_only=ON")
     return conn
 
@@ -123,7 +127,7 @@ class Journal:
     research_close: Dict[str, Tuple[dict, dict]] = field(default_factory=dict)
     snapshots: Dict[Tuple[int, str], dict] = field(default_factory=dict)
     attempts_opened: Dict[str, List[Tuple[int, dict]]] = field(default_factory=dict)
-    opens: Dict[str, Tuple[int, dict]] = field(default_factory=dict)
+    opens: Dict[str, List[Tuple[int, dict]]] = field(default_factory=dict)
     labels: Dict[Tuple[int, str], dict] = field(default_factory=dict)
 
 
@@ -151,7 +155,7 @@ def load_journal(path: str) -> Journal:
             if kind == "attempt" and p.get("status") == "opened" and tid:
                 j.attempts_opened.setdefault(str(tid), []).append((run_id, p))
             elif kind == "open" and tid:
-                j.opens.setdefault(str(tid), (run_id, p))
+                j.opens.setdefault(str(tid), []).append((run_id, p))
         for r in conn.execute("SELECT run_id, trade_id, label, label_unknown FROM labels"):
             j.labels[(r[0], str(r[1]))] = {"label": r[2], "label_unknown": r[3]}
         return j
@@ -310,7 +314,8 @@ def check_p1_p3(a: Archive, w: Window) -> dict:
     win_lo, win_hi = t_end_wall + 2 * 3600 + 5 * 60, t_end_wall + 2 * 3600 + 35 * 60
     need(finite(r1.get("start_wall")) and finite(r2.get("end_wall")), "read_walls_missing")
     need(win_lo <= r1["start_wall"] <= r2["end_wall"] <= win_hi, "final_export_outside_window")
-    need(is_int(r1.get("end_mono")) and r2_start >= r1["end_mono"] + 3 * MIN_NS, "R2_less_than_3_min_after_R1")
+    need(is_int(r1.get("end_mono")) and t1 <= r1["end_mono"] and r2_start >= r1["end_mono"] + 3 * MIN_NS,
+         "R2_less_than_3_min_after_R1")
     boot = w.freeze["boot_id"]
     need(r1.get("boot_id") == boot and r2.get("boot_id") == boot, "P1_read_boot")
     s1, s2 = r1.get("systemctl") or {}, r2.get("systemctl") or {}
@@ -475,16 +480,19 @@ def no_projection_kind(tid: str, a: Archive) -> str:
 
 def journal_only(a: Archive, w: Window, run: dict, known: set) -> List[str]:
     """Opens the journal saw (open copy + opened attempt with an anchor in TEST) missing from the union."""
-    out = []
-    for tid, (run_id, p) in a.journal.opens.items():
-        if tid in known or p.get("learning_source") not in SOURCES:
+    out = set()
+    for tid, opens in a.journal.opens.items():
+        if tid in known:
             continue
-        if a.journal.runs.get(run_id, {}).get("boot_id") != run["boot_id"]:
-            continue
-        anchors = [ap.get("anchor", {}).get("m0") for r, ap in a.journal.attempts_opened.get(tid, [])
-                   if r == run_id]
-        if any(is_int(m0) and w.test_start_mono <= m0 < w.t_end_mono for m0 in anchors):
-            out.append(tid)
+        for run_id, p in opens:                      # pair per run first, deduplicate by trade_id after
+            if p.get("learning_source") not in SOURCES:
+                continue
+            if a.journal.runs.get(run_id, {}).get("boot_id") != run["boot_id"]:
+                continue
+            anchors = [ap.get("anchor", {}).get("m0") for r, ap in a.journal.attempts_opened.get(tid, [])
+                       if r == run_id]
+            if any(is_int(m0) and w.test_start_mono <= m0 < w.t_end_mono for m0 in anchors):
+                out.add(tid)
     return sorted(out)
 
 
@@ -526,7 +534,8 @@ def snapshot_for(tid: str, research: dict, j: Journal) -> Tuple[str, Optional[di
         return "absent", None
     if s is None or len(linked) != 1 or len(attempts) != 1:
         return "conflict", None
-    if s.get("boundary_kind") not in (None, "open") or s.get("boundary_mono_ns") != ref.get("boundary_mono_ns"):
+    if s.get("boundary_kind") not in (None, "open") or s.get("boundary_mono_ns") != ref.get("boundary_mono_ns") \
+            or s.get("attempt_seq") != ref["attempt_seq"] or s.get("run_id") != ref["run_id"]:
         return "conflict", None
     return "ok", s
 
@@ -686,18 +695,29 @@ def fit(a: Archive, T0: float, freeze: dict, verified_labels: Optional[dict] = N
     need(finite(r1.get("start_wall")) and finite(r1.get("end_wall")), "read_walls_missing")
     need(T0 + 21 * DAY_S + 3600 <= r1["start_wall"] <= r1["end_wall"] <= T0 + 21 * DAY_S + 5400,
          "train_snapshot_outside_window")
-    runs = {(h["boot_id"], h["pid"], h["proc_nonce"]) for h in a.journal.health if h["proc_nonce"]}
+    by_run: Dict[int, set] = {}
+    for h in a.journal.health:
+        if h["proc_nonce"]:
+            by_run.setdefault(h["run_id"], set()).add((h["boot_id"], h["pid"], h["proc_nonce"]))
+    t1, r1_boot = r1.get("t1_mono"), r1.get("boot_id")
+    need(is_int(t1) and isinstance(r1_boot, str), "train_read_mono_missing")
     xs, ys, excluded = [], [], {}
     for tid in sorted(a.r1.ids()):
         pos = position_of(tid, a) or {}
         if pos.get("learning_source") not in SOURCES or not (finite(pos.get("entry_ts")) and lo <= pos["entry_ts"] < hi):
             continue
         research, _rc = research_of(tid, a)
-        if pos.get("rde_decision") != RDE or not isinstance(research, dict) or \
-                (research.get("boot_id"), research.get("pid"), research.get("proc_nonce")) not in runs:
+        ref = research.get("ref") if isinstance(research, dict) else None
+        ident = (research.get("boot_id"), research.get("pid"), research.get("proc_nonce")) \
+            if isinstance(research, dict) else None
+        if pos.get("rde_decision") != RDE or not isinstance(ref, dict) \
+                or ident not in by_run.get(ref.get("run_id"), set()):
             excluded[tid] = "origin_anomaly"
             continue
         status, s = snapshot_for(tid, research, a.journal)
+        if status == "ok" and research.get("boot_id") == r1_boot and not s["boundary_mono_ns"] < t1:
+            excluded[tid] = "snapshot_after_train_copy"        # data must physically precede the copy
+            continue
         x = raw_features(s) if status == "ok" else None
         y = label_of(tid, research, a.journal, verified_labels)
         if x is None or y is None:
@@ -935,8 +955,8 @@ def main(argv=None) -> int:
     e.add_argument("--params-sha256", required=True, help="fingerprint stored in _workspace before TEST")
     e.add_argument("--out", required=True)
     args = ap.parse_args(argv)
+    import time
     if args.cmd == "fit":
-        import time
         with open("/proc/sys/kernel/random/boot_id", "r", encoding="ascii") as fh:
             boot = fh.read().strip()
         freeze = {"boot_id": boot, "mono_ns": time.monotonic_ns(), "wall": time.time()}
@@ -959,10 +979,25 @@ def main(argv=None) -> int:
     if os.path.exists(args.out):
         print("refusing to overwrite " + args.out, file=sys.stderr)
         return 2
-    with open(args.out, "x", encoding="utf-8") as fh:
-        json.dump(result, fh, sort_keys=True, indent=1)
+    write_result(args.out, result)
+    if args.cmd == "fit" and time.time() > args.T0 + 22 * DAY_S - 3600:
+        result = {"verdict": INSUFFICIENT, "reason": "fit_deadline_missed_after_write"}
+        write_result(args.out, result, replace=True)   # stored parameters must exist before the deadline
     print(result.get("verdict", "FIT_DONE"))
     return 0
+
+
+def write_result(path: str, result: dict, replace: bool = False) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(result, fh, sort_keys=True, indent=1)
+        fh.flush()
+        os.fsync(fh.fileno())
+    if replace:
+        os.replace(tmp, path)
+    else:
+        os.link(tmp, path)                             # fails if path appeared meanwhile: never overwrite
+        os.remove(tmp)
 
 
 if __name__ == "__main__":
