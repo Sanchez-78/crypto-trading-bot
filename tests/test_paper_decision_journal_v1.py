@@ -546,3 +546,51 @@ def test_oversized_row_is_loss_and_stops(tmp_path):
     j.put_priority("notes", {"run_id": j.run_id, "kind": "huge", "payload": "x" * (3 * 1024 * 1024)})
     assert j.writer_step() == 0
     assert j.stopped_reason == "row_too_large" and j.data_loss
+
+
+# ── phase-1 review round 3 fixes ─────────────────────────────────────────────────────────────────────────
+def test_status_null_is_not_missing(tmp_path):
+    clock = Clock()
+    (tmp_path / "status.json").write_text("null")
+    assert activate(tmp_path, clock).stopped_reason == "state_conflict"
+
+
+def test_infinite_or_unordered_control_times_refused():
+    assert pdj.control_problem({"phase": "collecting", "T0": 1.0, "T_end": float("inf")}, 5.0) == "control_unreadable"
+    assert pdj.control_problem({"phase": "collecting", "T0": 9.0, "T_end": 5.0}, 1.0) == "control_unreadable"
+    assert pdj.control_problem({"phase": "pre_t0", "activation_deadline": float("nan")}, 1.0) == "control_unreadable"
+    assert pdj.control_problem({"phase": "collecting", "T0": 1.0, "T_end": 5.0}, 2.0) is None
+
+
+def test_full_queue_keeps_accepted_items_for_drain(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    j.priority = pdj.queue.Queue(maxsize=1)
+    j.put_event("open", {"trade_id": "t1"})
+    j.put_event("open", {"trade_id": "t2"})
+    j.shutdown()
+    assert sorted(r[0] for r in rows(j, "SELECT trade_id FROM events")) == ["t1", "t2"]
+    assert not j.data_loss and j.stopped_reason == "priority_overflow"
+    assert rows(j, "SELECT end_kind FROM runs") == [("fault",)]
+
+
+def test_bytearray_counts_real_bytes_and_unknown_types_rejected(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    assert j._row_bytes({"a": bytearray(3 * 1024 * 1024)}) == 3 * 1024 * 1024
+    assert j._row_bytes({"a": object()}) is None
+    j.put_priority("notes", {"run_id": j.run_id, "kind": "b", "payload": bytearray(3 * 1024 * 1024)})
+    assert j.writer_step() == 0 and j.stopped_reason == "row_too_large"
+
+
+def test_shutdown_caller_bounded_by_timeout(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    block = threading.Event()
+    th = threading.Thread(target=block.wait, daemon=True)
+    th.start()
+    j._threads.append(th)
+    t0 = time.monotonic()
+    j.shutdown(timeout_s=0.2)
+    assert time.monotonic() - t0 < 1.0
+    block.set()

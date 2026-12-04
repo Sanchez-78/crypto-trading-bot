@@ -310,14 +310,33 @@ def control_problem(c: dict, now_wall: float) -> Optional[str]:
         return "control_reason"
     phase = c.get("phase")
     if phase == "pre_t0":
-        if c.get("activation_deadline") is None:
+        if not _finite(c.get("activation_deadline")):
             return "control_unreadable"
         return "no_takeover" if now_wall > c["activation_deadline"] else None
     if phase == "collecting":
-        if c.get("T0") is None or c.get("T_end") is None:
+        t0, t_end = c.get("T0"), c.get("T_end")
+        if not (_finite(t0) and _finite(t_end)) or not t0 < t_end:
             return "control_unreadable"
-        return "period_end" if now_wall >= c["T_end"] + 3 * 3600 else None
+        return "period_end" if now_wall >= t_end + 3 * 3600 else None
     return "control_unreadable"
+
+
+_MISSING = object()
+
+
+def _fsync_dir(path: str) -> bool:
+    """fsync the directory of path. Linux (production) must succeed; Windows has no directory fsync."""
+    if os.name == "nt":
+        return True
+    try:
+        dfd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+        return True
+    except OSError:
+        return False
 
 
 class _StartRefused(Exception):
@@ -339,6 +358,7 @@ class DecisionJournal:
         self.events: collections.deque = collections.deque()
         self.priority: "queue.Queue" = queue.Queue(maxsize=PRIORITY_CAP)
         self._carry: Optional[tuple] = None
+        self._overflow: collections.deque = collections.deque()   # internal items kept when queue full
         self.seq = 0
         self.drops: dict = collections.defaultdict(int)
         self.syms: dict = {}
@@ -374,13 +394,15 @@ class DecisionJournal:
             with open(cfg.status_path, "r", encoding="utf-8") as fh:
                 status = json.load(fh)
         except FileNotFoundError:
-            status = None
+            status = _MISSING
         except Exception:
             raise _StartRefused("status_unreadable")
-        if status is not None:
+        if status is not _MISSING:
             if first_activation:
                 raise _StartRefused("state_conflict")      # status without its DB
-            if not isinstance(status, dict) or status.get("stopped_reason"):
+            if not isinstance(status, dict):
+                raise _StartRefused("status_unreadable")
+            if status.get("stopped_reason"):
                 raise _StartRefused("status_stopped")
         os.makedirs(os.path.dirname(os.path.abspath(cfg.db_path)), exist_ok=True)
         conn = sqlite3.connect(cfg.db_path, isolation_level=None, check_same_thread=False, timeout=5.0)
@@ -449,18 +471,30 @@ class DecisionJournal:
         self.stopped = True
         _STOPPED = True
         self._halt.set()
-        me = threading.current_thread()
+        caller = threading.current_thread()
+        fin = threading.Thread(target=self._finalize, args=(reason, deadline, caller), name="pdj-finalize",
+                               daemon=True)
+        fin.start()
+        fin.join(max(0.0, deadline - time.monotonic()))  # the caller never waits longer than timeout_s
+
+    def _drained(self) -> bool:
+        return (not self.stream and not self.events and self.priority.empty() and self._carry is None
+                and not self._overflow)
+
+    def _finalize(self, reason: str, deadline: float, caller) -> None:
+        """Drain and confirm the end. Runs on its own thread; end_kind stays NULL unless everything held."""
         for th in self._threads:
-            if th is not me:
+            if th is not caller:
                 th.join(max(0.0, deadline - time.monotonic()))
-        alive = any(th.is_alive() and th is not me for th in self._threads)
-        drained = False
-        if not alive:
-            while time.monotonic() < deadline and self.worker_step():
-                pass
-            while time.monotonic() < deadline and self.writer_step():
-                pass
-            drained = not self.stream and not self.events and self.priority.empty() and self._carry is None
+        if any(th.is_alive() and th is not caller for th in self._threads):
+            self.counters["end_unconfirmed"] += 1
+            return
+        while time.monotonic() < deadline:
+            moved = self.worker_step()
+            wrote = self.writer_step()
+            if not moved and not wrote:
+                break
+        drained = self._drained()
         if self.stopped_reason is not None:
             self._persist_stop()
         clean = (reason in ("shutdown", "period_end") and not _FAULT and not self.data_loss
@@ -504,15 +538,7 @@ class DecisionJournal:
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            marker_ok = True
-            try:
-                dfd = os.open(os.path.dirname(os.path.abspath(cfg.stopped_marker)), os.O_RDONLY)
-                try:
-                    os.fsync(dfd)
-                finally:
-                    os.close(dfd)
-            except (OSError, AttributeError):
-                pass
+            marker_ok = _fsync_dir(cfg.stopped_marker)
         except FileExistsError:
             try:
                 fd = os.open(cfg.stopped_marker, os.O_RDONLY)
@@ -520,11 +546,13 @@ class DecisionJournal:
                     os.fsync(fd)
                 finally:
                     os.close(fd)
-                marker_ok = True
+                marker_ok = _fsync_dir(cfg.stopped_marker)
             except Exception:
                 self.counters["marker_error"] += 1
         except Exception:
             self.counters["marker_error"] += 1
+        if not marker_ok:
+            self.counters["marker_unconfirmed"] += 1
         try:
             if self._conn is not None:
                 self._conn.execute("UPDATE control SET stopped_reason=COALESCE(stopped_reason, ?), "
@@ -619,8 +647,11 @@ class DecisionJournal:
             self.priority.put_nowait((table, row))
             return True
         except queue.Full:
-            self.data_loss = True
             self.request_stop("priority_overflow")
+            if internal:
+                self._overflow.append((table, row))   # kept for the writer, nothing accepted is dropped
+                return True
+            self.data_loss = True
             return False
 
     # ── worker (A0 bod 4) ─────────────────────────────────────────────────────────────────────────────────
@@ -731,10 +762,18 @@ class DecisionJournal:
         return None
 
     @staticmethod
-    def _row_bytes(row: dict) -> int:
+    def _row_bytes(row: dict) -> Optional[int]:
+        """Real stored bytes; None for a value type the journal does not write."""
         n = 0
         for v in row.values():
-            n += len(v.encode("utf-8")) if isinstance(v, str) else (len(v) if isinstance(v, bytes) else 8)
+            if isinstance(v, str):
+                n += len(v.encode("utf-8"))
+            elif isinstance(v, (bytes, bytearray, memoryview)):
+                n += memoryview(v).nbytes
+            elif v is None or isinstance(v, (int, float)):
+                n += 8
+            else:
+                return None
         return n
 
     def writer_step(self) -> int:
@@ -744,13 +783,15 @@ class DecisionJournal:
         while len(batch) < WRITER_ROWS:
             if self._carry is not None:
                 item, self._carry = self._carry, None
+            elif self._overflow:
+                item = self._overflow.popleft()
             else:
                 try:
                     item = self.priority.get_nowait()
                 except queue.Empty:
                     break
             b = self._row_bytes(item[1])
-            if b > WRITER_BYTES:
+            if b is None or b > WRITER_BYTES:
                 self.data_loss = True
                 self.counters["row_too_large"] += 1
                 self.stop("row_too_large")
