@@ -18,9 +18,10 @@ import math
 import os
 import queue
 import sqlite3
+import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 FLAG_ENV = "PAPER_DECISION_JOURNAL_ENABLED"
@@ -34,8 +35,6 @@ _FAULT_COUNT: int = 0
 _STOPPED: bool = True
 _LAST_PIPELINE_TICK: Optional[tuple] = None        # (monotonic_ns, thread ident), set by run_live_tick (A2)
 
-SOURCES = ("binance_ws", "binance_rest", "coingecko", "unknown")
-_SRC_CODE = {s: i for i, s in enumerate(SOURCES)}
 MODEL_SOURCE = "binance_ws"
 
 NS = 1_000_000_000
@@ -166,6 +165,11 @@ def _mid(t) -> float:
     return (t[T_BID] + t[T_ASK]) / 2.0
 
 
+def _num(x):
+    """Finite number or None (stored values only; digests keep the raw input)."""
+    return x if _finite(x) else None
+
+
 def _fval(value, kind="none"):
     return {"v": value, "null_kind": kind if value is None else "none"}
 
@@ -185,18 +189,19 @@ def compute_boundary_features(st: _SymState, t_b: int, ref: dict) -> dict:
     def valid_ws(ws):
         return [t for t in ws if t[T_SRC] == MODEL_SOURCE and tick_valid(t[T_BID], t[T_ASK])]
 
-    # boundary quote: last valid binance_ws tick, <= 5 s old, gap-free up to t_b
+    # boundary quote: last valid binance_ws tick, <= 5 s old, gap-free and source-pure up to t_b
     quote = None
     for t in reversed(ticks):
         if t[T_SRC] == MODEL_SOURCE and tick_valid(t[T_BID], t[T_ASK]):
             quote = t
             break
-    if quote is None or t_b - quote[T_MONO] > 5 * NS or not st.window_complete(quote[T_MONO], t_b):
+    if quote is not None and (t_b - quote[T_MONO] > 5 * NS or not st.window_complete(quote[T_MONO], t_b)
+                              or mixed(t for t in ticks if t[T_MONO] >= quote[T_MONO] and t[T_SEQ] > quote[T_SEQ])):
         quote = None
     m_b = _mid(quote) if quote else None
     feats["quote"] = None if quote is None else {
-        "seq": quote[T_SEQ], "mono_ns": quote[T_MONO], "bid": quote[T_BID], "ask": quote[T_ASK],
-        "bq": quote[T_BQ], "aq": quote[T_AQ], "age_ns": t_b - quote[T_MONO]}
+        "seq": quote[T_SEQ], "mono_ns": quote[T_MONO], "bid": _num(quote[T_BID]), "ask": _num(quote[T_ASK]),
+        "bq": _num(quote[T_BQ]), "aq": _num(quote[T_AQ]), "age_ns": t_b - quote[T_MONO]}
 
     feats["spread_bps"] = _fval(None if m_b is None else 1e4 * (quote[T_ASK] - quote[T_BID]) / m_b, "loss")
 
@@ -235,13 +240,16 @@ def compute_boundary_features(st: _SymState, t_b: int, ref: dict) -> dict:
 
     a60 = t_b - 60 * NS
     w60 = [t for t in ticks if a60 < t[T_MONO] <= t_b]
-    if m_b is None or not st.window_complete(a60, t_b) or mixed(w60):
+    if not st.window_complete(a60, t_b) or mixed(w60):
         feats["range_60s_bps"] = _fval(None, "loss")
         feats["ticks_60s"] = _fval(None, "loss")
     else:
         mids = [_mid(t) for t in valid_ws(w60)]
-        feats["range_60s_bps"] = _fval(1e4 * (max(mids) - min(mids)) / m_b if mids else None, "natural")
         feats["ticks_60s"] = _fval(len(mids))
+        if m_b is None:
+            feats["range_60s_bps"] = _fval(None, "loss")
+        else:
+            feats["range_60s_bps"] = _fval(1e4 * (max(mids) - min(mids)) / m_b if mids else None, "natural")
 
     obi = None
     if quote is not None and side_sign in (1, -1):
@@ -302,6 +310,10 @@ class _StartRefused(Exception):
 
 # ── journal ────────────────────────────────────────────────────────────────────────────────────────────────
 class DecisionJournal:
+    """Stop is two-phase: request_stop() (any thread, flags only) and _persist_stop() (journal threads / shutdown:
+    marker -> control -> status -> log, each step independent). end_kind is written only after the stop is
+    durably confirmed (marker present) or the end is clean, and only after the queues are drained (A5)."""
+
     def __init__(self, cfg: JournalConfig):
         self.cfg = cfg
         self.lock = threading.Lock()
@@ -310,12 +322,14 @@ class DecisionJournal:
         self.n_marks = 0
         self.events: collections.deque = collections.deque()
         self.priority: "queue.Queue" = queue.Queue(maxsize=PRIORITY_CAP)
+        self._carry: Optional[tuple] = None
         self.seq = 0
         self.drops: dict = collections.defaultdict(int)
         self.syms: dict = {}
         self.counters: collections.Counter = collections.Counter()
         self.stopped = False
         self.stopped_reason: Optional[str] = None
+        self.stop_persisted = False
         self.run_id: Optional[int] = None
         self.boot_id: Optional[str] = None
         self.proc_nonce = os.urandom(16).hex()
@@ -326,6 +340,8 @@ class DecisionJournal:
         self.control: dict = {}
         self._threads: list = []
         self._halt = threading.Event()
+        self._finished = False
+        self._finish_lock = threading.Lock()
         self._conn: Optional[sqlite3.Connection] = None
         self._last_control_read = 0
         self._last_health = 0
@@ -336,44 +352,74 @@ class DecisionJournal:
         cfg = self.cfg
         if os.path.lexists(cfg.stopped_marker):
             raise _StartRefused("stopped_marker")
+        first_activation = not os.path.lexists(cfg.db_path)
+        if not first_activation:
+            try:
+                with open(cfg.status_path, "r", encoding="utf-8") as fh:
+                    if json.load(fh).get("stopped_reason"):
+                        raise _StartRefused("status_stopped")
+            except FileNotFoundError:
+                pass
+            except _StartRefused:
+                raise
+            except Exception:
+                raise _StartRefused("status_unreadable")
         os.makedirs(os.path.dirname(os.path.abspath(cfg.db_path)), exist_ok=True)
         conn = sqlite3.connect(cfg.db_path, isolation_level=None, check_same_thread=False, timeout=5.0)
+        self._conn = conn
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA journal_size_limit=%d" % (64 * MIB))
         conn.execute("PRAGMA wal_autocheckpoint=1000")
         conn.executescript(SCHEMA)
-        self._conn = conn
         now_wall = cfg.wall_ns() / NS
-        row = conn.execute("SELECT phase, T0, T_end, activation_deadline, stopped_reason FROM control WHERE id=1"
-                           ).fetchone()
-        if row is None:
-            conn.execute("INSERT INTO control(id, phase, activation_deadline) VALUES (1, 'pre_t0', ?)",
-                         (now_wall + cfg.pre_t0_days * 86400.0,))
-        else:
-            phase, t0, t_end, deadline, reason = row
-            if reason:
-                raise _StartRefused("control_reason")
-            if phase not in ("pre_t0", "collecting"):
-                raise _StartRefused("control_unreadable")
-            if phase == "pre_t0" and deadline is not None and now_wall > deadline:
-                self._stop_persist("no_takeover")
-                raise _StartRefused("no_takeover")
-            if t_end is not None and now_wall > t_end + 3 * 3600:
-                self._stop_persist("period_end")
-                raise _StartRefused("period_end")
-        prev = conn.execute("SELECT run_id FROM runs WHERE end_kind IS NULL ORDER BY run_id DESC LIMIT 1").fetchone()
-        if prev is not None:
-            self._stop_persist("unclean_previous_run")
-            raise _StartRefused("unclean_previous_run")
-        self._read_control()
-        self.boot_id = _read_boot_id(cfg.boot_id_path)
         conn.execute("PRAGMA synchronous=FULL")
-        cur = conn.execute("INSERT INTO runs(start_wall_ns, start_mono_ns, boot_id, pid, proc_nonce) "
-                           "VALUES (?,?,?,?,?)", (cfg.wall_ns(), cfg.mono_ns(), self.boot_id, self.pid,
-                                                  self.proc_nonce))
-        conn.execute("PRAGMA synchronous=NORMAL")
-        self.run_id = cur.lastrowid
+        conn.execute("BEGIN IMMEDIATE")
+        refuse = None
+        try:
+            row = conn.execute("SELECT phase, T0, T_end, activation_deadline, stopped_reason FROM control "
+                               "WHERE id=1").fetchone()
+            if row is None:
+                if first_activation:
+                    conn.execute("INSERT INTO control(id, phase, activation_deadline) VALUES (1, 'pre_t0', ?)",
+                                 (now_wall + cfg.pre_t0_days * 86400.0,))
+                else:
+                    refuse = "control_unreadable"
+            else:
+                phase, t0, t_end, deadline, reason = row
+                if reason:
+                    refuse = "control_reason"
+                elif phase == "pre_t0":
+                    if deadline is None:
+                        refuse = "control_unreadable"
+                    elif now_wall > deadline:
+                        refuse = "no_takeover"
+                elif phase == "collecting":
+                    if t0 is None or t_end is None:
+                        refuse = "control_unreadable"
+                    elif now_wall >= t_end + 3 * 3600:
+                        refuse = "period_end"
+                else:
+                    refuse = "control_unreadable"
+            if refuse is None and conn.execute("SELECT 1 FROM runs WHERE end_kind IS NULL LIMIT 1").fetchone():
+                refuse = "unclean_previous_run"
+            if refuse is None:
+                self.boot_id = _read_boot_id(cfg.boot_id_path)
+                cur = conn.execute("INSERT INTO runs(start_wall_ns, start_mono_ns, boot_id, pid, proc_nonce) "
+                                   "VALUES (?,?,?,?,?)", (cfg.wall_ns(), cfg.mono_ns(), self.boot_id, self.pid,
+                                                          self.proc_nonce))
+                self.run_id = cur.lastrowid
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.execute("PRAGMA synchronous=NORMAL")
+        if refuse is not None:
+            if refuse in ("no_takeover", "period_end", "unclean_previous_run"):
+                self.stopped_reason = refuse
+                self._persist_stop()
+            raise _StartRefused(refuse)
+        self._read_control()
         self.worker_beat = self.writer_beat = cfg.mono_ns()
 
     def start_threads(self) -> None:
@@ -384,50 +430,64 @@ class DecisionJournal:
             self._threads.append(th)
 
     def shutdown(self, reason: str = "shutdown", timeout_s: float = 2.0) -> None:
-        """Ordered stop (A5): stopped -> worker drains without finalisation -> writer flushes -> end_kind."""
+        """Ordered end within timeout_s (A5): stop intake -> drain worker -> flush writer -> confirm -> end_kind.
+
+        Callable from any journal thread or the bot's shutdown path; the calling thread is not joined."""
         global _STOPPED
-        clean = reason in ("shutdown", "period_end") and not _FAULT
+        with self._finish_lock:
+            if self._finished:
+                return
+            self._finished = True
+        deadline = time.monotonic() + timeout_s
         if reason != "shutdown":
-            self.stop(reason)
+            self.request_stop(reason)
+        clean = reason in ("shutdown", "period_end") and not _FAULT and self.stopped_reason in (None, "period_end")
         self.stopped = True
         _STOPPED = True
         self._halt.set()
-        deadline = time.monotonic() + timeout_s
+        me = threading.current_thread()
         for th in self._threads:
-            th.join(max(0.0, deadline - time.monotonic()))
-        if not any(th.is_alive() for th in self._threads):
-            self.worker_step()
-            self.writer_step(force=True)
+            if th is not me:
+                th.join(max(0.0, deadline - time.monotonic()))
+        alive = any(th.is_alive() and th is not me for th in self._threads)
+        drained = False
+        if not alive:
+            while time.monotonic() < deadline and self.worker_step():
+                pass
+            while time.monotonic() < deadline and self.writer_step():
+                pass
+            drained = not self.stream and not self.events and self.priority.empty() and self._carry is None
+        if self.stopped_reason is not None:
+            self._persist_stop()
+        confirmed = clean or (self.stopped_reason is not None and os.path.lexists(self.cfg.stopped_marker))
+        if not (drained and confirmed):
+            self.counters["end_unconfirmed"] += 1
+            return  # leave end_kind NULL: the next start refuses (unclean_previous_run)
         try:
-            if self._conn is not None and self.run_id is not None:
-                self._conn.execute("UPDATE runs SET end_kind=?, end_reason=?, fault_at=COALESCE(fault_at, ?) "
-                                   "WHERE run_id=?", ("clean" if clean else "fault", reason,
-                                                      self.cfg.wall_ns() if _FAULT else None, self.run_id))
+            self._conn.execute("UPDATE runs SET end_kind=?, end_reason=?, fault_at=COALESCE(fault_at, ?) "
+                               "WHERE run_id=?", ("clean" if clean else "fault", self.stopped_reason or reason,
+                                                  self.cfg.wall_ns() if _FAULT else None, self.run_id))
         except Exception:
             self.counters["end_write_error"] += 1
 
-    def stop(self, reason: str) -> None:
-        """Enter stopped (A0/A5). Marker first, then status, control, log; each step independent."""
+    def request_stop(self, reason: str) -> None:
+        """Flags only: safe on bot threads (no I/O, no SQL, no log). Persistence runs on journal threads."""
         global _STOPPED
-        first = not self.stopped
         self.stopped = True
         _STOPPED = True
-        if not first:
-            return
-        self.stopped_reason = reason
-        self._stop_persist(reason)
-        try:
-            self._write_status()
-        except Exception:
-            self.counters["status_error"] += 1
-        try:
-            if self.cfg.log:
-                self.cfg.log(f"[DECISION_JOURNAL] stopped reason={reason}")
-        except Exception:
-            pass
+        if self.stopped_reason is None:
+            self.stopped_reason = reason
 
-    def _stop_persist(self, reason: str) -> None:
-        cfg = self.cfg
+    def stop(self, reason: str) -> None:
+        """Journal-thread stop: request + persist."""
+        self.request_stop(reason)
+        self._persist_stop()
+
+    def _persist_stop(self) -> None:
+        if self.stop_persisted or self.stopped_reason is None:
+            return
+        cfg, reason = self.cfg, self.stopped_reason
+        marker_ok = False
         try:
             fd = os.open(cfg.stopped_marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
             try:
@@ -438,6 +498,7 @@ class DecisionJournal:
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            marker_ok = True
             try:
                 dfd = os.open(os.path.dirname(os.path.abspath(cfg.stopped_marker)), os.O_RDONLY)
                 try:
@@ -447,24 +508,33 @@ class DecisionJournal:
             except (OSError, AttributeError):
                 pass
         except FileExistsError:
-            pass
+            marker_ok = True
         except Exception:
             self.counters["marker_error"] += 1
         try:
             if self._conn is not None:
                 self._conn.execute("UPDATE control SET stopped_reason=COALESCE(stopped_reason, ?), "
-                                   "stopped_at=COALESCE(stopped_at, ?) WHERE id=1",
-                                   (reason, cfg.wall_ns() / NS))
+                                   "stopped_at=COALESCE(stopped_at, ?) WHERE id=1", (reason, cfg.wall_ns() / NS))
         except Exception:
             self.counters["control_error"] += 1
+        try:
+            self._write_status()
+        except Exception:
+            self.counters["status_error"] += 1
+        try:
+            if cfg.log:
+                cfg.log(f"[DECISION_JOURNAL] stopped reason={reason}")
+        except Exception:
+            pass
+        self.stop_persisted = marker_ok
 
     def _fault(self, reason: str) -> None:
         global _FAULT, _FAULT_COUNT
         _FAULT = True
         _FAULT_COUNT += 1
-        self.stop(reason)
+        self.request_stop(reason)
 
-    # ── producers (bot threads) ───────────────────────────────────────────────────────────────────────────
+    # ── producers (bot threads: flags only on failure) ────────────────────────────────────────────────────
     def ingest(self, sym, bid, ask, bq, aq, qty_present, src) -> None:
         if self.stopped:
             return
@@ -483,28 +553,29 @@ class DecisionJournal:
         finally:
             self.lock.release()
 
-    def mark(self, kind: str, sym, ref: Optional[dict] = None) -> Optional[int]:
-        """Insert a mark in the tick stream; returns its mono_ns (also when stopped, without inserting)."""
-        mono = self.cfg.mono_ns()
+    def mark(self, kind: str, sym, ref: Optional[dict] = None) -> tuple:
+        """Insert a mark into the tick stream. Returns (mono_ns, inserted); scalars of ref are copied under
+        the lock so later caller mutations cannot change the frozen snapshot."""
         if self.stopped:
-            return mono
+            return self.cfg.mono_ns(), False
         if not self.lock.acquire(timeout=LOCK_TIMEOUT_S):
             self._fault("lock_timeout")
-            return mono
-        overflow = False
+            return self.cfg.mono_ns(), False
         try:
             mono = self.cfg.mono_ns()
-            if self.n_marks >= MARK_CAP:
-                overflow = True
+            if self.stopped or self.n_marks >= MARK_CAP:
+                inserted = False
             else:
                 self.seq += 1
-                self.stream.append((self.seq, MARK, kind, sym, mono, self.cfg.wall_ns(), self.drops[sym], ref))
+                self.stream.append((self.seq, MARK, kind, sym, mono, self.cfg.wall_ns(), self.drops[sym],
+                                    dict(ref) if ref else None))
                 self.n_marks += 1
+                inserted = True
         finally:
             self.lock.release()
-        if overflow:
-            self.stop("marker_overflow")
-        return mono
+        if not inserted and not self.stopped:
+            self.request_stop("marker_overflow")
+        return mono, inserted
 
     def put_event(self, kind: str, payload: dict) -> None:
         if self.stopped:
@@ -521,7 +592,7 @@ class DecisionJournal:
         finally:
             self.lock.release()
         if overflow:
-            self.stop("event_overflow")
+            self.request_stop("event_overflow")
 
     def put_priority(self, table: str, row: dict) -> bool:
         """Non-blocking priority-queue insert (A0 bod 5); loss = stopped. After stop only health rows."""
@@ -531,7 +602,7 @@ class DecisionJournal:
             self.priority.put_nowait((table, row))
             return True
         except queue.Full:
-            self.stop("priority_overflow")
+            self.request_stop("priority_overflow")
             return False
 
     # ── worker (A0 bod 4) ─────────────────────────────────────────────────────────────────────────────────
@@ -572,7 +643,7 @@ class DecisionJournal:
         st.add_tick(t)
 
     def _process_mark(self, m: tuple) -> None:
-        _, _, kind, sym, mono, wall, drops, ref = m
+        seq, _, kind, sym, mono, _wall, drops, ref = m
         st = self._sym(sym)
         st.note_item(mono, drops)
         if kind == "boundary":
@@ -581,13 +652,13 @@ class DecisionJournal:
             feats = compute_boundary_features(st, mono, ref) if frozen_ok else None
             self.put_priority("snapshots", {
                 "run_id": self.run_id, "attempt_seq": ref.get("attempt_seq"),
-                "run_ref": str(ref.get("run_ref")), "symbol": sym, "boundary_seq": m[0],
+                "run_ref": f"{self.run_id}:{ref.get('attempt_seq')}", "symbol": sym, "boundary_seq": seq,
                 "boundary_mono_ns": mono, "boundary_kind": ref.get("boundary_kind", "open"),
                 "scoreable": 1 if frozen_ok else 0,
                 "features": json.dumps(feats, sort_keys=True, allow_nan=False, default=str) if feats else None})
 
     def _process_event(self, ev: tuple) -> None:
-        mono, kind, payload = ev
+        _mono, kind, payload = ev
         try:
             text = json.dumps(payload, sort_keys=True, allow_nan=False, default=str)
         except ValueError:
@@ -615,23 +686,23 @@ class DecisionJournal:
     def _disk_ok(self, batch_bytes: int, n_rows: int) -> Optional[str]:
         cfg = self.cfg
         u = batch_bytes + ROW_OVERHEAD * n_rows
-        size = 0
-        wal = 0
+        size = wal = 0
         for suffix in ("", "-wal", "-shm"):
             try:
                 s = os.path.getsize(cfg.db_path + suffix)
-            except OSError:
+            except FileNotFoundError:
+                if suffix == "":
+                    return "disk_measure_error"
                 s = 0
+            except OSError:
+                return "disk_measure_error"
             size += s
             if suffix == "-wal":
                 wal = s
         if wal > cfg.wal_blocked_bytes:
             return "wal_blocked"
         try:
-            if cfg.statvfs is not None:
-                sv = cfg.statvfs(cfg.db_path)
-            else:
-                sv = os.statvfs(os.path.dirname(os.path.abspath(cfg.db_path)))
+            sv = (cfg.statvfs or (lambda p: os.statvfs(os.path.dirname(os.path.abspath(p)))))(cfg.db_path)
             free = sv.f_bavail * sv.f_frsize
         except Exception:
             return "disk_skip"
@@ -641,35 +712,46 @@ class DecisionJournal:
             return "disk_skip"
         return None
 
-    def writer_step(self, force: bool = False) -> int:
-        written = 0
-        while True:
-            batch, nbytes = [], 0
-            while len(batch) < WRITER_ROWS and nbytes < WRITER_BYTES:
+    @staticmethod
+    def _row_bytes(row: dict) -> int:
+        n = 0
+        for v in row.values():
+            n += len(v.encode("utf-8")) if isinstance(v, str) else (len(v) if isinstance(v, bytes) else 8)
+        return n
+
+    def writer_step(self) -> int:
+        """One batch (<= 500 rows, <= 2 MiB of real bytes) after the A5 disk check. Returns rows written."""
+        self._persist_stop()
+        batch, nbytes = [], 0
+        while len(batch) < WRITER_ROWS:
+            if self._carry is not None:
+                item, self._carry = self._carry, None
+            else:
                 try:
                     item = self.priority.get_nowait()
                 except queue.Empty:
                     break
-                batch.append(item)
-                nbytes += sum(len(v) if isinstance(v, (str, bytes)) else 8 for v in item[1].values())
-            if not batch:
+            b = self._row_bytes(item[1])
+            if batch and nbytes + b > WRITER_BYTES:
+                self._carry = item
                 break
-            bad = self._disk_ok(nbytes, len(batch))
-            if bad:
-                self.counters[bad] += 1
-                self.stop(bad)
-                break
-            try:
-                self._insert_batch(batch)
-                written += len(batch)
-            except Exception:
-                self.counters["db_error"] += 1
-                self.stop("db_error")
-                break
-            if not force:
-                break
+            batch.append(item)
+            nbytes += b
         self.writer_beat = self.cfg.mono_ns()
-        return written
+        if not batch:
+            return 0
+        bad = self._disk_ok(nbytes, len(batch))
+        if bad:
+            self.counters[bad] += 1
+            self.stop(bad)
+            return 0
+        try:
+            self._insert_batch(batch)
+        except Exception:
+            self.counters["db_error"] += 1
+            self.stop("db_error")
+            return 0
+        return len(batch)
 
     def _insert_batch(self, batch) -> None:
         conn = self._conn
@@ -677,9 +759,7 @@ class DecisionJournal:
         try:
             for table, row in batch:
                 cols = list(row.keys())
-                verb = "INSERT OR IGNORE" if table == "research_close" else "INSERT"
-                if table == "snapshots":
-                    verb = "INSERT OR IGNORE"
+                verb = "INSERT OR IGNORE" if table in ("research_close", "snapshots") else "INSERT"
                 conn.execute(f"{verb} INTO {table}({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
                              [row[c] for c in cols])
             conn.execute("COMMIT")
@@ -691,8 +771,9 @@ class DecisionJournal:
     def _read_control(self) -> None:
         row = self._conn.execute("SELECT phase, T0, T_end, activation_deadline, stopped_reason FROM control "
                                  "WHERE id=1").fetchone()
-        if row is not None:
-            self.control = dict(zip(("phase", "T0", "T_end", "activation_deadline", "stopped_reason"), row))
+        if row is None:
+            raise ValueError("control row missing")
+        self.control = dict(zip(("phase", "T0", "T_end", "activation_deadline", "stopped_reason"), row))
 
     def health_row(self) -> dict:
         # (rev. 14) read the pipeline tick BEFORE the executor counters.
@@ -718,6 +799,7 @@ class DecisionJournal:
     def watchdog_step(self) -> None:
         cfg = self.cfg
         now = cfg.mono_ns()
+        self._persist_stop()
         if not self.stopped:
             if (now - self.worker_beat) / NS > cfg.worker_age_max_s:
                 self.stop("worker_stale")
@@ -731,28 +813,41 @@ class DecisionJournal:
                 self._read_control()
             except Exception:
                 self.counters["control_read_error"] += 1
+                self.stop("control_read_error")
             wall = cfg.wall_ns() / NS
             c = self.control
             if c.get("phase") == "pre_t0" and c.get("activation_deadline") and wall > c["activation_deadline"]:
                 self.stop("no_takeover")
-            if c.get("T_end") is not None and wall > c["T_end"] + 3 * 3600:
-                self.stop("period_end")
+            if c.get("T_end") is not None and wall >= c["T_end"] + 3 * 3600:
+                self.shutdown("period_end")
+                return
         if now - self._last_health >= 60 * NS:
             self._last_health = now
             self.put_priority("health", self.health_row())
             try:
                 self._write_status()
+                if cfg.log:
+                    cfg.log(f"[DECISION_JOURNAL] run_id={self.run_id} stopped={self.stopped} "
+                            f"reason={self.stopped_reason} fault={_FAULT} ticks_q={self.n_ticks} "
+                            f"lag_s={self.worker_lag_s():.1f} drops={sum(self.drops.values())}")
             except Exception:
                 self.counters["status_error"] += 1
 
     def _write_status(self) -> None:
         path = self.cfg.status_path
-        tmp = path + ".tmp"
         data = {"pid": self.pid, "run_id": self.run_id, "stopped": self.stopped,
                 "stopped_reason": self.stopped_reason, "fault": _FAULT, "counters": dict(self.counters)}
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, sort_keys=True)
-        os.replace(tmp, path)
+        fd, tmp = tempfile.mkstemp(prefix=".pdj_status.", dir=os.path.dirname(os.path.abspath(path)))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, sort_keys=True)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     # ── thread loops ──────────────────────────────────────────────────────────────────────────────────────
     def _worker_loop(self) -> None:
@@ -767,14 +862,11 @@ class DecisionJournal:
     def _writer_loop(self) -> None:
         while not self._halt.wait(1.0):
             try:
-                self.writer_step()
+                while self.writer_step() and not self._halt.is_set():
+                    pass
             except Exception:
                 self._fault("writer_error")
                 return
-        try:
-            self.writer_step(force=True)
-        except Exception:
-            pass
 
     def _watchdog_loop(self) -> None:
         while not self._halt.wait(10.0):
@@ -818,7 +910,8 @@ def activate(cfg: Optional[JournalConfig] = None, environ=None, start_threads: b
 def note_pipeline_tick() -> None:
     """First statement of run_live_tick (A2); one tuple assignment, no lock, no I/O."""
     global _LAST_PIPELINE_TICK
-    _LAST_PIPELINE_TICK = (time.monotonic_ns(), threading.get_ident())
+    if _ENABLED:
+        _LAST_PIPELINE_TICK = (time.monotonic_ns(), threading.get_ident())
 
 
 def boundary(sym, ref: dict) -> Optional[dict]:
@@ -830,10 +923,12 @@ def boundary(sym, ref: dict) -> Optional[dict]:
     j = _JOURNAL
     if not _ENABLED or j is None:
         return None
-    collecting = not _STOPPED and not _FAULT and not j.stopped
-    mono = j.mark("boundary", sym, ref) if collecting else j.cfg.mono_ns()
-    return {"run_id": ref.get("run_id"), "attempt_seq": ref.get("attempt_seq"),
-            "collecting": collecting, "boundary_mono_ns": mono}
+    if _STOPPED or _FAULT or j.stopped:
+        mono, inserted = j.cfg.mono_ns(), False
+    else:
+        mono, inserted = j.mark("boundary", sym, ref)
+    return {"run_id": j.run_id, "attempt_seq": ref.get("attempt_seq"),
+            "collecting": inserted, "boundary_mono_ns": mono}
 
 
 def put_research_close(trade_id: str, research, research_close: dict) -> bool:
@@ -855,7 +950,7 @@ def hook_fault() -> None:
     _STOPPED = True
     j = _JOURNAL
     if j is not None:
-        j.stopped = True
+        j.request_stop("hook_fault")
 
 
 def register_executor_reader(fn: Callable[[], tuple]) -> None:

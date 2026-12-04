@@ -4,7 +4,6 @@ All paths live in tmp_path; clocks are injected; no production path is touched.
 """
 import json
 import os
-import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -65,6 +64,11 @@ def activate(tmp_path, clock, **kw):
 
 def rows(j, sql):
     return j._conn.execute(sql).fetchall()
+
+
+def flush(j):
+    while j.writer_step():
+        pass
 
 
 # ── disabled ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -151,7 +155,9 @@ def test_lock_timeout_stops_journal_not_caller(tmp_path):
     finally:
         j.lock.release()
     assert j.stopped and pdj._FAULT and j.stopped_reason == "lock_timeout"
-    assert (tmp_path / "j.STOPPED").exists()
+    assert not (tmp_path / "j.STOPPED").exists()  # producer path does no I/O
+    j.writer_step()                                  # journal thread persists the stop
+    assert (tmp_path / "j.STOPPED").read_text() == "lock_timeout"
     j.ingest("A", 1.0, 1.1, 1, 1, True, "binance_ws")  # returns before the lock
     assert j.n_ticks == 0
 
@@ -160,8 +166,8 @@ def test_mark_overflow_stops(tmp_path, monkeypatch):
     clock = Clock()
     j = activate(tmp_path, clock)
     monkeypatch.setattr(pdj, "MARK_CAP", 1)
-    j.mark("flush", "A")
-    j.mark("flush", "A")
+    assert j.mark("flush", "A")[1] is True
+    assert j.mark("flush", "A")[1] is False
     assert j.stopped_reason == "marker_overflow"
 
 
@@ -178,7 +184,7 @@ def test_priority_overflow_stops(tmp_path, monkeypatch):
 def _gaps_for(lost):
     st = pdj._SymState()
     drops = 0
-    for i, mono in enumerate(range(100, 107)):
+    for mono in range(100, 107):
         if mono in lost:
             drops += 1
             continue
@@ -238,7 +244,7 @@ REF = {"run_id": 7, "attempt_seq": 1, "run_ref": "7:1", "side_sign": 1, "referen
 
 def _snapshot(j):
     j.worker_step()
-    j.writer_step(force=True)
+    flush(j)
     r = rows(j, "SELECT scoreable, features, boundary_seq FROM snapshots")
     return r[-1][0], (json.loads(r[-1][1]) if r[-1][1] else None), r[-1][2]
 
@@ -333,7 +339,7 @@ def test_research_close_written_and_refused_when_stopped(tmp_path):
     clock = Clock()
     j = activate(tmp_path, clock)
     assert pdj.put_research_close("t1", {"open_seq": 1}, {"pid": 5, "proc_nonce": "n"})
-    j.writer_step(force=True)
+    flush(j)
     r = rows(j, "SELECT trade_id, research, research_close FROM research_close")
     assert r[0][0] == "t1" and json.loads(r[0][1]) == {"open_seq": 1}
     j.stop("test")
@@ -375,3 +381,124 @@ def test_hook_fault_sets_flags(tmp_path):
     assert pdj._FAULT and pdj._STOPPED and j.stopped
     j.shutdown()
     assert rows(j, "SELECT end_kind FROM runs") == [("fault",)]
+
+
+# ── phase-1 review fixes (Codex 2026-12-04) ──────────────────────────────────────────────────────────────
+def test_boundary_with_full_marks_reports_not_collecting(tmp_path, monkeypatch):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    pdj._ENABLED = True
+    monkeypatch.setattr(pdj, "MARK_CAP", 0)
+    ref = pdj.boundary("A", REF)
+    assert ref["collecting"] is False and ref["run_id"] == j.run_id
+
+
+def test_ref_mutation_after_boundary_does_not_change_snapshot(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    pdj._ENABLED = True
+    _feed(j, clock, 200)
+    ref = dict(REF)
+    pdj.boundary("A", ref)
+    ref["reference_price"] = 1.0
+    _, f, _ = _snapshot(j)
+    assert abs(f["drift_since_signal_bps"]["v"]) < 1000
+
+
+def test_rest_tick_after_quote_invalidates_quote_but_not_tick_count(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    pdj._ENABLED = True
+    _feed(j, clock, 199)
+    j.ingest("A", 100.0, 100.02, 1.0, 1.0, True, "binance_rest")
+    pdj.boundary("A", REF)
+    _, f, _ = _snapshot(j)
+    assert f["spread_bps"]["null_kind"] == "loss" and f["quote"] is None
+
+
+def test_stale_quote_keeps_ticks_60s(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    pdj._ENABLED = True
+    _feed(j, clock, 200)
+    clock.adv(6)
+    pdj.boundary("A", REF)
+    _, f, _ = _snapshot(j)
+    assert f["quote"] is None and f["ticks_60s"]["null_kind"] == "none"
+    assert f["range_60s_bps"]["null_kind"] == "loss"
+
+
+def test_nan_quantity_gives_natural_null_obi_and_serializes(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    pdj._ENABLED = True
+    _feed(j, clock, 200)
+    j.ingest("A", 100.0, 100.02, float("nan"), 1.0, True, "binance_ws")
+    pdj.boundary("A", REF)
+    scoreable, f, _ = _snapshot(j)
+    assert scoreable == 1 and f["quote"]["bq"] is None and f["obi_side"]["null_kind"] == "natural"
+
+
+def test_start_refusals_for_inconsistent_state(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    j._conn.execute("UPDATE control SET phase='collecting'")  # collecting without T0/T_end
+    j.shutdown()
+    j._conn.close()
+    pdj._reset_for_tests()
+    j2 = activate(tmp_path, clock)
+    assert j2.stopped_reason == "control_unreadable"
+    j2._conn.execute("DELETE FROM control")
+    j2._conn.close()
+    pdj._reset_for_tests()
+    j3 = activate(tmp_path, clock)
+    assert j3.stopped_reason == "control_unreadable"
+
+
+def test_status_with_reason_refuses_start(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    j.shutdown()
+    j._conn.close()
+    (tmp_path / "status.json").write_text(json.dumps({"stopped_reason": "disk_skip"}))
+    pdj._reset_for_tests()
+    assert activate(tmp_path, clock).stopped_reason == "status_stopped"
+
+
+def test_period_end_at_equality(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    j._conn.execute("UPDATE control SET phase='collecting', T0=?, T_end=?", (clock.w / NS - 10, clock.w / NS))
+    clock.adv(3 * 3600)
+    j.worker_beat = j.writer_beat = clock.t
+    j.watchdog_step()
+    assert j.stopped_reason == "period_end"
+    assert rows(j, "SELECT end_kind, end_reason FROM runs") == [("clean", "period_end")]
+
+
+def test_shutdown_with_live_thread_leaves_run_unconfirmed(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    block = threading.Event()
+    th = threading.Thread(target=block.wait, daemon=True)
+    th.start()
+    j._threads.append(th)
+    j.shutdown(timeout_s=0.05)
+    block.set()
+    assert rows(j, "SELECT end_kind FROM runs") == [(None,)]
+
+
+def test_writer_batches_respect_real_bytes(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    big = "é" * (700 * 1024)  # 1.4 MiB in UTF-8
+    for _ in range(2):
+        j.put_priority("notes", {"run_id": j.run_id, "kind": "big", "payload": big})
+    assert j.writer_step() == 1
+    assert j.writer_step() == 1
+    assert len(rows(j, "SELECT id FROM notes")) == 2
+
+
+def test_note_pipeline_tick_inert_when_disabled():
+    pdj.note_pipeline_tick()
+    assert pdj._LAST_PIPELINE_TICK is None
