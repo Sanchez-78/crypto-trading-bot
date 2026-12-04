@@ -101,6 +101,13 @@ def test_bad_research_ref_stored_as_none_and_open_succeeds(tmp_path):
     out = run(tmp_path, "bad_research_ref", True)
     assert out["open"] == "opened" and out["ref"] is None
     assert out["good_ref"] == {"run_id": 1, "attempt_seq": 1, "collecting": True, "boundary_mono_ns": 5}
+    assert out["huge_open"] == "opened" and out["huge_ref"] is None
+
+
+def test_executor_not_ready_stops_journal_but_paper_trades(tmp_path):
+    out = run(tmp_path, "executor_nonce_fails", True)
+    assert out == {"pdj_on": False, "stopped": True, "reason": "executor_not_ready", "ms_hook": False,
+                   "reader": False, "open": "opened"}
 
 
 def test_failed_replace_does_not_mark_next_save_foreign(tmp_path):

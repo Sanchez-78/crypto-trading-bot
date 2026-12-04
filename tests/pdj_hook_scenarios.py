@@ -161,8 +161,34 @@ def scenario_bad_research_ref():
     sig2, extra2 = signal_extra("sig-2", symbol="ETHUSDT")
     r2 = ex.open_paper_position(sig2, 3000.0, 1_800_000_000.0, reason=B, extra=extra2)
     state = json.load(open("data/paper_open_positions.json"))
-    return {"open": r["status"], "ref": state[r["trade_id"]]["research"]["ref"],
-            "good_ref": state[r2["trade_id"]]["research"]["ref"]}
+    out = {"open": r["status"], "ref": state[r["trade_id"]]["research"]["ref"],
+           "good_ref": state[r2["trade_id"]]["research"]["ref"]}
+    ex.close_paper_position(r["trade_id"], 100100.0, 1_800_000_030.0, "TP")    # free the slot for case 3
+    sig3, extra3 = signal_extra("sig-3", symbol="SOLUSDT")
+    extra3["research_ref"] = {"run_id": 1, "attempt_seq": 1, "collecting": True, "boundary_mono_ns": 10 ** 5000}
+    r3 = ex.open_paper_position(sig3, 150.0, 1_800_000_040.0, reason=B, extra=extra3)
+    state = json.load(open("data/paper_open_positions.json"))
+    out.update(huge_open=r3["status"], huge_reason=r3.get("reason"),
+               huge_ref=state.get(r3.get("trade_id"), {}).get("research", {}).get("ref", "missing"))
+    return out
+
+
+def scenario_executor_nonce_fails():
+    """Flag on, os.urandom fails at executor import: PAPER trading continues, the journal stops."""
+    pdj = load("paper_decision_journal_v1")
+    real = os.urandom
+
+    def boom(n):
+        raise OSError("no entropy")
+    os.urandom = boom
+    ex = load("paper_trade_executor")
+    os.urandom = real
+    ms = load("market_stream")
+    ex._PAPER_STATE_STATUS = "READY"
+    j = pdj.activate_runtime()
+    out = open_close(ex)
+    return {"pdj_on": ex._PDJ_ON, "stopped": j.stopped, "reason": j.stopped_reason, "ms_hook": ms._J is not None,
+            "reader": j.executor_reader is not None, "open": out["open"]["status"]}
 
 
 def scenario_foreign_json():

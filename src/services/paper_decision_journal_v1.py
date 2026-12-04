@@ -1696,12 +1696,19 @@ def activate_runtime() -> Optional["DecisionJournal"]:
     j = activate(JournalConfig(log=logging.getLogger("paper_decision_journal").warning))
     if j is None or j.stopped:
         return j
+    try:  # the executor's research fields must be live (import, identity and nonce succeeded at its import)
+        from src.services import paper_trade_executor as _ex
+        ready = _ex._PDJ_ON is True and _ex._PDJ_NONCE is not None
+    except Exception:
+        ready = False
+    if not ready:
+        j.shutdown("executor_not_ready")
+        return j
     if not _install_sigterm(j):
         j.counters["sigterm_handler_missing"] += 1
         j.shutdown("sigterm_handler_missing")
         return j
     try:
-        from src.services import paper_trade_executor as _ex
         register_executor_reader(_ex._pdj_counters)
         from src.services import market_stream as _ms
         _ms._J_FAULT = hook_fault

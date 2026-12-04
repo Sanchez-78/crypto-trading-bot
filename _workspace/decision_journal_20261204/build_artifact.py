@@ -237,15 +237,18 @@ def _pdj_strip(pos: dict) -> dict:
 
 
 def _pdj_ref(extra) -> Optional[dict]:
-    \"\"\"research_ref reduced to its four expected scalars; anything else is stored as None.\"\"\"
+    \"\"\"research_ref reduced to its four expected scalars, each read once: counters and the monotonic stamp
+    must be plain ints in [0, 2**63); anything else stores None, so the state save can never fail on it.\"\"\"
     try:
         ref = (extra or {}).get("research_ref")
-        if not isinstance(ref, dict) or type(ref.get("collecting")) is not bool:
+        if not isinstance(ref, dict):
             return None
-        if any(type(ref.get(k)) is not int for k in _PDJ_REF_INT):
+        out = {k: ref.get(k) for k in _PDJ_REF_INT + ("collecting",)}
+        if type(out["collecting"]) is not bool:
             return None
-        return {"run_id": ref["run_id"], "attempt_seq": ref["attempt_seq"], "collecting": ref["collecting"],
-                "boundary_mono_ns": ref["boundary_mono_ns"]}
+        if any(type(out[k]) is not int or not 0 <= out[k] < 2 ** 63 for k in _PDJ_REF_INT):
+            return None
+        return out
     except Exception:
         return None
 
