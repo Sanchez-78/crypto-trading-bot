@@ -502,3 +502,47 @@ def test_writer_batches_respect_real_bytes(tmp_path):
 def test_note_pipeline_tick_inert_when_disabled():
     pdj.note_pipeline_tick()
     assert pdj._LAST_PIPELINE_TICK is None
+
+
+# ── phase-1 review round 2 fixes ─────────────────────────────────────────────────────────────────────────
+def test_status_without_db_is_state_conflict(tmp_path):
+    clock = Clock()
+    (tmp_path / "status.json").write_text(json.dumps({"stopped_reason": None}))
+    assert activate(tmp_path, clock).stopped_reason == "state_conflict"
+    assert not (tmp_path / "j.sqlite").exists()
+
+
+def test_watchdog_applies_start_validation_to_control(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    j._conn.execute("UPDATE control SET stopped_reason='unclean_previous_run'")  # written by a second start
+    j.worker_beat = j.writer_beat = clock.t
+    j.watchdog_step()
+    assert j.stopped and j.stopped_reason == "control_reason"
+
+
+def test_write_failure_prevents_clean_end(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    j.put_priority("no_such_table", {"x": 1})
+    j.shutdown()
+    assert j.stopped_reason == "db_error"
+    assert rows(j, "SELECT end_kind FROM runs") == [("fault",)]
+    assert (tmp_path / "j.STOPPED").exists()
+
+
+def test_events_accepted_before_stop_are_written_at_shutdown(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    j.put_event("open", {"trade_id": "t1", "run_ref": "1:1"})
+    j.shutdown()
+    assert rows(j, "SELECT kind, trade_id FROM events") == [("open", "t1")]
+    assert rows(j, "SELECT end_kind FROM runs") == [("clean",)]
+
+
+def test_oversized_row_is_loss_and_stops(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    j.put_priority("notes", {"run_id": j.run_id, "kind": "huge", "payload": "x" * (3 * 1024 * 1024)})
+    assert j.writer_step() == 0
+    assert j.stopped_reason == "row_too_large" and j.data_loss

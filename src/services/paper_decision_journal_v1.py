@@ -304,6 +304,22 @@ CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, run_id INTEGER, kind TE
 """
 
 
+def control_problem(c: dict, now_wall: float) -> Optional[str]:
+    """Validation shared by start and every watchdog re-read (A5). None = collecting may continue."""
+    if c.get("stopped_reason"):
+        return "control_reason"
+    phase = c.get("phase")
+    if phase == "pre_t0":
+        if c.get("activation_deadline") is None:
+            return "control_unreadable"
+        return "no_takeover" if now_wall > c["activation_deadline"] else None
+    if phase == "collecting":
+        if c.get("T0") is None or c.get("T_end") is None:
+            return "control_unreadable"
+        return "period_end" if now_wall >= c["T_end"] + 3 * 3600 else None
+    return "control_unreadable"
+
+
 class _StartRefused(Exception):
     pass
 
@@ -330,6 +346,7 @@ class DecisionJournal:
         self.stopped = False
         self.stopped_reason: Optional[str] = None
         self.stop_persisted = False
+        self.data_loss = False
         self.run_id: Optional[int] = None
         self.boot_id: Optional[str] = None
         self.proc_nonce = os.urandom(16).hex()
@@ -353,17 +370,18 @@ class DecisionJournal:
         if os.path.lexists(cfg.stopped_marker):
             raise _StartRefused("stopped_marker")
         first_activation = not os.path.lexists(cfg.db_path)
-        if not first_activation:
-            try:
-                with open(cfg.status_path, "r", encoding="utf-8") as fh:
-                    if json.load(fh).get("stopped_reason"):
-                        raise _StartRefused("status_stopped")
-            except FileNotFoundError:
-                pass
-            except _StartRefused:
-                raise
-            except Exception:
-                raise _StartRefused("status_unreadable")
+        try:
+            with open(cfg.status_path, "r", encoding="utf-8") as fh:
+                status = json.load(fh)
+        except FileNotFoundError:
+            status = None
+        except Exception:
+            raise _StartRefused("status_unreadable")
+        if status is not None:
+            if first_activation:
+                raise _StartRefused("state_conflict")      # status without its DB
+            if not isinstance(status, dict) or status.get("stopped_reason"):
+                raise _StartRefused("status_stopped")
         os.makedirs(os.path.dirname(os.path.abspath(cfg.db_path)), exist_ok=True)
         conn = sqlite3.connect(cfg.db_path, isolation_level=None, check_same_thread=False, timeout=5.0)
         self._conn = conn
@@ -385,21 +403,8 @@ class DecisionJournal:
                 else:
                     refuse = "control_unreadable"
             else:
-                phase, t0, t_end, deadline, reason = row
-                if reason:
-                    refuse = "control_reason"
-                elif phase == "pre_t0":
-                    if deadline is None:
-                        refuse = "control_unreadable"
-                    elif now_wall > deadline:
-                        refuse = "no_takeover"
-                elif phase == "collecting":
-                    if t0 is None or t_end is None:
-                        refuse = "control_unreadable"
-                    elif now_wall >= t_end + 3 * 3600:
-                        refuse = "period_end"
-                else:
-                    refuse = "control_unreadable"
+                refuse = control_problem(dict(zip(("phase", "T0", "T_end", "activation_deadline",
+                                                   "stopped_reason"), row)), now_wall)
             if refuse is None and conn.execute("SELECT 1 FROM runs WHERE end_kind IS NULL LIMIT 1").fetchone():
                 refuse = "unclean_previous_run"
             if refuse is None:
@@ -441,7 +446,6 @@ class DecisionJournal:
         deadline = time.monotonic() + timeout_s
         if reason != "shutdown":
             self.request_stop(reason)
-        clean = reason in ("shutdown", "period_end") and not _FAULT and self.stopped_reason in (None, "period_end")
         self.stopped = True
         _STOPPED = True
         self._halt.set()
@@ -459,8 +463,10 @@ class DecisionJournal:
             drained = not self.stream and not self.events and self.priority.empty() and self._carry is None
         if self.stopped_reason is not None:
             self._persist_stop()
-        confirmed = clean or (self.stopped_reason is not None and os.path.lexists(self.cfg.stopped_marker))
-        if not (drained and confirmed):
+        clean = (reason in ("shutdown", "period_end") and not _FAULT and not self.data_loss
+                 and self.stopped_reason in (None, "period_end"))
+        confirmed = clean or self.stop_persisted
+        if not (drained and confirmed) or time.monotonic() > deadline:
             self.counters["end_unconfirmed"] += 1
             return  # leave end_kind NULL: the next start refuses (unclean_previous_run)
         try:
@@ -508,7 +514,15 @@ class DecisionJournal:
             except (OSError, AttributeError):
                 pass
         except FileExistsError:
-            marker_ok = True
+            try:
+                fd = os.open(cfg.stopped_marker, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                marker_ok = True
+            except Exception:
+                self.counters["marker_error"] += 1
         except Exception:
             self.counters["marker_error"] += 1
         try:
@@ -594,14 +608,18 @@ class DecisionJournal:
         if overflow:
             self.request_stop("event_overflow")
 
-    def put_priority(self, table: str, row: dict) -> bool:
-        """Non-blocking priority-queue insert (A0 bod 5); loss = stopped. After stop only health rows."""
-        if self.stopped and table != "health":
+    def put_priority(self, table: str, row: dict, internal: bool = False) -> bool:
+        """Non-blocking priority-queue insert (A0 bod 5); loss = stopped.
+
+        After stop, external producers may only add health rows; the worker (internal=True) still hands over
+        items it accepted before the stop so the writer can finish them (A5)."""
+        if self.stopped and not internal and table != "health":
             return False
         try:
             self.priority.put_nowait((table, row))
             return True
         except queue.Full:
+            self.data_loss = True
             self.request_stop("priority_overflow")
             return False
 
@@ -650,7 +668,7 @@ class DecisionJournal:
             ref = ref or {}
             frozen_ok = not (self.stopped or _FAULT)
             feats = compute_boundary_features(st, mono, ref) if frozen_ok else None
-            self.put_priority("snapshots", {
+            self.put_priority("snapshots", internal=True, row={
                 "run_id": self.run_id, "attempt_seq": ref.get("attempt_seq"),
                 "run_ref": f"{self.run_id}:{ref.get('attempt_seq')}", "symbol": sym, "boundary_seq": seq,
                 "boundary_mono_ns": mono, "boundary_kind": ref.get("boundary_kind", "open"),
@@ -666,7 +684,7 @@ class DecisionJournal:
         if len(text.encode("utf-8")) > MAX_EVENT_BYTES:
             self.counters["event_truncated"] += 1
             text = json.dumps({"truncated": True, "trade_id": payload.get("trade_id")})
-        self.put_priority("events", {"run_id": self.run_id, "kind": kind, "trade_id": payload.get("trade_id"),
+        self.put_priority("events", internal=True, row={"run_id": self.run_id, "kind": kind, "trade_id": payload.get("trade_id"),
                                      "run_ref": str(payload.get("run_ref")) if payload.get("run_ref") else None,
                                      "payload": text})
 
@@ -732,6 +750,11 @@ class DecisionJournal:
                 except queue.Empty:
                     break
             b = self._row_bytes(item[1])
+            if b > WRITER_BYTES:
+                self.data_loss = True
+                self.counters["row_too_large"] += 1
+                self.stop("row_too_large")
+                continue
             if batch and nbytes + b > WRITER_BYTES:
                 self._carry = item
                 break
@@ -742,12 +765,14 @@ class DecisionJournal:
             return 0
         bad = self._disk_ok(nbytes, len(batch))
         if bad:
+            self.data_loss = True
             self.counters[bad] += 1
             self.stop(bad)
             return 0
         try:
             self._insert_batch(batch)
         except Exception:
+            self.data_loss = True
             self.counters["db_error"] += 1
             self.stop("db_error")
             return 0
@@ -811,16 +836,15 @@ class DecisionJournal:
             self._last_control_read = now
             try:
                 self._read_control()
+                problem = control_problem(self.control, cfg.wall_ns() / NS)
             except Exception:
                 self.counters["control_read_error"] += 1
-                self.stop("control_read_error")
-            wall = cfg.wall_ns() / NS
-            c = self.control
-            if c.get("phase") == "pre_t0" and c.get("activation_deadline") and wall > c["activation_deadline"]:
-                self.stop("no_takeover")
-            if c.get("T_end") is not None and wall >= c["T_end"] + 3 * 3600:
+                problem = "control_read_error"
+            if problem == "period_end":
                 self.shutdown("period_end")
                 return
+            if problem is not None and not self.stopped:
+                self.stop(problem)
         if now - self._last_health >= 60 * NS:
             self._last_health = now
             self.put_priority("health", self.health_row())
@@ -862,8 +886,7 @@ class DecisionJournal:
     def _writer_loop(self) -> None:
         while not self._halt.wait(1.0):
             try:
-                while self.writer_step() and not self._halt.is_set():
-                    pass
+                self.writer_step()
             except Exception:
                 self._fault("writer_error")
                 return
