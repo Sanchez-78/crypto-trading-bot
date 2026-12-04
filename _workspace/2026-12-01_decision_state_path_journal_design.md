@@ -1,7 +1,10 @@
 # Návrh: záznam stavu při rozhodnutí + 1s cesta PAPER pozic, s předregistrací filtru vstupu (rev. 16, 2026-12-04)
 
-**Stav:** návrh k Codex re-review R16. Žádný kód není napsaný ani nasazený. Vyhodnocení měřicího okna proběhlo
-2026-12-02 09:43 UTC (`KEEP_CURRENT`), podmínka „po okně“ je tedy splněná; implementace čeká jen na APPROVE.
+**Stav:** **APPROVE_DESIGN** v Codex re-review R16 (2026-12-04,
+`_workspace/2026-12-04_codex_rereview_decision_state_path_journal_r16.md`). Jediný NIT, formulace rezervy disku
+v A3, je zapracovaný. Žádný kód zatím není napsaný ani nasazený. Vyhodnocení měřicího okna proběhlo
+2026-12-02 09:43 UTC (`KEEP_CURRENT`). Další krok je implementace podle §E: review kódu, nasazení vypnutého
+kódu, aktivace a převzetí.
 
 ## 0. Na čem stojí platnost B (rev. 9)
 
@@ -547,8 +550,9 @@ nic nemění:
     `_RESEARCH_WRITE_ERRORS += 1`, výjimka se nepropaguje a executor pokračuje stejně jako bez flagu. Na executor
     se nikdy nečeká;
   - writer žurnálu zapíše záznam do tabulky `research_close(trade_id PRIMARY KEY, …)` v
-    `paper_decision_journal.sqlite` ve své dávce. Podléhá kontrole disku z A5 (`F ≥ 6 GiB + …`, mez DB 4 GiB),
-    takže místo pro provozní DB bota nezmenšuje;
+    `paper_decision_journal.sqlite` ve své dávce. Zápis na sdílený svazek volné místo spotřebovává. A5 však
+    před každou dávkou kontroluje rezervu 6 GiB i přirážku na růst DB a WAL (`F ≥ 6 GiB + 4·U + 256 MiB`, mez DB
+    4 GiB). Jinak žurnál přejde do stavu `stopped`;
   - ztráta záznamu (plná fronta, `stopped`, pád před dávkou) znamená chybějící doklad člena → `INSUFFICIENT_DATA`
     (§B), což je konzervativní výsledek;
   - tabulku `research_close` zakládá schéma žurnálu při aktivaci (A5);
