@@ -2,7 +2,7 @@
 
 **Stav:** **APPROVE_DESIGN** v Codex re-review R16 (2026-12-04,
 `_workspace/2026-12-04_codex_rereview_decision_state_path_journal_r16.md`). Jediný NIT, formulace rezervy disku
-v A3, je zapracovaný. **Implementace (2026-12-04):** fáze 1 (jádro `src/services/paper_decision_journal_v1.py`, bez hooků, nenasazeno) má Codex `APPROVE_PHASE1` po 8 kolech; fáze 1b (kotva, štítek, cesta) má `APPROVE_PHASE1B` po 5 kolech; 2–4 čekají. Vyhodnocení měřicího okna proběhlo
+v A3, je zapracovaný. **Implementace (2026-12-04):** fáze 1 (jádro `src/services/paper_decision_journal_v1.py`, bez hooků, nenasazeno) má Codex `APPROVE_PHASE1` po 8 kolech; fáze 1b (kotva, štítek, cesta) má `APPROVE_PHASE1B` po 5 kolech; fáze 2a (hooky nutné pro B, artefakt nad serverovými bajty) má `APPROVE_PHASE2A` po 3 kolech; 2b–4 čekají. Vyhodnocení měřicího okna proběhlo
 2026-12-02 09:43 UTC (`KEEP_CURRENT`). Další krok je implementace podle §E: review kódu, nasazení vypnutého
 kódu, aktivace a převzetí.
 
