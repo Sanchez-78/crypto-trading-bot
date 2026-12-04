@@ -23,10 +23,12 @@ def simple():
     return p
 
 
-def evaluate(root, params=None, fingerprint=None):
+def evaluate(root, params=None, fingerprint=None, publications=None):
     params = params or simple()
+    pubs = publications if publications is not None else [
+        {"params_sha256": fingerprint or fp(params), "published_wall": params["completed_wall"] + 1}]
     return ev.run_safely(lambda: ev.evaluate(ev.load_archive(str(root), "final"), params,
-                                             fingerprint or fp(params)))
+                                             fingerprint or fp(params), pubs))
 
 
 def test_happy_path_exact_delta_and_classes(tmp_path):
@@ -536,7 +538,27 @@ def test_late_completed_fit_is_refused_by_evaluate(tmp_path):
     ab.build(root)
     p = simple()
     p["completed_wall"] = ab.T0 + 22 * ab.DAY_S - 1800                # after the deadline T0+22d-1h
-    assert evaluate(root, p)["reason"] == "fit_completed_after_deadline"
+    pubs = [{"params_sha256": fp(p), "published_wall": ab.T0 + 21 * ab.DAY_S}]
+    assert evaluate(root, p, publications=pubs)["reason"] == "fit_completed_after_deadline"
+
+
+def test_publication_record_required_and_on_time(tmp_path):
+    root = str(tmp_path / "a")
+    ab.build(root)
+    p = simple()
+    assert evaluate(root, p, publications=[])["reason"] == "fit_publication_not_documented"   # crash after link
+    late = [{"params_sha256": fp(p), "published_wall": ab.T0 + 22 * ab.DAY_S - 1}]
+    assert evaluate(root, p, publications=late)["reason"] == "fit_publication_not_documented"
+    other = [{"params_sha256": "0" * 64, "published_wall": ab.T0}]
+    assert evaluate(root, p, publications=other)["reason"] == "fit_publication_not_documented"
+
+
+def test_params_without_completed_wall_is_insufficient_not_crash(tmp_path):
+    root = str(tmp_path / "a")
+    ab.build(root)
+    p = simple()
+    del p["completed_wall"]
+    assert evaluate(root, p, fingerprint="0" * 64, publications=[])["reason"] == "params_incomplete"
 
 
 def test_write_result_never_overwrites(tmp_path):
@@ -546,3 +568,11 @@ def test_write_result_never_overwrites(tmp_path):
         ev.write_result(out, {"a": 2})
     assert json.load(open(out)) == {"a": 1}
     assert [f for f in os.listdir(tmp_path) if f.startswith(".pdj_result.")] == []      # no temp file left
+
+
+
+def test_write_result_cleans_up_on_dump_failure(tmp_path):
+    out = str(tmp_path / "r.json")
+    with pytest.raises(TypeError):
+        ev.write_result(out, {"bad": object()})
+    assert os.listdir(tmp_path) == []

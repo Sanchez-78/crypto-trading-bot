@@ -806,14 +806,39 @@ def bootstrap_mean_lower(day_docs: List[Tuple[Fraction, int, List[Fraction]]], i
     return ordered[math.ceil(Fraction(25, 1000) * len(ordered)) - 1], Fraction(zero, len(ms))
 
 
+FINGERPRINT_KEYS = ("T0", "freeze", "test_start_mono", "t_end_mono", "model", "completed_wall")
+
+
 def params_fingerprint(params: dict) -> str:
-    core = {k: params[k] for k in ("T0", "freeze", "test_start_mono", "t_end_mono", "model", "completed_wall")}
+    need(isinstance(params, dict) and all(k in params for k in FINGERPRINT_KEYS), "params_incomplete")
+    core = {k: params[k] for k in FINGERPRINT_KEYS}
     return hashlib.sha256(json.dumps(core, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def evaluate(a: Archive, params: dict, expected_params_sha256: str) -> dict:
+def publication_ok(records: List[dict], fingerprint: str, deadline: float) -> bool:
+    """The fit is usable only with a publication record written after the parameters were linked and the
+    directory fsynced, carrying a publication time before the deadline (a crash before it = not published)."""
+    return any(r.get("params_sha256") == fingerprint and finite(r.get("published_wall"))
+               and r["published_wall"] <= deadline for r in records if isinstance(r, dict))
+
+
+def read_publications(path: str) -> List[dict]:
+    out = []
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    raise Insufficient("publication_log_malformed")
+    return out
+
+
+def evaluate(a: Archive, params: dict, expected_params_sha256: str, publications: List[dict]) -> dict:
     """expected_params_sha256 = the fingerprint stored in _workspace after the fit and before TEST."""
     need(params_fingerprint(params) == expected_params_sha256, "params_fingerprint_mismatch")
+    need(publication_ok(publications, expected_params_sha256, params["T0"] + 22 * DAY_S - 3600),
+         "fit_publication_not_documented")
     need(hashlib.sha256(json.dumps(params["model"], sort_keys=True).encode()).hexdigest()
          == params.get("model_sha256"), "model_sha256_mismatch")
     need(test_window(params["T0"], params["freeze"]) == (params["test_start_mono"], params["t_end_mono"]),
@@ -963,6 +988,8 @@ def main(argv=None) -> int:
     e.add_argument("--archive", required=True)
     e.add_argument("--params", required=True)
     e.add_argument("--params-sha256", required=True, help="fingerprint stored in _workspace before TEST")
+    e.add_argument("--published-log", required=True, help="research_archive/params_published.log")
+    f.add_argument("--published-log", required=True, help="append-only publication log")
     e.add_argument("--out", required=True)
     args = ap.parse_args(argv)
     import time
@@ -988,32 +1015,57 @@ def main(argv=None) -> int:
     else:
         with open(args.params, "r", encoding="utf-8") as fh:
             params = json.load(fh)
-        result = run_safely(lambda: evaluate(load_archive(args.archive, "final"), params, args.params_sha256))
+        result = run_safely(lambda: evaluate(load_archive(args.archive, "final"), params, args.params_sha256,
+                                             read_publications(args.published_log)))
     if os.path.exists(args.out):
         print("refusing to overwrite " + args.out, file=sys.stderr)
         return 2
     write_result(args.out, result)
-    if args.cmd == "fit" and time.time() > args.T0 + 22 * DAY_S - 3600:
-        result = {"verdict": INSUFFICIENT, "reason": "fit_deadline_missed_after_write"}
-        write_result(args.out, result, replace=True)   # stored parameters must exist before the deadline
+    if args.cmd == "fit" and "params_sha256" in result:
+        fsync_dir(os.path.dirname(os.path.abspath(args.out)))
+        published = time.time()
+        if published > args.T0 + 22 * DAY_S - 3600:
+            result = {"verdict": INSUFFICIENT, "reason": "fit_deadline_missed_after_write"}
+            write_result(args.out, result, replace=True)   # and no publication record
+        else:
+            append_publication(args.published_log, {"params_sha256": result["params_sha256"],
+                                                    "published_wall": published})
     print(result.get("verdict", "FIT_DONE"))
     return 0
+
+
+def fsync_dir(path: str) -> None:
+    if os.name == "nt":
+        return                                         # no directory fsync on Windows (tests only)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def append_publication(path: str, rec: dict) -> None:
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def write_result(path: str, result: dict, replace: bool = False) -> None:
     import tempfile
     fd, tmp = tempfile.mkstemp(prefix=".pdj_result.", dir=os.path.dirname(os.path.abspath(path)))  # exclusive
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(result, fh, sort_keys=True, indent=1)
-        fh.flush()
-        os.fsync(fh.fileno())
-    if replace:
-        os.replace(tmp, path)
-        return
     try:
-        os.link(tmp, path)                             # fails if path appeared meanwhile: never overwrite
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(result, fh, sort_keys=True, indent=1)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if replace:
+            os.replace(tmp, path)
+        else:
+            os.link(tmp, path)                         # fails if path appeared meanwhile: never overwrite
     finally:
-        os.remove(tmp)
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 if __name__ == "__main__":
