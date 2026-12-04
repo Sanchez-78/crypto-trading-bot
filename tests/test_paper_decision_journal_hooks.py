@@ -262,3 +262,11 @@ def test_quote_lookup_exception_recorded_and_reraised(tmp_path):
 def test_stop_move_audit_failure_still_moves_stop(tmp_path):
     out = run(tmp_path, "stop_move", True, PDJ_TEST_MONO_FAILS="1")
     assert out["res"] is None and out["sl"] == 99.5 and out["fault"] is True and out["moves"] == []
+
+
+def test_open_record_keeps_2a_fields_when_audit_enrichment_fails(tmp_path):
+    out = run(tmp_path, "pipeline_bad_audit_quote", True)
+    rec = next(p for p in out["attempts"] if p.get("status") == "opened")
+    assert rec["audit_incomplete"] is True and rec["trade_id"] == "T-sig-p" and rec["decision_id"] == "sig-p"
+    assert rec["decision_namespace"] and 0 <= rec["anchor"]["m1"] - rec["anchor"]["m0"] <= 50_000_000
+    assert out["opens"] == ["sig-p"]

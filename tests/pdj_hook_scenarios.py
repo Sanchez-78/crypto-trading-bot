@@ -358,6 +358,18 @@ def scenario_pipeline_open_audit_fails():
     return scenario_pipeline_audit(variant="bad_result")
 
 
+class _BadAuditQuote:
+    bid, ask = 99.9, 100.1
+
+    @property
+    def received_at_s(self):
+        raise RuntimeError("audit-only field")
+
+
+def scenario_pipeline_bad_audit_quote():
+    return scenario_pipeline_audit(variant="bad_audit_quote")
+
+
 def scenario_pipeline_quote_raises():
     return scenario_pipeline_audit(variant="quote_raises")
 
@@ -379,6 +391,8 @@ def scenario_pipeline_audit(variant=None):
     ex.open_paper_position = fake_open
     cands = [_cand("sig-r", ev=_ev(admitted=False, code="REJECT_COST", seg="", cost=0.0, net=0.0)),
              _cand("sig-s", quote="synthetic"), _cand("sig-a", symbol="XRPUSDT"), _cand("sig-x"), _cand("sig-p")]
+    if variant == "bad_audit_quote":   # a reject carrying this quote would fault the journal (wrapper rule A)
+        cands = [c for c in cands if c.signal.signal_id != "sig-x"]
 
     def fake_eval(symbol, cache=None):
         se._pdj_count("router_error")
@@ -396,6 +410,8 @@ def scenario_pipeline_audit(variant=None):
     def quote(sym, **k):
         if variant == "quote_raises" and sym == "XRPUSDT":
             raise KeyError("quote cache")
+        if variant == "bad_audit_quote":
+            return None if sym == "XRPUSDT" else _BadAuditQuote()
         return None if sym == "XRPUSDT" else _Quote()
     pl.live_quote_cache_v1.get_last_quote = quote
     pl.ensure_registered = lambda syms: None
