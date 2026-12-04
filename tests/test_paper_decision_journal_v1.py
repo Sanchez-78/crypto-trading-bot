@@ -762,3 +762,22 @@ def test_exported_bytearray_cannot_grow_between_check_and_copy():
     assert frozen == {"payload": b"\x00"}
     big = bytearray(3 * 1024 * 1024)
     assert pdj.DecisionJournal._freeze_row({"payload": big}) is None
+
+
+def test_freeze_row_uses_one_snapshot_of_items():
+    class SwappingRow(dict):
+        """items() returns the original values first, then a swapped-in bytearray on later calls."""
+
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.calls = 0
+
+        def items(self):
+            self.calls += 1
+            if self.calls > 1:
+                self["payload"] = bytearray(1)
+            return super().items()
+
+    row = SwappingRow(payload=None)
+    frozen = pdj.DecisionJournal._freeze_row(row)
+    assert frozen == {"payload": None} and row.calls == 1

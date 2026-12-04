@@ -837,16 +837,17 @@ class DecisionJournal:
         Buffers are exported through memoryview first; an exported bytearray cannot be resized, so the size
         checked is the size copied. No copy is made for an oversized buffer."""
         views = {}
+        items = list(row.items())           # one snapshot: the checked values are the copied values
         try:
             total = 0
-            for k, v in row.items():
+            for k, v in items:
                 if isinstance(v, (bytearray, memoryview)):
                     mv = memoryview(v)
                     views[k] = mv
                     total += mv.nbytes
                     if total > WRITER_BYTES:
                         return None
-            return {k: views[k].tobytes() if k in views else v for k, v in row.items()}
+            return {k: views[k].tobytes() if k in views else v for k, v in items}
         finally:
             for mv in views.values():
                 mv.release()
