@@ -833,8 +833,10 @@ def _run_label(tmp_path, offsets_bps, m1_off_ns=10_000_000, **kw):
 
 
 def _path(j, tid="T1"):
-    cur = j._conn.execute("SELECT label, label_unknown, completed, expected_parts, start_lost, end_reason "
-                          "FROM paths WHERE trade_id=?", (tid,))
+    cur = j._conn.execute(
+        "SELECT l.label, l.label_unknown, c.completed, c.expected_parts, p.start_lost, c.end_reason "
+        "FROM paths p LEFT JOIN labels l USING(run_id, trade_id) LEFT JOIN path_complete c USING(run_id, trade_id) "
+        "WHERE p.trade_id=?", (tid,))
     return cur.fetchone()
 
 
@@ -1005,5 +1007,142 @@ def test_path_queue_overflow_writes_drop_note(tmp_path, monkeypatch):
     monkeypatch.setattr(pdj, "PATH_QUEUE_ITEMS", 0)
     j = _run_label(tmp_path, {30: -11.0})
     notes = j._conn.execute("SELECT kind FROM notes").fetchall()
-    assert ("path_part_dropped",) in notes
+    assert ("path_item_dropped",) in notes
     assert j._conn.execute("SELECT COUNT(*) FROM path_parts").fetchone() == (0,)
+
+
+# ── phase-1b review fixes ────────────────────────────────────────────────────────────────────────────────
+def test_pre_window_gap_counts_for_coverage(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    base = 10_000 * NS
+    _tick_at(j, clock, base - 5 * NS)
+    j.worker_step()
+    m0, m1 = _open_path(j, clock, base)
+    for k in [4] + list(range(5, 76)):
+        _tick_at(j, clock, base + k * NS, -11.0 if k == 30 else 0.0)
+        j.worker_step()
+    clock.t = m1 + 72 * NS
+    j.worker_step()
+    j.worker_step()
+    flush(j)
+    row = j._conn.execute("SELECT label, label_unknown FROM labels").fetchone()
+    assert row == (None, "coverage")
+
+
+def test_anchor_validation():
+    ok = {"m0": 10, "m1": 20, "entry_wall": 5.0}
+    assert pdj.anchor_problem(ok, 5.0) is None
+    assert pdj.anchor_problem({"m0": 10, "m1": 20, "entry_wall": None}, None) == "anchor_unconfirmed"
+    assert pdj.anchor_problem({"m0": 20, "m1": 10, "entry_wall": 5.0}, 5.0) == "anchor_uncertain"
+    assert pdj.anchor_problem({"m0": None, "m1": 10, "entry_wall": 5.0}, 5.0) == "anchor_missing"
+    assert pdj.anchor_problem({"m0": 0, "m1": 60_000_001, "entry_wall": 5.0}, 5.0) == "anchor_uncertain"
+
+
+def test_missing_m0_does_not_crash_and_completes_on_close(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    j.put_event("attempt", {"attempt_seq": 1, "status": "opened", "trade_id": "T1",
+                            "anchor": {"m0": None, "m1": clock.t, "entry_wall": 1.0}})
+    j.put_event("open", {"trade_id": "T1", "symbol": "A", "side": "BUY", "entry_price": PX, "entry_ts": 1.0,
+                         "effective_hold_s": 600})
+    j.worker_step()
+    _tick_at(j, clock, clock.t + NS)
+    j.worker_step()
+    j.put_event("close", {"trade_id": "T1", "exit_reason": "SL", "close_mono_ns": clock.t})
+    j.worker_step()
+    flush(j)
+    assert _path(j)[:3] == (None, "anchor_missing", 1)
+
+
+def test_known_close_cuts_backfilled_buckets10(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    base = 10_000 * NS
+    for k in range(-5, 312):
+        _tick_at(j, clock, base + k * NS)
+        if k % 50 == 0:
+            j.worker_step()
+    j.worker_step()
+    j.put_event("close", {"trade_id": "T1", "exit_reason": "TIMEOUT", "close_mono_ns": base + 10_000_000 + 305 * NS})
+    j.worker_step()
+    _open_path(j, clock, base)
+    p = j.paths["T1"]
+    assert 31 not in p.buckets10                    # +311 s lies after the known close
+    assert p.close_mono == base + 10_000_000 + 305 * NS
+
+
+def test_exec_60s_independent_of_early_close(tmp_path):
+    j = _run_label(tmp_path, {30: -11.0})
+    exec_60s = json.loads(j._conn.execute("SELECT exec_60s FROM path_complete").fetchone()[0])
+    assert exec_60s is not None and exec_60s["rel_ns"] > 60 * NS
+    (tmp_path / "c").mkdir()
+    pdj._reset_for_tests()
+    clock = Clock()
+    j2 = activate(tmp_path / "c", clock)
+    base = 10_000 * NS
+    for k in range(-10, 0):
+        _tick_at(j2, clock, base + k * NS)
+    j2.worker_step()
+    m0, m1 = _open_path(j2, clock, base)
+    j2.put_event("close", {"trade_id": "T1", "exit_reason": "SL", "close_mono_ns": base + 30 * NS})
+    j2.worker_step()
+    for k in range(1, 76):
+        _tick_at(j2, clock, base + k * NS)
+        j2.worker_step()
+    clock.t = m1 + 72 * NS
+    j2.worker_step()
+    j2.worker_step()
+    flush(j2)
+    e2 = json.loads(j2._conn.execute("SELECT exec_60s FROM path_complete").fetchone()[0])
+    assert e2 == exec_60s
+
+
+def test_label_durable_at_label_end_before_close(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    base = 10_000 * NS
+    for k in range(-10, 0):
+        _tick_at(j, clock, base + k * NS)
+    j.worker_step()
+    m0, m1 = _open_path(j, clock, base)
+    for k in range(1, 76):
+        _tick_at(j, clock, base + k * NS, -11.0 if k == 30 else 0.0)
+        j.worker_step()
+    clock.t = m1 + 72 * NS
+    j.worker_step()
+    j.worker_step()
+    flush(j)
+    assert j._conn.execute("SELECT label FROM labels").fetchone() == (1,)
+    assert j._conn.execute("SELECT COUNT(*) FROM path_complete").fetchone() == (0,)   # no close yet
+
+
+def test_completion_row_queued_after_parts(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    base = 10_000 * NS
+    for k in range(-10, 76):
+        _tick_at(j, clock, base + k * NS)
+        if k == -1:
+            j.worker_step()
+            m0, m1 = _open_path(j, clock, base)
+    j.worker_step()
+    clock.t = m1 + 72 * NS
+    j.worker_step()
+    j.worker_step()
+    j.put_event("close", {"trade_id": "T1", "exit_reason": "TP", "close_mono_ns": clock.t})
+    j.worker_step()
+    tables = [t for t, _r, _s in j.path_q]
+    assert tables[-1] == "path_complete" and "path_parts" in tables[:-1]
+
+
+def test_raw_buffer_is_packed_bytes(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    base = 10_000 * NS
+    for k in range(-5, 3):
+        _tick_at(j, clock, base + k * NS)
+    j.worker_step()
+    _open_path(j, clock, base)
+    p = j.paths["T1"]
+    assert isinstance(p.raw, bytearray) and len(p.raw) % 33 == 0 and j.raw_total == len(p.raw)
