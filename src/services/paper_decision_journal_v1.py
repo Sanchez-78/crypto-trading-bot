@@ -94,7 +94,7 @@ def _read_boot_id(path: str) -> Optional[str]:
 
 # ── A1 tick quality ────────────────────────────────────────────────────────────────────────────────────────
 def _finite(x) -> bool:
-    return isinstance(x, (int, float)) and math.isfinite(x)
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
 
 
 def tick_valid(bid, ask) -> bool:
@@ -118,7 +118,7 @@ MARK = "MARK"
 
 # ── per-symbol worker state (A0 bod 4) ─────────────────────────────────────────────────────────────────────
 class _SymState:
-    __slots__ = ("ring", "gaps", "invalid_before", "last_seen_drops", "prev_mono", "seen")
+    __slots__ = ("ring", "gaps", "invalid_before", "last_seen_drops", "prev_mono", "seen", "first_mono")
 
     def __init__(self):
         self.ring: collections.deque = collections.deque()
@@ -127,6 +127,7 @@ class _SymState:
         self.last_seen_drops: int = 0
         self.prev_mono: Optional[int] = None
         self.seen: bool = False
+        self.first_mono: Optional[int] = None
 
     def raise_invalid(self, mono: int) -> None:
         if mono > self.invalid_before:
@@ -137,6 +138,7 @@ class _SymState:
         gap = None
         if not self.seen:
             self.seen = True
+            self.first_mono = mono
             self.raise_invalid(mono if drops > 0 else mono - 1)
         elif drops > self.last_seen_drops:
             gap = (self.prev_mono, mono)
@@ -301,6 +303,7 @@ LABEL_END_DELAY_NS = 61 * NS
 RAW0_END_NS = 70 * NS
 BUCKETS_END_NS = 300 * NS
 HOLDBACK_NS = 30 * NS            # = worker_lag limit: a close arriving later than this is flagged close_late
+PENDING_MAX = 100_000            # held-back ticks over all paths (memory cap)
 PART_MAX = 4_096
 PATH_RAW_MAX = 1024 * 1024
 PATHS_RAW_MAX = 64 * 1024 * 1024
@@ -310,6 +313,11 @@ MAX_ACTIVE_PATHS = 64
 CROSS_LEVELS = (5, 10, 15, 20, 30, 40)
 RAW_STRUCT = struct.Struct("<QqddB")          # seq, mono_ns, bid, ask, src_code (33 B)
 BUCKET_STRUCT = struct.Struct("<idddddd")     # index, O, H, L, C mid, last bid, last ask
+
+
+def drop_note_payload(table, trade_id, segment, part) -> str:
+    return json.dumps({"dropped": 1, "part": part, "segment": segment, "table": table, "trade_id": trade_id},
+                      sort_keys=True)
 
 
 def side_sign_of(side) -> Optional[int]:
@@ -430,6 +438,7 @@ class _Path:
         self.close_mono: Optional[int] = None
         self.close: Optional[dict] = None
         self.close_late = False
+        self.pending_overflow = False
         self.last_committed = None
         self.label: Optional[_Label] = None
         self.label_done = False
@@ -497,7 +506,8 @@ CREATE TABLE IF NOT EXISTS paths(run_id INTEGER, trade_id TEXT, symbol TEXT, att
 CREATE TABLE IF NOT EXISTS labels(run_id INTEGER, trade_id TEXT, label INTEGER, label_unknown TEXT,
   label_ticks_n INTEGER, seq_min INTEGER, seq_max INTEGER, label_digest TEXT, PRIMARY KEY(run_id, trade_id));
 CREATE TABLE IF NOT EXISTS path_complete(run_id INTEGER, trade_id TEXT, completed INTEGER, crossings TEXT,
-  exec_60s TEXT, expected_parts TEXT, raw_truncated INTEGER, close_late INTEGER, end_reason TEXT,
+  exec_60s TEXT, expected_parts TEXT, raw_truncated INTEGER, close_late INTEGER, pending_overflow INTEGER,
+  end_reason TEXT,
   PRIMARY KEY(run_id, trade_id));
 CREATE TABLE IF NOT EXISTS path_parts(run_id INTEGER, trade_id TEXT, segment TEXT, part INTEGER, n INTEGER,
   seq_min INTEGER, seq_max INTEGER, sha256 TEXT, data BLOB, PRIMARY KEY(run_id, trade_id, segment, part));
@@ -565,6 +575,7 @@ class DecisionJournal:
         self.paths: dict = {}
         self.done_tids: set = set()
         self.raw_total = 0
+        self.pending_total = 0
         self.path_q: collections.deque = collections.deque()
         self.path_q_bytes = 0
         self.seq = 0
@@ -1044,10 +1055,20 @@ class DecisionJournal:
         p.close = payload
         cm = payload.get("close_mono_ns")
         p.close_mono = cm if isinstance(cm, int) and not isinstance(cm, bool) else None
-        if p.close_mono is not None:
-            if p.last_committed is not None and p.last_committed > p.close_mono:
-                p.close_late = True                  # observations past the close were already committed
-            p.pending = collections.deque(t for t in p.pending if t[T_MONO] <= p.close_mono)
+        if p.close_mono is None:
+            p.close_late = True                      # close time unknown: close-dependent data is invalid
+            return
+        before = len(p.pending)
+        p.pending = collections.deque(t for t in p.pending if t[T_MONO] <= p.close_mono)
+        self.pending_total -= before - len(p.pending)
+        if p.last_committed is not None and p.last_committed > p.close_mono and p.m1 is not None:
+            # observations past the close were already committed: drop what lies wholly after it and flag the
+            # bucket that straddles the close (close_late invalidates it for any reader)
+            p.close_late = True
+            rel = p.close_mono - p.m1
+            p.cross = {k: v for k, v in p.cross.items() if v["rel_ns"] <= rel}
+            p.buckets = {i: b for i, b in p.buckets.items() if i * NS <= rel}
+            p.buckets10 = {i: b for i, b in p.buckets10.items() if i * 10 * NS <= rel}
 
     def _maybe_start_path(self, tid: str) -> None:
         att, opn = self.attempt_by_tid.get(tid), self.open_by_tid.get(tid)
@@ -1062,14 +1083,16 @@ class DecisionJournal:
                                         "attempt_seq": att.get("attempt_seq"), "path_refused": "capacity"},
                               internal=True)
             return
-        p = _Path(tid, sym, att, opn, self._now_stream(sym))
+        p = _Path(tid, sym, att, opn, self.cfg.mono_ns())
         st = self._sym(sym)
         close = self.pending_close.pop(tid, None)
         if close is not None:
             self._apply_close(p, close)              # known close applies before the ring backfill
         label_ok = p.anchor_ok and p.side is not None and _finite(p.px) and p.px > 0
         if label_ok:
-            if not p.m0 - PRE_NS > st.invalid_before or not st.window_complete(p.m0 - PRE_NS, self._now_stream(sym)):
+            w0 = p.m0 - PRE_NS
+            if (st.first_mono is None or st.first_mono > w0          # no observation documents the window start
+                    or not w0 > st.invalid_before or not st.window_complete(w0, self._now_stream(sym))):
                 p.start_lost = True
             p.label = _Label(p.m0, p.m1, p.side, p.px)
             p.label.unknown = p.problem or ("start_lost" if p.start_lost else None)
@@ -1111,7 +1134,12 @@ class DecisionJournal:
         if p.close_mono is not None and t[T_MONO] > p.close_mono:
             return
         p.pending.append(t)
-        while p.pending and p.pending[0][T_MONO] <= t[T_MONO] - HOLDBACK_NS:
+        self.pending_total += 1
+        while p.pending and (p.pending[0][T_MONO] <= t[T_MONO] - HOLDBACK_NS or self.pending_total > PENDING_MAX):
+            if self.pending_total > PENDING_MAX:
+                p.pending_overflow = True
+                self.counters["pending_overflow"] += 1
+            self.pending_total -= 1
             self._commit_tick(p, p.pending.popleft())
 
     def _commit_tick(self, p: _Path, t: tuple) -> None:
@@ -1184,6 +1212,7 @@ class DecisionJournal:
         if forced is not None and not p.label_done:
             self._put_label_row(p, None, forced, p.label)
         while p.pending:
+            self.pending_total -= 1
             self._commit_tick(p, p.pending.popleft())
         parts = []
         if p.raw:
@@ -1201,7 +1230,7 @@ class DecisionJournal:
             "run_id": self.run_id, "trade_id": p.trade_id, "completed": 0 if forced else 1,
             "crossings": json.dumps(p.cross, sort_keys=True), "exec_60s": json.dumps(p.exec_60s),
             "expected_parts": json.dumps(expected), "raw_truncated": int(p.raw_truncated),
-            "close_late": int(p.close_late),
+            "close_late": int(p.close_late), "pending_overflow": int(p.pending_overflow),
             "end_reason": forced or (p.close or {}).get("end_reason") or (p.close or {}).get("exit_reason")})
 
     def _put_path_item(self, table: str, row: dict) -> None:
@@ -1210,10 +1239,8 @@ class DecisionJournal:
         if len(self.path_q) >= PATH_QUEUE_ITEMS or self.path_q_bytes + size > PATH_QUEUE_BYTES:
             self.counters["path_item_dropped"] += 1
             self.put_priority("notes", {"run_id": self.run_id, "kind": "path_item_dropped",
-                                        "payload": json.dumps({"table": table, "trade_id": row.get("trade_id"),
-                                                               "segment": row.get("segment"),
-                                                               "part": row.get("part"), "dropped": 1})},
-                              internal=True)
+                                        "payload": drop_note_payload(table, row.get("trade_id"), row.get("segment"),
+                                                                     row.get("part"))}, internal=True)
             return
         self.path_q.append((table, row, size))
         self.path_q_bytes += size
@@ -1353,11 +1380,27 @@ class DecisionJournal:
             return 0
         return len(batch)
 
+    def _parts_accounted(self, conn, row: dict) -> int:
+        """1 only if every expected part is stored or has a durable drop note (checked in the same transaction)."""
+        for e in json.loads(row["expected_parts"]):
+            if conn.execute("SELECT 1 FROM path_parts WHERE run_id=? AND trade_id=? AND segment=? AND part=?",
+                            (row["run_id"], row["trade_id"], e["segment"], e["part"])).fetchone():
+                continue
+            if conn.execute("SELECT 1 FROM notes WHERE run_id=? AND kind='path_item_dropped' AND payload=?",
+                            (row["run_id"], drop_note_payload("path_parts", row["trade_id"], e["segment"],
+                                                              e["part"]))).fetchone():
+                continue
+            self.counters["completion_unaccounted"] += 1
+            return 0
+        return 1
+
     def _insert_batch(self, batch) -> None:
         conn = self._conn
         conn.execute("BEGIN")
         try:
             for table, row in batch:
+                if table == "path_complete" and row.get("completed") == 1:
+                    row = dict(row, completed=self._parts_accounted(conn, row))
                 cols = list(row.keys())
                 verb = "INSERT OR IGNORE" if table in ("research_close", "snapshots", "paths", "labels", "path_parts", "path_complete") else "INSERT"
                 conn.execute(f"{verb} INTO {table}({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",

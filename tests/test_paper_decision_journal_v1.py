@@ -1146,3 +1146,133 @@ def test_raw_buffer_is_packed_bytes(tmp_path):
     _open_path(j, clock, base)
     p = j.paths["T1"]
     assert isinstance(p.raw, bytearray) and len(p.raw) % 33 == 0 and j.raw_total == len(p.raw)
+
+
+# ── phase-1b review round 2 fixes ────────────────────────────────────────────────────────────────────────
+def test_bool_times_rejected():
+    assert pdj.anchor_problem({"m0": 10, "m1": 20, "entry_wall": True}, 1) == "anchor_unconfirmed"
+    assert pdj.anchor_problem({"m0": True, "m1": 20, "entry_wall": 1.0}, 1.0) == "anchor_missing"
+
+
+def test_unseen_symbol_window_start_not_documented(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    base = 10_000 * NS
+    clock.t = base
+    m0, m1 = _open_path(j, clock, base)             # no tick of the symbol before the window
+    for k in range(1, 76):
+        _tick_at(j, clock, base + k * NS, -11.0 if k == 30 else 0.0)
+        j.worker_step()
+    clock.t = m1 + 72 * NS
+    j.worker_step()
+    j.worker_step()
+    flush(j)
+    assert j._conn.execute("SELECT label, label_unknown FROM labels").fetchone() == (None, "start_lost")
+
+
+def test_close_without_mono_invalidates_close_dependent_data(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    _open_path(j, clock, clock.t)
+    j.put_event("close", {"trade_id": "T1", "exit_reason": "SL"})
+    j.worker_step()
+    assert j.paths["T1"].close_late is True
+
+
+def test_late_close_trims_committed_buckets_and_crossings(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    base = 10_000 * NS
+    for k in range(-10, 0):
+        _tick_at(j, clock, base + k * NS)
+    j.worker_step()
+    m0, m1 = _open_path(j, clock, base)
+    for k in range(1, 200):
+        _tick_at(j, clock, base + k * NS, 6.0 if k == 150 else 0.0)
+        j.worker_step()
+    p = j.paths["T1"]
+    assert "+5" in p.cross and any(i > 100 for i in p.buckets)
+    j.put_event("close", {"trade_id": "T1", "exit_reason": "SL", "close_mono_ns": m1 + 100 * NS})
+    j.worker_step()
+    assert p.close_late and "+5" not in p.cross and max(p.buckets) <= 100
+
+
+def test_completion_requires_parts_or_drop_notes(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    row = {"run_id": j.run_id, "trade_id": "T9", "completed": 1,
+           "expected_parts": json.dumps([{"segment": "raw0", "part": 0, "n": 1, "sha256": "x"}])}
+    assert j._parts_accounted(j._conn, row) == 0
+    j._conn.execute("INSERT INTO notes(run_id, kind, payload) VALUES (?,?,?)",
+                    (j.run_id, "path_item_dropped", pdj.drop_note_payload("path_parts", "T9", "raw0", 0)))
+    assert j._parts_accounted(j._conn, row) == 1
+
+
+def test_failed_part_batch_prevents_completed_flag(tmp_path, monkeypatch):
+    monkeypatch.setattr(pdj, "WRITER_ROWS", 1)       # one row per batch: parts and completion in separate batches
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    base = 10_000 * NS
+    for k in range(-10, 76):
+        _tick_at(j, clock, base + k * NS)
+        if k == -1:
+            j.worker_step()
+            m0, m1 = _open_path(j, clock, base)
+    j.worker_step()
+    clock.t = m1 + 72 * NS
+    j.worker_step()
+    j.worker_step()
+    j.put_event("close", {"trade_id": "T1", "exit_reason": "TP", "close_mono_ns": clock.t})
+    j.worker_step()
+    real = j._insert_batch
+    def flaky(batch):
+        if batch[0][0] == "path_parts":
+            raise sqlite3_error()
+        return real(batch)
+    monkeypatch.setattr(j, "_insert_batch", flaky)
+    for _ in range(50):
+        j.writer_step()
+    assert j._conn.execute("SELECT completed FROM path_complete").fetchone() in (None, (0,))
+
+
+def sqlite3_error():
+    import sqlite3
+    return sqlite3.OperationalError("injected")
+
+
+def test_pending_cap_flags_overflow(tmp_path, monkeypatch):
+    monkeypatch.setattr(pdj, "PENDING_MAX", 5)
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    base = 10_000 * NS
+    for k in range(-10, 0):
+        _tick_at(j, clock, base + k * NS)
+    j.worker_step()
+    _open_path(j, clock, base)
+    for k in range(1, 20):
+        _tick_at(j, clock, base + k * NS)
+        j.worker_step()
+    p = j.paths["T1"]
+    assert p.pending_overflow and j.pending_total <= 5
+
+
+def test_known_close_cut_visible_in_stored_parts(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    base = 10_000 * NS
+    close_mono = base + 10_000_000 + 305 * NS
+    for k in range(-10, 0):
+        _tick_at(j, clock, base + k * NS)
+    j.worker_step()
+    m0, m1 = _open_path(j, clock, base)
+    for k in range(1, 330):
+        _tick_at(j, clock, base + k * NS)
+        j.worker_step()
+        if k == 306:
+            j.put_event("close", {"trade_id": "T1", "exit_reason": "TIMEOUT", "close_mono_ns": close_mono})
+            j.worker_step()
+    flush(j)
+    data, n = j._conn.execute("SELECT data, n FROM path_parts WHERE segment='buckets10'").fetchone()
+    raw = _zlib.decompress(data)
+    idx = [_struct.unpack_from("<idddddd", raw, i * 52)[0] for i in range(n)]
+    assert max(idx) == 30                            # bucket 31 (310-320 s) lies after the close
