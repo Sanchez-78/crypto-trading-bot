@@ -367,6 +367,8 @@ class DecisionJournal:
         self.stopped_reason: Optional[str] = None
         self.stop_persisted = False
         self.intake_closed = False
+        self.closed = False
+        self.intake_lock = threading.Lock()
         self.data_loss = False
         self.run_id: Optional[int] = None
         self.boot_id: Optional[str] = None
@@ -474,13 +476,17 @@ class DecisionJournal:
         # Close intake under the producers' lock: a producer that already passed its check finishes its
         # append before this returns, and none can append afterwards (producers re-check under the lock).
         got = self.lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+        got_ext = self.intake_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
         self.stopped = True
         _STOPPED = True
+        self.closed = True
+        if got_ext:
+            self.intake_lock.release()
         if got:
             self.lock.release()
-        else:
+        if not (got and got_ext):
             self.counters["intake_close_timeout"] += 1
-        self.intake_closed = got
+        self.intake_closed = got and got_ext
         self._halt.set()
         caller = threading.current_thread()
         fin = threading.Thread(target=self._finalize, args=(reason, deadline, caller), name="pdj-finalize",
@@ -528,6 +534,12 @@ class DecisionJournal:
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
+            if time.monotonic() > deadline:
+                # COMMIT itself returned late: withdraw the confirmation (best effort; a crash in between
+                # leaves a truthful end_kind because drained and confirmed were already established).
+                conn.execute("UPDATE runs SET end_kind=NULL, end_reason='late_commit' WHERE run_id=?",
+                             (self.run_id,))
+                self.counters["end_unconfirmed"] += 1
         except Exception:
             self.counters["end_write_error"] += 1
 
@@ -670,12 +682,19 @@ class DecisionJournal:
             if self._overflow:                        # keep FIFO once overflow started
                 self._overflow.append((table, row))
                 return True
-        elif table != "health":
-            # external producers: stopped check and insert under the producers' lock (no race with shutdown)
-            if self.stopped or not self.lock.acquire(timeout=LOCK_TIMEOUT_S):
+        else:
+            # External producers (executor research_close, watchdog health) use a separate intake lock that only
+            # shutdown also takes, never blocking: a collision while intake is open is a recorded loss.
+            closed_or_stopped = self.closed or (self.stopped and table != "health")
+            if closed_or_stopped:
+                return False
+            if not self.intake_lock.acquire(blocking=False):
+                if not self.closed:
+                    self.data_loss = True
+                    self.request_stop("intake_collision")
                 return False
             try:
-                if self.stopped:
+                if self.closed or (self.stopped and table != "health"):
                     return False
                 self.priority.put_nowait((table, row))
                 return True
@@ -684,7 +703,7 @@ class DecisionJournal:
                 self.request_stop("priority_overflow")
                 return False
             finally:
-                self.lock.release()
+                self.intake_lock.release()
         try:
             self.priority.put_nowait((table, row))
             return True
@@ -804,6 +823,10 @@ class DecisionJournal:
         return None
 
     @staticmethod
+    def _freeze_row(row: dict) -> dict:
+        return {k: bytes(v) if isinstance(v, (bytearray, memoryview)) else v for k, v in row.items()}
+
+    @staticmethod
     def _row_bytes(row: dict) -> Optional[int]:
         """Real stored bytes; None for a value type the journal does not write."""
         n = 0
@@ -832,9 +855,10 @@ class DecisionJournal:
                     if not self._overflow:
                         break
                     item = self._overflow.popleft()
-            item = (item[0], {k: bytes(v) if isinstance(v, (bytearray, memoryview)) else v
-                              for k, v in item[1].items()})   # measure and write the same immutable copy
-            b = self._row_bytes(item[1])
+            b = self._row_bytes(item[1])                 # buffer sizes via memoryview.nbytes, no copy yet
+            if b is not None and b <= WRITER_BYTES:
+                item = (item[0], self._freeze_row(item[1]))      # write the immutable copy ...
+                b = self._row_bytes(item[1])                      # ... and measure exactly that copy
             if b is None or b > WRITER_BYTES:
                 self.data_loss = True
                 self.counters["row_too_large"] += 1

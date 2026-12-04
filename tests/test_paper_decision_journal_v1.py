@@ -609,18 +609,80 @@ def test_overflow_keeps_fifo_across_three_events(tmp_path):
     assert [r[0] for r in rows(j, "SELECT trade_id FROM events ORDER BY id")] == ["t1", "t2", "t3"]
 
 
-def test_producer_cannot_append_after_intake_closed(tmp_path):
+class _PausingLock:
+    """Lock wrapper that pauses one producer thread between its unlocked check and the lock acquisition."""
+
+    def __init__(self, inner, producer_ident):
+        self.inner, self.producer, self.at_gate, self.go = inner, producer_ident, threading.Event(), threading.Event()
+
+    def acquire(self, blocking=True, timeout=-1):
+        if threading.get_ident() == self.producer():
+            self.at_gate.set()
+            self.go.wait(5)
+        return self.inner.acquire(blocking, timeout) if timeout != -1 else self.inner.acquire(blocking)
+
+    def release(self):
+        self.inner.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *a):
+        self.release()
+
+
+def test_producer_paused_before_lock_cannot_append_after_close(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    holder = {}
+    gate = _PausingLock(j.lock, lambda: holder.get("id"))
+    j.lock = gate
+
+    def producer():
+        holder["id"] = threading.get_ident()
+        j.put_event("ev", {"trade_id": "late"})   # passes the unlocked stopped check, then pauses
+
+    th = threading.Thread(target=producer)
+    th.start()
+    assert gate.at_gate.wait(5)
+    j.shutdown()                                   # closes intake while the producer is paused
+    gate.go.set()
+    th.join(5)
+    assert not j.events
+    assert rows(j, "SELECT end_kind FROM runs") == [("clean",)]
+
+
+def test_health_and_research_close_refused_after_close(tmp_path):
     clock = Clock()
     j = activate(tmp_path, clock)
     j.shutdown()
-    j.stopped = False  # simulate a producer that passed the unlocked check before the close
-    j.lock.acquire()
-    j.stopped = True
-    j.lock.release()
-    j.put_event("ev", {"trade_id": "x"})
-    j.ingest("A", 1.0, 1.1, 1, 1, True, "binance_ws")
-    assert not j.events and not j.stream
-    assert j.put_priority("research_close", {"trade_id": "r"}) is False
+    assert j.put_priority("health", {"run_id": j.run_id}) is False
+    assert pdj.put_research_close("r", {}, {}) is False
+
+
+def test_research_close_collision_is_loss_without_waiting(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    j.intake_lock.acquire()
+    try:
+        t0 = time.monotonic()
+        assert pdj.put_research_close("r", {}, {}) is False
+        assert time.monotonic() - t0 < 0.004
+    finally:
+        j.intake_lock.release()
+    assert j.data_loss and j.stopped_reason == "intake_collision"
+
+
+def test_oversized_buffer_rejected_before_copy(tmp_path, monkeypatch):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    j.put_priority("notes", {"run_id": j.run_id, "kind": "b", "payload": memoryview(bytearray(3 * 1024 * 1024))})
+    calls = []
+    real = pdj.DecisionJournal._freeze_row
+    monkeypatch.setattr(pdj.DecisionJournal, "_freeze_row", staticmethod(lambda r: (calls.append(1), real(r))[1]))
+    assert j.writer_step() == 0 and j.stopped_reason == "row_too_large"
+    assert not calls  # rejected from memoryview.nbytes, never copied
 
 
 def test_end_not_confirmed_when_db_locked_past_deadline(tmp_path):
