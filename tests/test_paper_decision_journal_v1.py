@@ -664,13 +664,19 @@ def test_health_and_research_close_refused_after_close(tmp_path):
 def test_research_close_collision_is_loss_without_waiting(tmp_path):
     clock = Clock()
     j = activate(tmp_path, clock)
-    j.intake_lock.acquire()
-    try:
-        t0 = time.monotonic()
-        assert pdj.put_research_close("r", {}, {}) is False
-        assert time.monotonic() - t0 < 0.004
-    finally:
-        j.intake_lock.release()
+    calls = []
+
+    class SpyLock:
+        def acquire(self, blocking=True, timeout=-1):
+            calls.append((blocking, timeout))
+            return False
+
+        def release(self):
+            raise AssertionError("not acquired")
+
+    j.intake_lock = SpyLock()
+    assert pdj.put_research_close("r", {}, {}) is False
+    assert calls == [(False, -1)]
     assert j.data_loss and j.stopped_reason == "intake_collision"
 
 
@@ -678,11 +684,12 @@ def test_oversized_buffer_rejected_before_copy(tmp_path, monkeypatch):
     clock = Clock()
     j = activate(tmp_path, clock)
     j.put_priority("notes", {"run_id": j.run_id, "kind": "b", "payload": memoryview(bytearray(3 * 1024 * 1024))})
-    calls = []
+    results = []
     real = pdj.DecisionJournal._freeze_row
-    monkeypatch.setattr(pdj.DecisionJournal, "_freeze_row", staticmethod(lambda r: (calls.append(1), real(r))[1]))
+    monkeypatch.setattr(pdj.DecisionJournal, "_freeze_row", staticmethod(lambda r: (results.append(real(r)),
+                                                                                     results[-1])[1]))
     assert j.writer_step() == 0 and j.stopped_reason == "row_too_large"
-    assert not calls  # rejected from memoryview.nbytes, never copied
+    assert results == [None]  # rejected from memoryview.nbytes, no copy was made
 
 
 def test_end_not_confirmed_when_db_locked_past_deadline(tmp_path):
@@ -719,3 +726,39 @@ def test_dangling_status_link_refused(tmp_path):
     except (OSError, NotImplementedError):
         pytest.skip("symlinks not permitted on this host")
     assert activate(tmp_path, clock).stopped_reason == "status_unreadable"
+
+
+# ── phase-1 review round 6 fixes ─────────────────────────────────────────────────────────────────────────
+def test_collision_settled_before_end_is_confirmed(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    in_put, go = threading.Event(), threading.Event()
+
+    class SlowLock:
+        def acquire(self, blocking=True, timeout=-1):
+            if threading.current_thread().name == "producer":
+                in_put.set()
+                go.wait(5)          # the producer is preempted after the failed acquire, before data_loss
+                return False
+            return True
+
+        def release(self):
+            pass
+
+    j.intake_lock = SlowLock()
+    th = threading.Thread(target=lambda: pdj.put_research_close("r", {}, {}), name="producer")
+    th.start()
+    assert in_put.wait(5)
+    threading.Timer(0.05, go.set).start()
+    j.shutdown(timeout_s=1.0)
+    th.join(5)
+    assert rows(j, "SELECT end_kind FROM runs") != [("clean",)]
+
+
+def test_exported_bytearray_cannot_grow_between_check_and_copy():
+    buf = bytearray(1)
+    row = {"payload": buf}
+    frozen = pdj.DecisionJournal._freeze_row(row)
+    assert frozen == {"payload": b"\x00"}
+    big = bytearray(3 * 1024 * 1024)
+    assert pdj.DecisionJournal._freeze_row({"payload": big}) is None

@@ -369,6 +369,7 @@ class DecisionJournal:
         self.intake_closed = False
         self.closed = False
         self.intake_lock = threading.Lock()
+        self._ext_inflight: list = []
         self.data_loss = False
         self.run_id: Optional[int] = None
         self.boot_id: Optional[str] = None
@@ -506,12 +507,14 @@ class DecisionJournal:
         if any(th.is_alive() and th is not caller for th in self._threads):
             self.counters["end_unconfirmed"] += 1
             return
+        while self._ext_inflight and time.monotonic() < deadline:
+            time.sleep(0.001)                      # settle external puts that started before the close
         while time.monotonic() < deadline:
             moved = self.worker_step()
             wrote = self.writer_step()
             if not moved and not wrote:
                 break
-        drained = self._drained()
+        drained = self._drained() and not self._ext_inflight
         if self.stopped_reason is not None:
             self._persist_stop()
         clean = (reason in ("shutdown", "period_end") and not _FAULT and not self.data_loss
@@ -685,25 +688,30 @@ class DecisionJournal:
         else:
             # External producers (executor research_close, watchdog health) use a separate intake lock that only
             # shutdown also takes, never blocking: a collision while intake is open is a recorded loss.
-            closed_or_stopped = self.closed or (self.stopped and table != "health")
-            if closed_or_stopped:
-                return False
-            if not self.intake_lock.acquire(blocking=False):
-                if not self.closed:
-                    self.data_loss = True
-                    self.request_stop("intake_collision")
-                return False
+            # Register the in-flight put BEFORE checking `closed`; the finalizer waits for this list to empty
+            # after setting `closed`, so every outcome (insert or recorded loss) is settled before end_kind.
+            self._ext_inflight.append(1)
             try:
                 if self.closed or (self.stopped and table != "health"):
                     return False
-                self.priority.put_nowait((table, row))
-                return True
-            except queue.Full:
-                self.data_loss = True
-                self.request_stop("priority_overflow")
-                return False
+                if not self.intake_lock.acquire(blocking=False):
+                    # the put began while intake was open, so a failed acquire is a loss even if close won
+                    self.data_loss = True
+                    self.request_stop("intake_collision")
+                    return False
+                try:
+                    if self.closed or (self.stopped and table != "health"):
+                        return False
+                    self.priority.put_nowait((table, row))
+                    return True
+                except queue.Full:
+                    self.data_loss = True
+                    self.request_stop("priority_overflow")
+                    return False
+                finally:
+                    self.intake_lock.release()
             finally:
-                self.intake_lock.release()
+                self._ext_inflight.pop()
         try:
             self.priority.put_nowait((table, row))
             return True
@@ -823,8 +831,25 @@ class DecisionJournal:
         return None
 
     @staticmethod
-    def _freeze_row(row: dict) -> dict:
-        return {k: bytes(v) if isinstance(v, (bytearray, memoryview)) else v for k, v in row.items()}
+    def _freeze_row(row: dict) -> Optional[dict]:
+        """Immutable copy of a row, or None when a buffer exceeds the batch limit.
+
+        Buffers are exported through memoryview first; an exported bytearray cannot be resized, so the size
+        checked is the size copied. No copy is made for an oversized buffer."""
+        views = {}
+        try:
+            total = 0
+            for k, v in row.items():
+                if isinstance(v, (bytearray, memoryview)):
+                    mv = memoryview(v)
+                    views[k] = mv
+                    total += mv.nbytes
+                    if total > WRITER_BYTES:
+                        return None
+            return {k: views[k].tobytes() if k in views else v for k, v in row.items()}
+        finally:
+            for mv in views.values():
+                mv.release()
 
     @staticmethod
     def _row_bytes(row: dict) -> Optional[int]:
@@ -855,10 +880,10 @@ class DecisionJournal:
                     if not self._overflow:
                         break
                     item = self._overflow.popleft()
-            b = self._row_bytes(item[1])                 # buffer sizes via memoryview.nbytes, no copy yet
-            if b is not None and b <= WRITER_BYTES:
-                item = (item[0], self._freeze_row(item[1]))      # write the immutable copy ...
-                b = self._row_bytes(item[1])                      # ... and measure exactly that copy
+            frozen = self._freeze_row(item[1])
+            b = None if frozen is None else self._row_bytes(frozen)
+            if frozen is not None:
+                item = (item[0], frozen)
             if b is None or b > WRITER_BYTES:
                 self.data_loss = True
                 self.counters["row_too_large"] += 1
