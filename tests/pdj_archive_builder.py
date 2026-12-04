@@ -36,6 +36,7 @@ def features(spread=1.0, side_sign=1, regime="BULL_TREND", source=SOURCE, **over
 def simple_params(threshold=0.5):
     """Hand-made model: score = sigmoid(spread_bps) -> spread > 0 excluded at threshold 0.5."""
     return {"T0": T0, "freeze": FREEZE, "test_start_mono": TEST_START, "t_end_mono": T_END,
+            "completed_wall": T0 + 21 * DAY_S + 3 * 3600,
             "model": {"cats": {"side": [], "learning_source": [], "regime": []}, "impute": {}, "indicators": [],
                       "mean": {"spread_bps": 0.0}, "sd": {"spread_bps": 1.0}, "dropped": [],
                       "columns": ["spread_bps"], "intercept": 0.0, "coef": [1.0], "threshold": threshold}}
@@ -115,11 +116,11 @@ def write_cache(path, trades, override=None):
     conn.close()
 
 
-def write_journal(path, trades, H=None, health_override=None, extra_health=None, t1=None):
+def write_journal(path, trades, H=None, health_override=None, extra_health=None, t1=None, start_mono=None):
     conn = sqlite3.connect(path)
     conn.executescript(SCHEMA)
     conn.execute("INSERT INTO runs(run_id, start_mono_ns, boot_id, pid, proc_nonce, end_kind) VALUES (1,?,?,?,?,?)",
-                 (FREEZE["mono_ns"] - DAY, BOOT, PID, NONCE, "clean"))
+                 (FREEZE["mono_ns"] - DAY if start_mono is None else start_mono, BOOT, PID, NONCE, "clean"))
     for t in trades:
         if t.closed:
             conn.execute("INSERT INTO research_close VALUES (?,?,?,?)",
@@ -163,10 +164,12 @@ def build(root, trades=None, open_ids=(), cache_override=None, drop_from_r2=(), 
     for i, t in enumerate(trades, 1):
         t.open_seq = i
     t1_train = None
+    start_mono = FREEZE["mono_ns"] - DAY
     if kind == "train":                       # TRAIN timeline: opens and the copy before freeze, same boot
         t1_train = FREEZE["mono_ns"] + int((T0 + 21 * DAY_S + 3600 + 60 - FREEZE["wall"]) * NS)
         for t in trades:
             t.open_mono = FREEZE["mono_ns"] + int((t.entry_ts - FREEZE["wall"]) * NS)
+        start_mono = min([t.open_mono for t in trades] + [t1_train]) - DAY   # process started before any open
     os.makedirs(os.path.join(root, "R1"))
     os.makedirs(os.path.join(root, "R2"))
     closed = [t for t in trades if t.tid not in open_ids]
@@ -182,8 +185,8 @@ def build(root, trades=None, open_ids=(), cache_override=None, drop_from_r2=(), 
     write_cache(os.path.join(root, "R1", "cache.sqlite"),
                 [t for t in closed if t.tid not in skip_cache] + list(extra_cache), cache_override)
     t1 = write_journal(os.path.join(root, "decision_journal.sqlite"), trades, H, health_override, extra_health,
-                       t1_train)
-    systemctl = {"MainPID": PID, "ExecMainStartTimestampMonotonic": (FREEZE["mono_ns"] - DAY) // 1000}
+                       t1_train, start_mono)
+    systemctl = {"MainPID": PID, "ExecMainStartTimestampMonotonic": start_mono // 1000}
     t_end_wall = T0 + 50 * DAY_S
     if kind == "final":
         meta = {"kind": "final", "reads": {

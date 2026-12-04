@@ -701,6 +701,7 @@ def fit(a: Archive, T0: float, freeze: dict, verified_labels: Optional[dict] = N
             by_run.setdefault(h["run_id"], set()).add((h["boot_id"], h["pid"], h["proc_nonce"]))
     t1, r1_boot = r1.get("t1_mono"), r1.get("boot_id")
     need(is_int(t1) and isinstance(r1_boot, str), "train_read_mono_missing")
+    need(r1_boot != freeze.get("boot_id") or t1 <= freeze["mono_ns"], "train_copy_after_freeze")
     xs, ys, excluded = [], [], {}
     for tid in sorted(a.r1.ids()):
         pos = position_of(tid, a) or {}
@@ -710,8 +711,8 @@ def fit(a: Archive, T0: float, freeze: dict, verified_labels: Optional[dict] = N
         ref = research.get("ref") if isinstance(research, dict) else None
         ident = (research.get("boot_id"), research.get("pid"), research.get("proc_nonce")) \
             if isinstance(research, dict) else None
-        if pos.get("rde_decision") != RDE or not isinstance(ref, dict) \
-                or ident not in by_run.get(ref.get("run_id"), set()):
+        if pos.get("rde_decision") != RDE or not isinstance(ref, dict) or not is_int(ref.get("run_id")) \
+                or ident not in by_run.get(ref["run_id"], set()):
             excluded[tid] = "origin_anomaly"
             continue
         status, s = snapshot_for(tid, research, a.journal)
@@ -729,6 +730,13 @@ def fit(a: Archive, T0: float, freeze: dict, verified_labels: Optional[dict] = N
     params = {"T0": T0, "freeze": freeze, "test_start_mono": test_start, "t_end_mono": t_end,
               "model": model.to_json(), "n_fit": len(xs), "excluded": excluded}
     params["model_sha256"] = hashlib.sha256(json.dumps(params["model"], sort_keys=True).encode()).hexdigest()
+    return params
+
+
+def seal_params(params: dict, completed_wall: float) -> dict:
+    """The completion time is part of the fingerprint; evaluate accepts only fits completed before the
+    deadline, so a fit published late (even after a crash before the post-write check) is never used."""
+    params = dict(params, completed_wall=completed_wall)
     params["params_sha256"] = params_fingerprint(params)
     return params
 
@@ -799,7 +807,7 @@ def bootstrap_mean_lower(day_docs: List[Tuple[Fraction, int, List[Fraction]]], i
 
 
 def params_fingerprint(params: dict) -> str:
-    core = {k: params[k] for k in ("T0", "freeze", "test_start_mono", "t_end_mono", "model")}
+    core = {k: params[k] for k in ("T0", "freeze", "test_start_mono", "t_end_mono", "model", "completed_wall")}
     return hashlib.sha256(json.dumps(core, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -810,6 +818,8 @@ def evaluate(a: Archive, params: dict, expected_params_sha256: str) -> dict:
          == params.get("model_sha256"), "model_sha256_mismatch")
     need(test_window(params["T0"], params["freeze"]) == (params["test_start_mono"], params["t_end_mono"]),
          "test_window_mismatch")
+    need(finite(params.get("completed_wall")) and params["completed_wall"] <= params["T0"] + 22 * DAY_S - 3600,
+         "fit_completed_after_deadline")
     w = Window.from_params(params)
     model = Model(**params["model"])
     run = check_p1_p3(a, w)
@@ -970,8 +980,11 @@ def main(argv=None) -> int:
                 verified = pdj_labels.check(os.path.join(args.archive, "decision_journal.sqlite"))
                 return fit(arc, args.T0, freeze, verified)
             result = run_safely(_fit)
-            if time.time() > deadline:                 # parameters must be complete before the deadline
+            done = time.time()
+            if done > deadline:                         # parameters must be complete before the deadline
                 result = {"verdict": INSUFFICIENT, "reason": "fit_deadline_missed_at_completion"}
+            elif "model" in result:
+                result = seal_params(result, done)
     else:
         with open(args.params, "r", encoding="utf-8") as fh:
             params = json.load(fh)
@@ -988,15 +1001,18 @@ def main(argv=None) -> int:
 
 
 def write_result(path: str, result: dict, replace: bool = False) -> None:
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix=".pdj_result.", dir=os.path.dirname(os.path.abspath(path)))  # exclusive
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(result, fh, sort_keys=True, indent=1)
         fh.flush()
         os.fsync(fh.fileno())
     if replace:
         os.replace(tmp, path)
-    else:
+        return
+    try:
         os.link(tmp, path)                             # fails if path appeared meanwhile: never overwrite
+    finally:
         os.remove(tmp)
 
 

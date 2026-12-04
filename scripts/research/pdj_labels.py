@@ -33,7 +33,8 @@ MODEL_SRC = "binance_ws"
 
 
 def ro_connect(path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect("file:" + os.path.abspath(path).replace("\\", "/") + "?mode=ro", uri=True)
+    from pathlib import Path
+    conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
     conn.execute("PRAGMA query_only=ON")
     return conn
 
@@ -94,24 +95,28 @@ def load_raw(conn, run_id: int, tid: str) -> Tuple[Optional[List[tuple]], str]:
                         "segment='raw0' ORDER BY part", (run_id, tid)).fetchall()
     comp = conn.execute("SELECT completed, expected_parts, raw_truncated FROM path_complete WHERE run_id=? AND "
                         "trade_id=?", (run_id, tid)).fetchone()
-    expected = None
-    if comp is not None and comp[1]:
-        exp = json.loads(comp[1])
-        expected = exp.get("raw0") if isinstance(exp, dict) else None
+    if comp is None:
+        return None, "path_incomplete"
+    try:
+        exp = json.loads(comp[1]) if comp[1] else None
+    except ValueError:
+        exp = None
+    if not isinstance(exp, list):
+        return None, "expected_parts_unreadable"
+    expected = {e.get("part"): e for e in exp if isinstance(e, dict) and e.get("segment") == "raw0"}
+    if len(rows) != len(expected):
+        return None, "part_count"
     ticks = []
     for i, (part, n, sha, data) in enumerate(rows):
-        if part != i:
-            return None, "part_gap"
+        e = expected.get(part)
+        if part != i or e is None or e.get("sha256") != sha or e.get("n") != n:
+            return None, "part_mismatch"
         raw = zlib.decompress(data)
         if hashlib.sha256(raw).hexdigest() != sha or len(raw) != n * RAW.size:
             return None, "part_corrupt"
         for k in range(n):
             seq, mono, bid, ask, code = RAW.unpack_from(raw, k * RAW.size)
             ticks.append((seq, mono, bid, ask, SRC.get(code, "unknown")))
-    if expected is not None and len(rows) != expected:
-        return None, "part_count"
-    if comp is None:
-        return None, "path_incomplete"
     return ticks, "truncated" if comp[2] else "ok"
 
 

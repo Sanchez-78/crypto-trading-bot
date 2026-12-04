@@ -512,3 +512,37 @@ def test_snapshot_attempt_seq_mismatch_is_conflict(tmp_path):
     a = ev.load_archive(root, "final")
     research, _ = ev.research_of(trades[6].tid, a)
     assert ev.snapshot_for(trades[6].tid, research, a.journal) == ("conflict", None)
+
+
+
+# ── round-4 regressions (Codex review 3a-1 round 3) ──────────────────────────────────────────────────────
+def test_train_copy_after_freeze_refused(tmp_path):
+    root, _trades = _train(tmp_path, n=10, labels=False)
+    _patch_meta(root, lambda m: m["reads"]["R1"].update(t1_mono=ab.FREEZE["mono_ns"] + 1))
+    with pytest.raises(ev.Insufficient, match="train_copy_after_freeze"):
+        ev.fit(ev.load_archive(root, "train"), ab.T0, ab.FREEZE)
+
+
+def test_non_int_ref_run_id_is_an_anomaly_not_a_crash(tmp_path):
+    root, trades = _train(tmp_path, n=401)
+    _sql(root, ("UPDATE research_close SET research=json_set(research, '$.ref.run_id', json('[1]')) "
+                "WHERE trade_id=?", (trades[0].tid,)))
+    params = ev.fit(ev.load_archive(root, "train"), ab.T0, ab.FREEZE)
+    assert params["excluded"] == {trades[0].tid: "origin_anomaly"}
+
+
+def test_late_completed_fit_is_refused_by_evaluate(tmp_path):
+    root = str(tmp_path / "a")
+    ab.build(root)
+    p = simple()
+    p["completed_wall"] = ab.T0 + 22 * ab.DAY_S - 1800                # after the deadline T0+22d-1h
+    assert evaluate(root, p)["reason"] == "fit_completed_after_deadline"
+
+
+def test_write_result_never_overwrites(tmp_path):
+    out = str(tmp_path / "params.json")
+    ev.write_result(out, {"a": 1})
+    with pytest.raises(FileExistsError):
+        ev.write_result(out, {"a": 2})
+    assert json.load(open(out)) == {"a": 1}
+    assert [f for f in os.listdir(tmp_path) if f.startswith(".pdj_result.")] == []      # no temp file left
