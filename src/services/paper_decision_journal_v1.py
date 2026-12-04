@@ -650,12 +650,13 @@ class DecisionJournal:
         os.makedirs(os.path.dirname(os.path.abspath(cfg.db_path)), exist_ok=True)
         conn = sqlite3.connect(cfg.db_path, isolation_level=None, check_same_thread=False, timeout=5.0)
         self._conn = conn
+        if not first_activation and schema_mismatch(conn):
+            raise _StartRefused("schema_mismatch")    # checked before any PRAGMA/DDL: an older file stays untouched
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA journal_size_limit=%d" % (64 * MIB))
         conn.execute("PRAGMA wal_autocheckpoint=1000")
-        conn.executescript(SCHEMA)
-        if schema_mismatch(conn):
-            raise _StartRefused("schema_mismatch")   # never migrate in place: older layouts stay untouched
+        if first_activation:
+            conn.executescript(SCHEMA)
         now_wall = cfg.wall_ns() / NS
         conn.execute("PRAGMA synchronous=FULL")
         conn.execute("BEGIN IMMEDIATE")

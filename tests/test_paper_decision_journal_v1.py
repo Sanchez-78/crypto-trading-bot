@@ -1287,14 +1287,18 @@ def test_older_schema_refused_without_migration(tmp_path):
                 "PRIMARY KEY(run_id, trade_id))")
     con.commit()
     con.close()
+    before = pdj.sqlite3.connect(str(db)).execute("SELECT type, name, sql FROM sqlite_master ORDER BY name").fetchall()
+    header_before = db.read_bytes()[:100]
     j = activate(tmp_path, clock)
     assert j.stopped_reason == "schema_mismatch"
-    cols = [r[1] for r in pdj.sqlite3.connect(str(db)).execute("PRAGMA table_info(path_complete)")]
-    assert "pending_overflow" not in cols
+    j._conn.close()
+    after = pdj.sqlite3.connect(str(db)).execute("SELECT type, name, sql FROM sqlite_master ORDER BY name").fetchall()
+    assert after == before                       # no table created or altered by the refused start
+    assert db.read_bytes()[:100] == header_before   # journal mode untouched as well
 
 
 def test_pending_overflow_only_on_early_removal(tmp_path, monkeypatch):
-    monkeypatch.setattr(pdj, "PENDING_MAX", 31)   # 30 s of 1 Hz ticks fit; normal expiry is not an overflow
+    monkeypatch.setattr(pdj, "PENDING_MAX", 30)   # the cap is reached exactly when the oldest tick expires
     clock = Clock()
     j = activate(tmp_path, clock)
     base = 10_000 * NS
