@@ -125,13 +125,18 @@ def _pdj_next_attempt():
     return None
 
 
-def _pdj_eval_scalars(ev):
-    """Evaluation values as scalars; the router's placeholder zeros of an unexecuted stage become None."""
-    out = {k: _pdj.scalar(getattr(ev, k, None)) for k in _PDJ_EVAL_KEYS}
-    if out["admitted"] is False and out["p0_segment_key"] == "" and out["expected_cost_bps"] == 0.0 \
-            and out["net_expected_edge_bps"] == 0.0:
-        out["expected_cost_bps"] = out["net_expected_edge_bps"] = None
-    return out
+def _pdj_eval_copy(r):
+    """Evaluation values copied as scalars now (A2: before / after revalidation, independent of object
+    identity); the router's placeholder zeros of an unexecuted stage become None. Never raises."""
+    try:
+        ev = r.evaluation
+        out = {k: _pdj.scalar(getattr(ev, k, None)) for k in _PDJ_EVAL_KEYS}
+        if out["admitted"] is False and out["p0_segment_key"] == "" and out["expected_cost_bps"] == 0.0 \
+                and out["net_expected_edge_bps"] == 0.0:
+            out["expected_cost_bps"] = out["net_expected_edge_bps"] = None
+        return out
+    except Exception:
+        return None
 
 
 def _pdj_quote(q):
@@ -140,25 +145,49 @@ def _pdj_quote(q):
     return {k: _pdj.scalar(getattr(q, k, None)) for k in ("bid", "ask", "received_at_s")}
 
 
-def _pdj_audit(seq, r0, r, coll, stage, outcome, reason, quote=None, result=None, anchor=None):
-    """One final record per returned candidate (A2); rejected ones also get a late audit boundary."""
+def _pdj_audit(seq, r0, pre, post, coll, stage, outcome, reason, quote=None):
+    """Final record of a returned candidate that did not open (A2) + optional late boundary. Never raises;
+    reason may be a zero-argument callable so that even reading it happens inside this wrapper."""
     if seq is None:
         return
     try:
-        sg = r0.signal
-        sid = getattr(sg, "signal_id", None)
-        rec ={"run_id": _PDJ_SEQ[0], "attempt_seq": seq, "symbol": r0.symbol, "strategy_id": r0.strategy_id,
+        if callable(reason):
+            reason = reason()
+        sid = getattr(r0.signal, "signal_id", None)
+        rec = {"run_id": _PDJ_SEQ[0], "attempt_seq": seq, "symbol": r0.symbol, "strategy_id": r0.strategy_id,
                "signal_id": _pdj.scalar(sid), "stage": stage, "outcome": outcome, "reason": _pdj.scalar(reason),
-               "quote_source": _pdj.scalar(r0.quote_source), "eval_pre": _pdj_eval_scalars(r0.evaluation),
-               "eval_post": _pdj_eval_scalars(r.evaluation) if r is not r0 else None,
+               "quote_source": _pdj.scalar(r0.quote_source), "eval_pre": pre, "eval_post": post,
                "learning": _pdj.take_learning(coll, sid), "entry_quote": _pdj_quote(quote)}
-        if result is not None:
-            rec.update(result)
-        if anchor is not None:
-            rec["anchor"] = anchor
-        elif stage != "open":                      # an open stage already placed its boundary mark
-            _pdj.boundary_late(r0.symbol, {"run_id": _PDJ_SEQ[0], "attempt_seq": seq, "signal_id": rec["signal_id"],
+        if stage != "open":                        # an open stage already placed its boundary mark
+            _pdj.boundary_late(r0.symbol, {"run_id": _PDJ_SEQ[0], "attempt_seq": seq,
+                                           "signal_id": rec["signal_id"],
                                            "side_sign": 1 if _normalize_side(r0.side) == "BUY" else -1})
+        _pdj.put_attempt(rec)
+    except Exception:
+        _pdj_fault()
+
+
+def _pdj_audit_open(seq, r0, pre, post, coll, att, result, anchor, quote):
+    """Attempt record of a candidate that reached open_paper_position (2a fields first: identity, executor
+    result, anchor). The audit enrichment is separate: its failure keeps the 2a record. Never raises."""
+    try:
+        rec = {"attempt_seq": att["attempt_seq"], "run_id": att["run_id"], "symbol": r0.symbol,
+               "strategy_id": r0.strategy_id, "decision_id": att["decision_id"],
+               "decision_namespace": att["decision_namespace"], "decision_trade_id": att["decision_trade_id"],
+               "status": result.get("status"), "reason": result.get("reason"),
+               "trade_id": result.get("trade_id"), "anchor": anchor}
+    except Exception:
+        _pdj_fault()
+        return
+    try:
+        sid = att.get("signal_id")
+        rec.update({"signal_id": _pdj.scalar(sid), "stage": "open",
+                    "outcome": "pass" if rec["status"] == "opened" else "reject",
+                    "quote_source": _pdj.scalar(r0.quote_source), "eval_pre": pre, "eval_post": post,
+                    "learning": _pdj.take_learning(coll, sid), "entry_quote": _pdj_quote(quote)})
+    except Exception:
+        rec["audit_incomplete"] = True
+    try:
         _pdj.put_attempt(rec)
     except Exception:
         _pdj_fault()
@@ -166,9 +195,12 @@ def _pdj_audit(seq, r0, r, coll, stage, outcome, reason, quote=None, result=None
 
 def _pdj_fail_kind(stage, exc):
     """Revalidation rejects by ValueError (A2: own reason); anything else is an error of that stage."""
-    if isinstance(exc, ValueError) and stage in ("neural", "probe"):
-        return "reject", str(exc)[:120]
-    return "error", type(exc).__name__
+    try:
+        if isinstance(exc, ValueError) and stage in ("neural", "probe"):
+            return "reject", str(exc)[:120]
+        return "error", type(exc).__name__
+    except Exception:
+        return "error", None
 
 # Distinct identifiers for this pipeline's positions in dashboards, segment
 # stats, and the audit trail. NEVER reuse "PAPER_STARVATION_DISCOVERY" --
@@ -406,6 +438,8 @@ def run_live_tick(
         for r in results:
             _pdj_seq = _pdj_next_attempt()
             _pdj_r0 = r
+            _pdj_pre = _pdj_eval_copy(r) if _pdj_seq is not None else None
+            _pdj_post = None
             log.info(
                 "[P0_8_PLUS_LIVE] %s %s %s regime=%s quote=%s admitted=%s code=%s net_edge=%.2fbps data_age_ms=%d",
                 r.symbol, r.strategy_id, r.side, r.regime, r.quote_source,
@@ -413,7 +447,8 @@ def run_live_tick(
                 r.evaluation.evaluated_at_ms - r.signal.market_data_event_time_ms,
             )
             if not r.evaluation.admitted:
-                _pdj_audit(_pdj_seq, _pdj_r0, r, _pdj_coll, "router", "reject", r.evaluation.decision_code)
+                _pdj_audit(_pdj_seq, _pdj_r0, _pdj_pre, None, _pdj_coll, "router", "reject",
+                           lambda: r.evaluation.decision_code)
                 continue
             if r.quote_source != "live":
                 # A synthetic candle-close spread is good enough for shadow
@@ -424,7 +459,7 @@ def run_live_tick(
                     "waiting for a real quote, not opening",
                     r.symbol, r.strategy_id,
                 )
-                _pdj_audit(_pdj_seq, _pdj_r0, r, _pdj_coll, "quote", "reject", "quote_synthetic")
+                _pdj_audit(_pdj_seq, _pdj_r0, _pdj_pre, None, _pdj_coll, "quote", "reject", "quote_synthetic")
                 continue
             # 2026-08-17 (trading-safety-agent review, _workspace/33): the
             # evaluated CandidateEvaluation only records that a live quote
@@ -438,7 +473,12 @@ def run_live_tick(
             # convention the shadow evaluator's synthetic fallback already
             # follows) so the price actually booked matches what the "live"
             # label promises.
-            live_quote = live_quote_cache_v1.get_last_quote(r.symbol, max_age_s=live_evaluator.QUOTE_MAX_AGE_S)
+            try:
+                live_quote = live_quote_cache_v1.get_last_quote(r.symbol, max_age_s=live_evaluator.QUOTE_MAX_AGE_S)
+            except Exception as _pdj_exc:      # final record, then the original exception exactly as before
+                _pdj_audit(_pdj_seq, _pdj_r0, _pdj_pre, None, _pdj_coll, "quote", "error",
+                           lambda: type(_pdj_exc).__name__)
+                raise
             if live_quote is None:
                 # Aged out between evaluate_symbol()'s check and here (race,
                 # expected to be rare given the calls are back-to-back) --
@@ -447,7 +487,7 @@ def run_live_tick(
                     "[P0_8_PLUS_LIVE_SKIP] %s %s live quote aged out between evaluation and open -- not opening",
                     r.symbol, r.strategy_id,
                 )
-                _pdj_audit(_pdj_seq, _pdj_r0, r, _pdj_coll, "quote", "reject", "quote_aged_out")
+                _pdj_audit(_pdj_seq, _pdj_r0, _pdj_pre, None, _pdj_coll, "quote", "reject", "quote_aged_out")
                 continue
             price = live_quote.ask if _normalize_side(r.side) == "BUY" else live_quote.bid
             _pdj_stage = "neural"
@@ -458,6 +498,7 @@ def run_live_tick(
                                quote=live_quote, now_ms=int(time.time() * 1000))
                 _pdj_stage = "probe"
                 r = _revalidate_paper_probe(r, live_quote, now_ms=int(time.time() * 1000))
+                _pdj_post = _pdj_eval_copy(r) if _pdj_seq is not None else None
                 _pdj_stage = "map"
                 signal_dict, extra = _map_to_legacy_signal(r, price)
                 _pdj_att = None
@@ -502,14 +543,8 @@ def run_live_tick(
                     extra=extra,
                 )
                 if _pdj_att is not None:
-                    _pdj_audit(_pdj_seq, _pdj_r0, r, _pdj_coll, "open",
-                               "pass" if result.get("status") == "opened" else "reject", None, quote=live_quote,
-                               result={"status": result.get("status"), "reason": result.get("reason"),
-                                       "trade_id": result.get("trade_id"),
-                                       "decision_id": _pdj_att["decision_id"],
-                                       "decision_namespace": _pdj_att["decision_namespace"],
-                                       "decision_trade_id": _pdj_att["decision_trade_id"]},
-                               anchor={"m0": _pdj_m0, "m1": _pdj_m1, "entry_wall": _entry_wall})
+                    _pdj_audit_open(_pdj_seq, _pdj_r0, _pdj_pre, _pdj_post, _pdj_coll, _pdj_att, result,
+                                    {"m0": _pdj_m0, "m1": _pdj_m1, "entry_wall": _entry_wall}, live_quote)
                 log.warning(
                     "[P0_8_PLUS_LIVE_OPEN] %s %s strategy=%s status=%s reason=%s",
                     r.symbol, r.side, r.strategy_id,
@@ -519,11 +554,9 @@ def run_live_tick(
                     opened.append(result)
             except Exception as exc:
                 if _pdj_seq is not None:
-                    try:
-                        _pdj_o, _pdj_why = _pdj_fail_kind(_pdj_stage, exc)
-                    except Exception:
-                        _pdj_o, _pdj_why = "error", None
-                    _pdj_audit(_pdj_seq, _pdj_r0, r, _pdj_coll, _pdj_stage, _pdj_o, _pdj_why, quote=live_quote)
+                    _pdj_o, _pdj_why = _pdj_fail_kind(_pdj_stage, exc)
+                    _pdj_audit(_pdj_seq, _pdj_r0, _pdj_pre, _pdj_post, _pdj_coll, _pdj_stage, _pdj_o, _pdj_why,
+                               quote=live_quote)
                 log.warning(
                     "[P0_8_PLUS_LIVE] open_paper_position failed for %s/%s: %r",
                     symbol, r.strategy_id, exc,

@@ -1325,3 +1325,15 @@ def test_late_boundary_is_optional_and_never_takes_open_room(tmp_path, monkeypat
     assert pdj.boundary("A", REF)["collecting"] is True                # open boundary still has room
     kinds = [it[-1].get("boundary_kind") for it in j.stream if it[1] == pdj.MARK]
     assert kinds == ["late", "late", None]
+
+
+def test_late_boundary_never_waits_for_the_lock(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    pdj._ENABLED = True
+    assert j.lock.acquire(timeout=1)
+    try:
+        assert pdj.boundary_late("A", {"attempt_seq": 1}) is None
+    finally:
+        j.lock.release()
+    assert j.counters["late_mark_skipped"] == 1 and not j.stopped and pdj._FAULT is False

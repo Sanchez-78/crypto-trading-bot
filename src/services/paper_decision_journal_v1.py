@@ -886,7 +886,11 @@ class DecisionJournal:
         cap = MARK_CAP if cap is None else cap
         if self.stopped:
             return self.cfg.mono_ns(), False
-        if not self.lock.acquire(timeout=LOCK_TIMEOUT_S):
+        if optional:
+            if not self.lock.acquire(blocking=False):   # an audit mark never waits and never faults
+                self.counters["late_mark_skipped"] += 1
+                return self.cfg.mono_ns(), False
+        elif not self.lock.acquire(timeout=LOCK_TIMEOUT_S):
             self._fault("lock_timeout")
             return self.cfg.mono_ns(), False
         try:

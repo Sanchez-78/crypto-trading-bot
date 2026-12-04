@@ -347,7 +347,22 @@ def _cand(sid, symbol="BTCUSDT", quote="live", ev=None):
                                  quote_source=quote, signal=sig, evaluation=ev or _ev())
 
 
-def scenario_pipeline_audit():
+class _BadTradeIdResult(dict):
+    def get(self, key, default=None):
+        if key == "trade_id":
+            raise RuntimeError("audit read")
+        return super().get(key, default)
+
+
+def scenario_pipeline_open_audit_fails():
+    return scenario_pipeline_audit(variant="bad_result")
+
+
+def scenario_pipeline_quote_raises():
+    return scenario_pipeline_audit(variant="quote_raises")
+
+
+def scenario_pipeline_audit(variant=None):
     """One final record per returned candidate: router / quote / quote / probe rejects and one open (A2)."""
     pdj = load("paper_decision_journal_v1")
     ex = load("paper_trade_executor")
@@ -359,15 +374,17 @@ def scenario_pipeline_audit():
 
     def fake_open(signal, price, ts, reason=None, extra=None):
         opens.append(signal.get("trade_id"))
-        return {"status": "opened", "trade_id": "T-" + str(signal.get("trade_id"))}
+        res = {"status": "opened", "trade_id": "T-" + str(signal.get("trade_id"))}
+        return _BadTradeIdResult(res) if variant == "bad_result" else res
     ex.open_paper_position = fake_open
     cands = [_cand("sig-r", ev=_ev(admitted=False, code="REJECT_COST", seg="", cost=0.0, net=0.0)),
              _cand("sig-s", quote="synthetic"), _cand("sig-a", symbol="XRPUSDT"), _cand("sig-x"), _cand("sig-p")]
 
     def fake_eval(symbol, cache=None):
         se._pdj_count("router_error")
-        ln._pdj_note("sig-p", "BUY", "allow", True)
-        ln._pdj_note("sig-x", "BUY", "allow", True)
+        import types
+        for sid in ("sig-p", "sig-x"):                   # what evaluate's own hook passes (signal, (action,), ...)
+            ln._pdj_note(types.SimpleNamespace(signal_id=sid), ("BUY",), "allow", types.SimpleNamespace(allowed=True))
         return cands
 
     def fake_probe(r, q, now_ms):
@@ -376,14 +393,30 @@ def scenario_pipeline_audit():
         return r
     pl.evaluate_symbol = fake_eval
     pl.live_quote_cache_v1.ensure_subscribed = lambda: None
-    pl.live_quote_cache_v1.get_last_quote = lambda sym, **k: None if sym == "XRPUSDT" else _Quote()
+    def quote(sym, **k):
+        if variant == "quote_raises" and sym == "XRPUSDT":
+            raise KeyError("quote cache")
+        return None if sym == "XRPUSDT" else _Quote()
+    pl.live_quote_cache_v1.get_last_quote = quote
     pl.ensure_registered = lambda syms: None
     pl._revalidate_paper_probe = fake_probe
     pl._map_to_legacy_signal = lambda r, price: ({"symbol": r.symbol, "trade_id": r.signal.signal_id},
                                                  {"paper_source": pl.PAPER_SOURCE, "strategy_id": r.strategy_id})
     j = pdj.activate(pdj.JournalConfig(), start_threads=False) if pdj.flag_enabled() else None
-    pl.run_live_tick(symbols=("BTCUSDT",))
-    out = {"opens": opens, "ctx_after": pdj.EVAL_CTX.get() is None}
+    import traceback
+    where = []
+    real_fault = pdj.hook_fault
+
+    def traced_fault():
+        where.append(traceback.format_exc(limit=3)[-600:])
+        real_fault()
+    pdj.hook_fault = traced_fault
+    out = {"fault_where": where}
+    try:
+        out["returned"] = len(pl.run_live_tick(symbols=("BTCUSDT",)))
+    except KeyError as exc:
+        out["raised"] = repr(exc)
+    out.update(opens=opens, ctx_after=pdj.EVAL_CTX.get() is None)
     se._pdj_count("router_error")                     # outside run_live_tick (shadow loop): no collector
     if j is not None:
         evs = list(j.events)
@@ -459,6 +492,23 @@ def scenario_learning_reason():
     out["after_fault"] = dataclasses.asdict(ln.evaluate(sig("s4", probe)))
     pdj.eval_reset(tok2)
     out["fault"] = pdj._FAULT
+
+    class Flaky(types.SimpleNamespace):
+        reads = 0
+
+        @property
+        def signal_id(self):
+            Flaky.reads += 1
+            if Flaky.reads > 1:
+                raise RuntimeError("second read")
+            return "s5"
+    f = Flaky(learning_source=probe, shadow_only=False, evidence_only=True, side="LONG", strategy_version="v",
+              exit_profile="trend", symbol="BTCUSDT", regime="BULL_TREND", generated_processing_time_ms=1)
+    pdj.note_learning = lambda *a: None
+    coll3, tok3 = pdj.eval_begin()
+    out["flaky"] = dataclasses.asdict(ln.evaluate(f))
+    pdj.eval_reset(tok3)
+    out["fault_after_flaky"] = pdj._FAULT
     return out
 
 
@@ -479,8 +529,14 @@ def scenario_stop_move():
            "entry_ts": 1_800_000_000.0, "timeout_s": 900, "regime": "BULL_TREND",
            "_dyn_exit_features_ts": 1_800_000_010.0, "_dyn_exit_trend_features": {"x": 1}, "_dyn_exit_atr_bps": 10.0}
     ex._POSITIONS["T-1"] = dict(pos)
+    real_mono = time.monotonic_ns
+    if os.environ.get("PDJ_TEST_MONO_FAILS") == "1":
+        def boom():
+            raise OSError("clock")
+        time.monotonic_ns = boom
     res = ex._evaluate_p0_8_plus_dynamic_exit("T-1", dict(pos), 100.4, 1_800_000_011.0)
-    out = {"res": res, "sl": ex._POSITIONS["T-1"]["sl"]}
+    time.monotonic_ns = real_mono
+    out = {"res": res, "sl": ex._POSITIONS["T-1"]["sl"], "fault": pdj._FAULT}
     if j is not None:
         out["moves"] = [p for (_m, k, p) in j.events if k == "stop_move"]
     return out

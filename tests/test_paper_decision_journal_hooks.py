@@ -15,8 +15,9 @@ RUNNER = os.path.join(HERE, "pdj_hook_scenarios.py")
 VOLATILE = {"max_seen_ts", "min_seen_ts", "created_at_mono", "decision_ts"}
 
 
-def run(tmp_path, scenario, flag):
+def run(tmp_path, scenario, flag, **extra_env):
     env = dict(os.environ)
+    env.update(extra_env)
     env["PAPER_DECISION_JOURNAL_ENABLED"] = "true" if flag else "false"
     env["PYTHONIOENCODING"] = "utf-8"
     proc = subprocess.run([sys.executable, RUNNER, scenario], cwd=str(tmp_path), env=env, capture_output=True,
@@ -183,7 +184,7 @@ def test_pipeline_flag_off_no_research(tmp_path):
 # ── phase 2b ───────────────────────────────────────────────────────────────────────────────────────────────
 def test_pipeline_audit_one_final_record_per_candidate(tmp_path):
     out = run(tmp_path, "pipeline_audit", True)
-    assert out["opens"] == ["sig-p"] and out["ctx_after"] and out["fault"] is False
+    assert out["opens"] == ["sig-p"] and out["ctx_after"] and out["fault"] is False, out["fault_where"]
     a = sorted(out["attempts"], key=lambda p: p["attempt_seq"])
     assert [(p["stage"], p["outcome"]) for p in a] == [
         ("router", "reject"), ("quote", "reject"), ("quote", "reject"), ("probe", "reject"), ("open", "pass")]
@@ -220,6 +221,7 @@ def test_learning_reason_recorded_and_return_unchanged(tmp_path, flag):
                               {"allowed": True, "action": "BUY", "probability": 0.7},
                               {"allowed": True, "action": "BUY", "probability": 0.7}]
     assert out["after_fault"] == {"allowed": True, "action": "BUY", "probability": 0.7}
+    assert out["flaky"] == {"allowed": True, "action": "BUY", "probability": 0.7}   # unchanged return
     if flag:
         assert out["learning"] == {
             "s1": {"action_before_budget": "BUY", "budget_reason": "symbol_cap", "allowed": False},
@@ -240,3 +242,23 @@ def test_stop_move_event_after_lock(tmp_path, flag):
         assert (m["trade_id"], m["old_sl"], m["new_sl"]) == ("T-1", 99.0, 99.5) and m["mono_ns"] > 0
     else:
         assert "moves" not in out
+
+
+def test_open_audit_failure_keeps_open_result(tmp_path):
+    out = run(tmp_path, "pipeline_open_audit_fails", True)
+    assert out["opens"] == ["sig-p"] and out["returned"] == 1 and out["fault"] is True
+    assert [(p["stage"], p["outcome"]) for p in out["attempts"]][:4] == [
+        ("router", "reject"), ("quote", "reject"), ("quote", "reject"), ("probe", "reject")]
+    assert all(p.get("stage") != "open" or p.get("outcome") != "error" for p in out["attempts"])
+
+
+def test_quote_lookup_exception_recorded_and_reraised(tmp_path):
+    out = run(tmp_path, "pipeline_quote_raises", True)
+    assert out["raised"] == "KeyError('quote cache')" and out["ctx_after"]
+    assert (out["attempts"][-1]["stage"], out["attempts"][-1]["outcome"], out["attempts"][-1]["reason"]) == (
+        "quote", "error", "KeyError")
+
+
+def test_stop_move_audit_failure_still_moves_stop(tmp_path):
+    out = run(tmp_path, "stop_move", True, PDJ_TEST_MONO_FAILS="1")
+    assert out["res"] is None and out["sl"] == 99.5 and out["fault"] is True and out["moves"] == []

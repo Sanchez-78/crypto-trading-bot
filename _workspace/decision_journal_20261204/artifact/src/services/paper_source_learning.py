@@ -28,15 +28,31 @@ except Exception:
     _pdj = None
 
 
-def _pdj_note(signal_id, action_before_budget, budget_reason, allowed) -> None:
-    if _pdj is not None:
-        try:
-            _pdj.note_learning(signal_id, action_before_budget, budget_reason, allowed)
-        except Exception:
-            try:
-                _pdj.hook_fault()
-            except Exception:
-                pass
+def _pdj_fault() -> None:
+    try:
+        _pdj.hook_fault()
+    except Exception:
+        pass
+
+
+def _pdj_action(decision):
+    """action before the budget check, read only while a run_live_tick collector is active; else None."""
+    try:
+        if _pdj is not None and _pdj.EVAL_CTX.get() is not None:
+            return (decision.action,)
+    except Exception:
+        _pdj_fault()
+    return None
+
+
+def _pdj_note(signal, action, budget_reason, decision) -> None:
+    """Right before evaluate's return: every audit read happens here, never on the trading path."""
+    if action is None:
+        return
+    try:
+        _pdj.note_learning(signal.signal_id, action[0], budget_reason, decision.allowed)
+    except Exception:
+        _pdj_fault()
 
 VERSION = "paper_source_learning_v1"
 TAG_PREFIX = VERSION + ":"
@@ -450,16 +466,16 @@ def evaluate(signal) -> LearningDecision:
     outcomes = read_outcomes(Path(cache.LOCAL_DB_PATH), context, as_of_ms=signal.generated_processing_time_ms)
     decision = decide(context, outcomes, decision_id=signal.signal_id,
                       as_of_ms=signal.generated_processing_time_ms, neural_metadata=neural)
-    action_before_budget = decision.action
-    budget_reason = "not_checked"
+    _pdj_abb = _pdj_action(decision)
+    _pdj_budget = "not_checked"
     if signal.learning_source in PROBE_SOURCES:
         if not probe_signal_valid(signal):
             raise ValueError("invalid_paper_probe_signal")
         from src.services.paper_learning_budget import current_reason
         reason = current_reason(signal.symbol, now_ms=signal.generated_processing_time_ms)
-        budget_reason = reason
+        _pdj_budget = reason
         if reason != "allow":
             logging.getLogger(__name__).info("[PAPER_LEARNING_BUDGET] symbol=%s reason=%s", signal.symbol, reason)
             decision = replace(decision, allowed=False, action="HOLD", probability=0.0)
-    _pdj_note(signal.signal_id, action_before_budget, budget_reason, decision.allowed)
+    _pdj_note(signal, _pdj_abb, _pdj_budget, decision)
     return decision

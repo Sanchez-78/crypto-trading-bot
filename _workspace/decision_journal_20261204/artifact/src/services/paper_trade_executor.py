@@ -2971,9 +2971,14 @@ def _evaluate_p0_8_plus_dynamic_exit(
             with _POSITION_LOCK:
                 if trade_id in _POSITIONS:
                     if _PDJ_ON:
-                        _pdj_mv = (_POSITIONS[trade_id].get("sl"), time.monotonic_ns(), time.time())
+                        try:
+                            _pdj_mv = (_POSITIONS[trade_id].get("sl"), time.monotonic_ns(), time.time())
+                        except Exception:
+                            _pdj_mv = False                # reported after the lock
                     _POSITIONS[trade_id]["sl"] = decision.new_stop_price
-            if _pdj_mv is not None:
+            if _pdj_mv is False:
+                _pdj_fault()
+            elif _pdj_mv is not None:
                 try:
                     _pdj.put_stop_move({"trade_id": trade_id, "mono_ns": _pdj_mv[1], "wall": _pdj_mv[2],
                                         "old_sl": _pdj.scalar(_pdj_mv[0]),
