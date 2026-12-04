@@ -67,8 +67,8 @@ def finite(v) -> bool:
 
 # ── archive (pdj_export layout) ──────────────────────────────────────────────────────────────────────────
 def ro_connect(path: str) -> sqlite3.Connection:
-    uri = "file:" + os.path.abspath(path).replace("\\", "/") + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    from pathlib import Path
+    conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)   # read-only from the open
     conn.execute("PRAGMA query_only=ON")
     return conn
 
@@ -168,15 +168,24 @@ class Archive:
     journal: Journal
 
 
-def load_archive(path: str, verify_manifest: bool = True) -> Archive:
+REQUIRED = {"train": ("meta.json", "R1/paper_open_positions.json", "R1/paper_open_positions.closes.sqlite",
+                      "R1/cache.sqlite", "decision_journal.sqlite"),
+            "final": ("meta.json", "R1/paper_open_positions.json", "R1/paper_open_positions.closes.sqlite",
+                      "R1/cache.sqlite", "R2/paper_open_positions.json", "R2/paper_open_positions.closes.sqlite",
+                      "decision_journal.sqlite")}
+
+
+def load_archive(path: str, kind: str, verify_manifest: bool = True) -> Archive:
+    """kind = 'train' or 'final'; every file read must be listed in the manifest with a matching hash."""
     if verify_manifest:
-        verify_archive_manifest(path)
+        verify_archive_manifest(path, REQUIRED[kind])
     with open(os.path.join(path, "meta.json"), "rb") as fh:
         meta = json.loads(fh.read().decode("utf-8"))
     r1 = Read(load_json_state(os.path.join(path, "R1", "paper_open_positions.json")),
               load_closes(os.path.join(path, "R1", "paper_open_positions.closes.sqlite")))
+    need(meta.get("kind") == kind, "archive_kind_not_" + kind)
     r2 = None
-    if os.path.isdir(os.path.join(path, "R2")):
+    if kind == "final":
         r2 = Read(load_json_state(os.path.join(path, "R2", "paper_open_positions.json")),
                   load_closes(os.path.join(path, "R2", "paper_open_positions.closes.sqlite")))
     return Archive(meta, r1, r2, load_cache(os.path.join(path, "R1", "cache.sqlite")),
@@ -191,15 +200,20 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def verify_archive_manifest(path: str) -> None:
-    """Every archived file listed in manifest.sha256 must match; unlisted files are not read as evidence."""
+def verify_archive_manifest(path: str, required) -> None:
+    """Every listed file must match and every file this evaluator reads must be listed."""
     man = os.path.join(path, "manifest.sha256")
     need(os.path.isfile(man), "archive_manifest_missing")
+    listed = {}
     with open(man, "r", encoding="utf-8") as fh:
         for line in fh:
             if line.strip():
                 digest, rel = line.rstrip("\n").split("  ", 1)
-                need(sha256_file(os.path.join(path, rel)) == digest, "archive_hash_mismatch:" + rel)
+                listed[rel] = digest
+    for rel in required:
+        need(rel in listed, "archive_file_not_in_manifest:" + rel)
+    for rel, digest in listed.items():
+        need(sha256_file(os.path.join(path, rel)) == digest, "archive_hash_mismatch:" + rel)
 
 
 # ── projection mapping (local_persistent_cache.save_closed_trade, design §B pnl_known) ──────────────────
@@ -292,6 +306,11 @@ def check_p1_p3(a: Archive, w: Window) -> dict:
     t1, r2_start = r1.get("t1_mono"), r2.get("start_mono")
     need(is_int(t1) and is_int(r2_start), "read_times_missing")
     need(t1 >= w.t_end_mono + 2 * HOUR_NS, "t1_before_T_end_plus_2h")
+    t_end_wall = w.T0 + 50 * DAY_S
+    win_lo, win_hi = t_end_wall + 2 * 3600 + 5 * 60, t_end_wall + 2 * 3600 + 35 * 60
+    need(finite(r1.get("start_wall")) and finite(r2.get("end_wall")), "read_walls_missing")
+    need(win_lo <= r1["start_wall"] <= r2["end_wall"] <= win_hi, "final_export_outside_window")
+    need(is_int(r1.get("end_mono")) and r2_start >= r1["end_mono"] + 3 * MIN_NS, "R2_less_than_3_min_after_R1")
     boot = w.freeze["boot_id"]
     need(r1.get("boot_id") == boot and r2.get("boot_id") == boot, "P1_read_boot")
     s1, s2 = r1.get("systemctl") or {}, r2.get("systemctl") or {}
@@ -305,8 +324,8 @@ def check_p1_p3(a: Archive, w: Window) -> dict:
     nonces = {h["proc_nonce"] for h in rows}
     need(len(nonces) == 1 and None not in nonces, "P1_health_proc_nonce")
     threads = {h["last_pipeline_tick_thread"] for h in rows if h["last_pipeline_tick_mono"] is not None}
-    need(len(threads) <= 1, "P3_pipeline_thread_changed")
-    need(all((h["foreign_json_writes"] or 0) == 0 for h in rows), "P4_foreign_json_writes")
+    need(len(threads) == 1 and all(is_int(t) for t in threads), "P3_pipeline_thread_not_documented")
+    need(all(h["foreign_json_writes"] == 0 for h in rows), "P4_foreign_json_writes")
     confirming = [h for h in rows if is_int(h["last_pipeline_tick_mono"])
                   and t1 < h["last_pipeline_tick_mono"] < r2_start]
     need(bool(confirming), "P3_no_confirming_health")
@@ -321,27 +340,34 @@ def is_main(research: Optional[dict], run: dict) -> bool:
             and research.get("pid") == run["pid"] and research.get("proc_nonce") == run["proc_nonce"])
 
 
+def copies_research(a: Archive):
+    """(trade_id, research, research_close) per copy, before deduplication; research_close only for IDs that
+    the authoritative union (JSON or close journal of R1/R2) contains."""
+    union = all_ids(a)
+    for rd in (a.r1, a.r2):
+        if rd is None:
+            continue
+        for tid, pos in rd.json_pos.items():
+            yield tid, pos.get("research"), None
+    for tid, (research, rc) in a.journal.research_close.items():
+        if tid in union:
+            yield tid, research, rc
+
+
 def check_p4_series(a: Archive, run: dict) -> Dict[str, int]:
     """Every open_seq 1..H has exactly one trade_id and every main-run trade_id one open_seq, in all copies."""
     seq_of: Dict[str, set] = {}
     tid_of: Dict[int, set] = {}
-
-    def note(tid, research):
+    for tid, research, _rc in copies_research(a):
         if not is_main(research, run):
-            return
+            continue
         om = research.get("open_mono_ns")
         if not (is_int(om) and om >= run["start_ns"]):
-            return
+            continue
         s = research.get("open_seq")
         need(is_int(s) and s >= 1, "P4_open_seq_invalid")
         seq_of.setdefault(tid, set()).add(s)
         tid_of.setdefault(s, set()).add(tid)
-
-    for rd in (a.r1, a.r2):
-        for tid, pos in rd.json_pos.items():
-            note(tid, pos.get("research"))
-    for tid, (research, _rc) in a.journal.research_close.items():
-        note(tid, research)
     need(all(len(v) == 1 for v in seq_of.values()), "P4_trade_id_with_two_open_seq")
     for s in range(1, run["H"] + 1):
         need(len(tid_of.get(s, ())) == 1, "P4_open_seq_gap_or_duplicate:%d" % s)
@@ -350,10 +376,9 @@ def check_p4_series(a: Archive, run: dict) -> Dict[str, int]:
 
 
 def check_p4_owner(a: Archive, w: Window, run: dict) -> None:
-    """Positions or closes in [freeze, R2] of this boot carry the main PID (open and close side)."""
+    """Every copy (before dedup): opens or closes in [freeze, R2] of this boot carry the main PID."""
     lo, hi = w.freeze["mono_ns"], run["r2_start"]
-    for tid in all_ids(a):
-        research, rc = research_of(tid, a)
+    for _tid, research, rc in copies_research(a):
         if isinstance(research, dict) and research.get("boot_id") == run["boot_id"] \
                 and is_int(research.get("open_mono_ns")) and lo <= research["open_mono_ns"] <= hi:
             need(research.get("pid") == run["pid"], "P4_foreign_open_pid")
@@ -456,7 +481,8 @@ def journal_only(a: Archive, w: Window, run: dict, known: set) -> List[str]:
             continue
         if a.journal.runs.get(run_id, {}).get("boot_id") != run["boot_id"]:
             continue
-        anchors = [ap.get("anchor", {}).get("m0") for _r, ap in a.journal.attempts_opened.get(tid, [])]
+        anchors = [ap.get("anchor", {}).get("m0") for r, ap in a.journal.attempts_opened.get(tid, [])
+                   if r == run_id]
         if any(is_int(m0) and w.test_start_mono <= m0 < w.t_end_mono for m0 in anchors):
             out.append(tid)
     return sorted(out)
@@ -464,51 +490,56 @@ def journal_only(a: Archive, w: Window, run: dict, known: set) -> List[str]:
 
 # ── unavailability (one rule, §B) ────────────────────────────────────────────────────────────────────────
 def unavailable_ns(health: List[dict], lo: int, hi: int, boot: str) -> int:
-    """Time in [lo, hi) without collecting health coverage (§B one rule): a segment between consecutive
-    health rows is unavailable when the gap exceeds 5 min or the earlier row is stopped/fault; the edges
-    count the same way against the last row before lo and against hi."""
-    rows = [h for h in health if h["boot_id"] == boot and is_int(h["mono_ns"])]
-
-    def bad(prev, nxt_mono):
-        return prev is None or nxt_mono - prev["mono_ns"] > 5 * MIN_NS or bool(prev["stopped"])             or bool(prev["fault"])
-
-    prev = None
-    for h in rows:
-        if h["mono_ns"] < lo:
-            prev = h
-    total, seg_lo = 0, lo
-    for h in rows:
-        if not lo <= h["mono_ns"] < hi:
-            continue
-        if bad(prev, h["mono_ns"]):
-            total += h["mono_ns"] - seg_lo
-        prev, seg_lo = h, h["mono_ns"]
-    if bad(prev, hi):
-        total += hi - seg_lo
-    return total
+    """Length of [lo, hi) ∩ unavailability intervals (§B one rule). Intervals come first from all health rows
+    of the boot: before the first row; a whole gap > 5 min between rows; from a stopped/fault row to the next
+    row; after the last row (beyond 5 min, or at once if it is stopped/fault). Then they are intersected."""
+    rows = sorted((h for h in health if h["boot_id"] == boot and is_int(h["mono_ns"])), key=lambda h: h["mono_ns"])
+    if not rows:
+        return hi - lo
+    inf = float("inf")
+    segs = [(-inf, rows[0]["mono_ns"])]
+    for prev, nxt in zip(rows, rows[1:]):
+        if nxt["mono_ns"] - prev["mono_ns"] > 5 * MIN_NS or prev["stopped"] or prev["fault"]:
+            segs.append((prev["mono_ns"], nxt["mono_ns"]))
+    last = rows[-1]
+    segs.append((last["mono_ns"] if (last["stopped"] or last["fault"]) else last["mono_ns"] + 5 * MIN_NS, inf))
+    total = 0
+    for a_, b_ in segs:
+        x, y = max(a_, lo), min(b_, hi)
+        if y > x:
+            total += int(y - x)
+    return min(total, hi - lo)
 
 
 # ── features and model ───────────────────────────────────────────────────────────────────────────────────
-def snapshot_for(tid: str, research: dict, j: Journal) -> Optional[dict]:
-    """Frozen boundary snapshot joined to trade_id through the opened attempt (A2/§B class 1)."""
+def snapshot_for(tid: str, research: dict, j: Journal) -> Tuple[str, Optional[dict]]:
+    """('ok', snapshot) when the frozen open boundary is linked to trade_id through the opened attempt;
+    ('absent', None) when neither a snapshot for ref nor an opened attempt for trade_id exists;
+    ('conflict', None) for any partial or inconsistent link (-> disputed, never stopped_before)."""
     ref = research.get("ref") if isinstance(research, dict) else None
+    attempts = j.attempts_opened.get(tid, [])
     if not isinstance(ref, dict) or not is_int(ref.get("run_id")) or not is_int(ref.get("attempt_seq")):
-        return None
-    if not any(run_id == ref["run_id"] and p.get("attempt_seq") == ref["attempt_seq"]
-               for run_id, p in j.attempts_opened.get(tid, [])):
-        return None
+        return ("absent", None) if not attempts else ("conflict", None)
     s = j.snapshots.get((ref["run_id"], "%d:%d" % (ref["run_id"], ref["attempt_seq"])))
-    if s is None or s.get("boundary_kind") not in (None, "open"):
-        return None
-    if s.get("boundary_mono_ns") != ref.get("boundary_mono_ns"):
-        return None
-    return s
+    linked = [p for run_id, p in attempts if run_id == ref["run_id"] and p.get("attempt_seq") == ref["attempt_seq"]]
+    if s is None and not attempts:
+        return "absent", None
+    if s is None or len(linked) != 1 or len(attempts) != 1:
+        return "conflict", None
+    if s.get("boundary_kind") not in (None, "open") or s.get("boundary_mono_ns") != ref.get("boundary_mono_ns"):
+        return "conflict", None
+    return "ok", s
 
 
 def raw_features(s: dict) -> Optional[dict]:
-    """Model inputs of a scoreable snapshot, else None (§B Dostupnost; natural NULL only where imputable)."""
+    """Model inputs of a scoreable snapshot, else None (§B Dostupnost). The boundary quote is only ever a
+    binance_ws tick (compute_boundary_features); its presence is required. Every value must agree with its
+    null_kind; natural NULL is allowed only where imputable; categories must be documented values."""
     f = s.get("features")
-    if s.get("scoreable") != 1 or not isinstance(f, dict) or not isinstance(f.get("quote"), dict):
+    if s.get("scoreable") != 1 or not isinstance(f, dict):
+        return None
+    q = f.get("quote")
+    if not isinstance(q, dict) or not all(finite(q.get(k)) for k in ("bid", "ask")):
         return None
     out = {}
     for col in CONT:
@@ -521,20 +552,25 @@ def raw_features(s: dict) -> Optional[dict]:
                 return None
             out[col] = None
         else:
-            if not finite(v):
+            if kind != "none" or not finite(v):
                 return None
             out[col] = float(v)
     side = {1: "BUY", -1: "SELL"}.get(f.get("side_sign"))
-    if side is None:
+    regime = f.get("regime")
+    if side is None or f.get("learning_source") not in SOURCES or not (isinstance(regime, str) and regime):
         return None
-    out["side"], out["learning_source"], out["regime"] = side, f.get("learning_source"), f.get("regime")
+    out["side"], out["learning_source"], out["regime"] = side, f.get("learning_source"), regime
     return out
 
 
-def label_of(tid: str, research: dict, j: Journal) -> Optional[int]:
+def label_of(tid: str, research: dict, j: Journal, verified: Optional[dict] = None) -> Optional[int]:
+    """Stored label, or the offline-checked one (pdj_labels.check) when given: unknown stays unknown."""
     ref = research.get("ref") if isinstance(research, dict) else None
     if not isinstance(ref, dict):
         return None
+    if verified is not None:
+        v = verified.get((ref.get("run_id"), tid))
+        return v["label"] if v is not None and v["label"] in (0, 1) else None
     lab = j.labels.get((ref.get("run_id"), tid))
     if lab is None or lab.get("label_unknown") or lab.get("label") not in (0, 1):
         return None
@@ -642,21 +678,28 @@ def fit_model(xs: List[dict], ys: List[int]) -> Model:
     return model
 
 
-def fit(a: Archive, T0: float, freeze: dict) -> dict:
-    """TRAIN fit (§B): population by entry_ts in TRAIN, scoreable and label_known; anomalies excluded."""
+def fit(a: Archive, T0: float, freeze: dict, verified_labels: Optional[dict] = None) -> dict:
+    """TRAIN fit (§B): a TRAIN archive from its window; population by entry_ts in TRAIN, scoreable and
+    label_known; origin anomalies (no research, other rde, identity not a journal-documented run) excluded."""
     lo, hi = T0, T0 + 21 * DAY_S
+    r1 = a.meta.get("reads", {}).get("R1", {})
+    need(finite(r1.get("start_wall")) and finite(r1.get("end_wall")), "read_walls_missing")
+    need(T0 + 21 * DAY_S + 3600 <= r1["start_wall"] <= r1["end_wall"] <= T0 + 21 * DAY_S + 5400,
+         "train_snapshot_outside_window")
+    runs = {(h["boot_id"], h["pid"], h["proc_nonce"]) for h in a.journal.health if h["proc_nonce"]}
     xs, ys, excluded = [], [], {}
     for tid in sorted(a.r1.ids()):
         pos = position_of(tid, a) or {}
         if pos.get("learning_source") not in SOURCES or not (finite(pos.get("entry_ts")) and lo <= pos["entry_ts"] < hi):
             continue
         research, _rc = research_of(tid, a)
-        if pos.get("rde_decision") != RDE or not isinstance(research, dict):
+        if pos.get("rde_decision") != RDE or not isinstance(research, dict) or \
+                (research.get("boot_id"), research.get("pid"), research.get("proc_nonce")) not in runs:
             excluded[tid] = "origin_anomaly"
             continue
-        s = snapshot_for(tid, research, a.journal)
-        x = raw_features(s) if s is not None else None
-        y = label_of(tid, research, a.journal)
+        status, s = snapshot_for(tid, research, a.journal)
+        x = raw_features(s) if status == "ok" else None
+        y = label_of(tid, research, a.journal, verified_labels)
         if x is None or y is None:
             continue
         xs.append(x)
@@ -666,6 +709,7 @@ def fit(a: Archive, T0: float, freeze: dict) -> dict:
     params = {"T0": T0, "freeze": freeze, "test_start_mono": test_start, "t_end_mono": t_end,
               "model": model.to_json(), "n_fit": len(xs), "excluded": excluded}
     params["model_sha256"] = hashlib.sha256(json.dumps(params["model"], sort_keys=True).encode()).hexdigest()
+    params["params_sha256"] = params_fingerprint(params)
     return params
 
 
@@ -683,13 +727,13 @@ def classify_keep(tid: str, research: dict, w: Window, run: dict, a: Archive, mo
                   and a.journal.runs.get(ref["run_id"], {}).get("boot_id") == run["boot_id"]
                   and w.test_start_mono <= ref["boundary_mono_ns"] <= om < w.t_end_mono)
     if documented:
-        s = snapshot_for(tid, research, a.journal)
-        if s is not None:
+        status, s = snapshot_for(tid, research, a.journal)
+        if status == "ok":
             x = raw_features(s)
             if x is None:
                 return "frozen", True
             return "frozen", model.score(x, counters) <= model.threshold
-        if ref.get("collecting") is False:
+        if status == "absent" and ref.get("collecting") is False:
             return "stopped_before", True
     return "disputed", net <= 0
 
@@ -734,7 +778,18 @@ def bootstrap_mean_lower(day_docs: List[Tuple[Fraction, int, List[Fraction]]], i
     return ordered[math.ceil(Fraction(25, 1000) * len(ordered)) - 1], Fraction(zero, len(ms))
 
 
-def evaluate(a: Archive, params: dict) -> dict:
+def params_fingerprint(params: dict) -> str:
+    core = {k: params[k] for k in ("T0", "freeze", "test_start_mono", "t_end_mono", "model")}
+    return hashlib.sha256(json.dumps(core, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def evaluate(a: Archive, params: dict, expected_params_sha256: str) -> dict:
+    """expected_params_sha256 = the fingerprint stored in _workspace after the fit and before TEST."""
+    need(params_fingerprint(params) == expected_params_sha256, "params_fingerprint_mismatch")
+    need(hashlib.sha256(json.dumps(params["model"], sort_keys=True).encode()).hexdigest()
+         == params.get("model_sha256"), "model_sha256_mismatch")
+    need(test_window(params["T0"], params["freeze"]) == (params["test_start_mono"], params["t_end_mono"]),
+         "test_window_mismatch")
     w = Window.from_params(params)
     model = Model(**params["model"])
     run = check_p1_p3(a, w)
@@ -750,6 +805,8 @@ def evaluate(a: Archive, params: dict) -> dict:
 
     rows, nop = {}, {}
     for tid in members:
+        if close_row(tid, a) is not None:
+            need(is_main(research_of(tid, a)[1], run), "member_close_without_main_research_close:" + tid)
         row = reconcile(tid, a, run)
         if row is None:
             nop[tid] = no_projection_kind(tid, a)
@@ -762,6 +819,7 @@ def evaluate(a: Archive, params: dict) -> dict:
     need(Fraction(len(nop), total) <= Fraction(2, 100), "no_projection_over_2_percent")
 
     counters: dict = {}
+    day_classes = [{"frozen": 0, "stopped_before": 0, "disputed": 0} for _ in range(TEST_DAYS)]
     days = [[Fraction(0), Fraction(0), 0] for _ in range(TEST_DAYS)]
     docs = [[Fraction(0), 0, []] for _ in range(TEST_DAYS)]
     classes = {"frozen": 0, "stopped_before": 0, "disputed": 0}
@@ -792,12 +850,14 @@ def evaluate(a: Archive, params: dict) -> dict:
             doc_kept += 1
         else:
             doc_excl += 1
-        s = snapshot_for(tid, research, a.journal)
-        scoreable_n += s is not None and raw_features(s) is not None
+        status, s = snapshot_for(tid, research, a.journal)
+        scoreable_n += status == "ok" and raw_features(s) is not None
+        day_classes[d][cls] += 1
 
     n_known = len(rows)
-    days_with_trades = sum(1 for d in days if d[2] > 0)
-    need(n_known >= 1000, "minimum_pnl_known_1000")
+    n_documented = n_known - classes["disputed"]
+    days_with_trades = sum(1 for dc in day_classes if dc["frozen"] + dc["stopped_before"] > 0)
+    need(n_documented >= 1000, "minimum_pnl_known_1000")
     need(doc_kept >= 200, "minimum_documented_kept_200")
     need(doc_excl >= 100, "minimum_documented_excluded_100")
     need(days_with_trades >= 20, "minimum_days_with_trades_20")
@@ -833,8 +893,26 @@ def evaluate(a: Archive, params: dict) -> dict:
         "daily": [{"day": i, "n": d[2], "all": str(d[1]), "kept": str(d[0])} for i, d in enumerate(days)],
         "scoreable_share": str(Fraction(scoreable_n, n_known)), "unavailable_ns": unavail,
         "block_bootstrap_lower": str(nearest_rank(block_reps, Fraction(25, 1000))) if block_reps else None,
-        "counters": counters,
+        "counters": counters, "daily_classes": day_classes,
+        "stage_counts": stage_counts(a, members), "in_json_r1": sum(1 for t in members if t in a.r1.json_pos),
+        "utc_mono_mismatch": utc_mono_mismatch(a, w, members),
     }
+
+
+def stage_counts(a: Archive, members: List[str]) -> dict:
+    out: dict = {}
+    for tid in members:
+        cr = close_row(tid, a)
+        k = cr["stage"] if cr is not None else "no_close_row"
+        out[k] = out.get(k, 0) + 1
+    return out
+
+
+def utc_mono_mismatch(a: Archive, w: Window, members: List[str]) -> int:
+    """Members whose entry_ts falls outside TEST by UTC although monotonic time put them in (reported only)."""
+    lo, hi = w.test_wall
+    return sum(1 for tid in members if not (finite((position_of(tid, a) or {}).get("entry_ts"))
+                                            and lo <= position_of(tid, a)["entry_ts"] < hi))
 
 
 def run_safely(fn, *args) -> dict:
@@ -854,6 +932,7 @@ def main(argv=None) -> int:
     e = sub.add_parser("evaluate")
     e.add_argument("--archive", required=True)
     e.add_argument("--params", required=True)
+    e.add_argument("--params-sha256", required=True, help="fingerprint stored in _workspace before TEST")
     e.add_argument("--out", required=True)
     args = ap.parse_args(argv)
     if args.cmd == "fit":
@@ -861,14 +940,22 @@ def main(argv=None) -> int:
         with open("/proc/sys/kernel/random/boot_id", "r", encoding="ascii") as fh:
             boot = fh.read().strip()
         freeze = {"boot_id": boot, "mono_ns": time.monotonic_ns(), "wall": time.time()}
-        if freeze["wall"] > args.T0 + 22 * DAY_S - 3600:
+        deadline = args.T0 + 22 * DAY_S - 3600
+        if freeze["wall"] > deadline:
             result = {"verdict": INSUFFICIENT, "reason": "fit_deadline_missed"}
         else:
-            result = run_safely(lambda: fit(load_archive(args.archive), args.T0, freeze))
+            def _fit():
+                import pdj_labels
+                arc = load_archive(args.archive, "train")         # manifest verified before any other read
+                verified = pdj_labels.check(os.path.join(args.archive, "decision_journal.sqlite"))
+                return fit(arc, args.T0, freeze, verified)
+            result = run_safely(_fit)
+            if time.time() > deadline:                 # parameters must be complete before the deadline
+                result = {"verdict": INSUFFICIENT, "reason": "fit_deadline_missed_at_completion"}
     else:
         with open(args.params, "r", encoding="utf-8") as fh:
             params = json.load(fh)
-        result = run_safely(lambda: evaluate(load_archive(args.archive), params))
+        result = run_safely(lambda: evaluate(load_archive(args.archive, "final"), params, args.params_sha256))
     if os.path.exists(args.out):
         print("refusing to overwrite " + args.out, file=sys.stderr)
         return 2

@@ -13,8 +13,20 @@ import pdj_evaluate as ev  # noqa: E402
 import pdj_archive_builder as ab  # noqa: E402
 
 
-def evaluate(root, params=None):
-    return ev.run_safely(lambda: ev.evaluate(ev.load_archive(str(root)), params or ab.simple_params()))
+def fp(params):
+    return ev.params_fingerprint(params)
+
+
+def simple():
+    p = ab.simple_params()
+    p["model_sha256"] = __import__("hashlib").sha256(json.dumps(p["model"], sort_keys=True).encode()).hexdigest()
+    return p
+
+
+def evaluate(root, params=None, fingerprint=None):
+    params = params or simple()
+    return ev.run_safely(lambda: ev.evaluate(ev.load_archive(str(root), "final"), params,
+                                             fingerprint or fp(params)))
 
 
 def test_happy_path_exact_delta_and_classes(tmp_path):
@@ -98,7 +110,7 @@ def test_two_percent_rule(tmp_path):
 
 
 def test_disputed_adverse_assignment(tmp_path):
-    trades = ab.default_trades(disputed_every=10)
+    trades = ab.default_trades(n=1200, disputed_every=10)       # 1080 documented >= 1000
     ab.build(str(tmp_path / "a"), trades=trades)
     out = evaluate(tmp_path / "a")
     disputed = [t for t in trades if t.kind == "disputed"]
@@ -123,7 +135,7 @@ def test_stopped_before_keeps(tmp_path):
 def test_boundary_before_test_start_is_disputed(tmp_path):
     trades = ab.default_trades()
     ab.build(str(tmp_path / "a"), trades=trades)
-    a = ev.load_archive(str(tmp_path / "a"))
+    a = ev.load_archive(str(tmp_path / "a"), "final")
     t = trades[0]
     research, _ = ev.research_of(t.tid, a)
     research = dict(research, ref=dict(research["ref"], boundary_mono_ns=ab.TEST_START - 1))
@@ -148,7 +160,7 @@ def test_unavailable_ns_rules():
     rows3 = [dict(r, stopped=1) if r["mono_ns"] == 8 * m else r for r in rows]
     assert ev.unavailable_ns(rows3, 0, 60 * m, "b") == 4 * m
     assert ev.unavailable_ns([], 0, 60 * m, "b") == 60 * m
-    assert ev.unavailable_ns(rows, 0, 70 * m, "b") == 10 * m                 # tail after the last row
+    assert ev.unavailable_ns(rows, 0, 70 * m, "b") == 5 * m                  # tail: 5 min grace after the last row
 
 
 def test_mean_lower_r10_counterexample():
@@ -197,7 +209,7 @@ def test_fit_on_train_archive(tmp_path):
         t.spread = rnd.gauss(0, 1)
         trades.append(t)
     root = str(tmp_path / "train")
-    ab.build(root, trades=trades)
+    ab.build(root, trades=trades, kind="train")
     conn = sqlite3.connect(os.path.join(root, "decision_journal.sqlite"))
     for t in trades:
         conn.execute("INSERT INTO labels(run_id, trade_id, label) VALUES (1, ?, ?)",
@@ -208,7 +220,7 @@ def test_fit_on_train_archive(tmp_path):
     conn.commit()
     conn.close()
     ab.write_manifest(root)
-    params = ev.fit(ev.load_archive(root), ab.T0, ab.FREEZE)
+    params = ev.fit(ev.load_archive(root, "train"), ab.T0, ab.FREEZE)
     assert params["n_fit"] == 500 and params["test_start_mono"] == ab.TEST_START
     assert params["t_end_mono"] == ab.T_END and len(params["model_sha256"]) == 64
 
@@ -246,3 +258,177 @@ print("RESULT " + json.dumps(out))
     assert line, proc.stderr[-2000:]
     assert json.loads(line[7:]) == [True, True, True, True]
     assert os.path.isfile(tmp_path / "local_learning_storage" / "cache.sqlite")
+
+
+# ── round-2 regressions (Codex review 3a-1 round 1) ──────────────────────────────────────────────────────
+def _patch_meta(root, fn):
+    with open(os.path.join(root, "meta.json"), encoding="utf-8") as fh:
+        meta = json.load(fh)
+    fn(meta)
+    with open(os.path.join(root, "meta.json"), "w", encoding="utf-8") as fh:
+        json.dump(meta, fh)
+    ab.write_manifest(root)
+
+
+def _sql(root, *stmts):
+    import sqlite3
+    conn = sqlite3.connect(os.path.join(root, "decision_journal.sqlite"))
+    for st in stmts:
+        conn.execute(*st) if isinstance(st, tuple) else conn.execute(st)
+    conn.commit()
+    conn.close()
+    ab.write_manifest(root)
+
+
+def test_params_fingerprint_and_threshold_tamper(tmp_path):
+    ab.build(str(tmp_path / "a"))
+    p = simple()
+    good = fp(p)
+    p2 = json.loads(json.dumps(p))
+    p2["model"]["threshold"] = 0.99
+    assert evaluate(tmp_path / "a", p2, good)["reason"] == "params_fingerprint_mismatch"
+
+
+def test_manifest_must_list_every_read_file(tmp_path):
+    root = str(tmp_path / "a")
+    ab.build(root)
+    with open(os.path.join(root, "manifest.sha256"), "w", encoding="utf-8") as fh:
+        fh.write("")
+    assert evaluate(root)["reason"].startswith("archive_file_not_in_manifest:")
+
+
+def test_final_export_outside_window(tmp_path):
+    root = str(tmp_path / "a")
+    ab.build(root)
+    _patch_meta(root, lambda m: m["reads"]["R1"].update(start_wall=m["reads"]["R1"]["start_wall"] + 86_400))
+    assert evaluate(root)["reason"] == "final_export_outside_window"
+
+
+def test_thread_identity_must_be_documented(tmp_path):
+    root = str(tmp_path / "a")
+    ab.build(root)
+    _sql(root, "UPDATE health SET last_pipeline_tick_thread=NULL")
+    assert evaluate(root)["reason"] == "P3_pipeline_thread_not_documented"
+
+
+def test_foreign_json_writes_null_is_not_zero(tmp_path):
+    root = str(tmp_path / "a")
+    ab.build(root)
+    _sql(root, "UPDATE health SET foreign_json_writes=NULL WHERE id=5")
+    assert evaluate(root)["reason"] == "P4_foreign_json_writes"
+
+
+def test_research_close_alone_does_not_fill_the_series(tmp_path):
+    root = str(tmp_path / "a")
+    trades = ab.default_trades()
+    ab.build(root, trades=trades, drop_from_r2=(), skip_cache=())
+    # remove the last trade from both close copies: only research_close still knows its open_seq
+    import sqlite3
+    for r in ("R1", "R2"):
+        c = sqlite3.connect(os.path.join(root, r, "paper_open_positions.closes.sqlite"))
+        c.execute("DELETE FROM paper_close_journal WHERE trade_id=?", (trades[-1].tid,))
+        c.commit()
+        c.close()
+    c = sqlite3.connect(os.path.join(root, "R1", "cache.sqlite"))
+    c.execute("DELETE FROM closed_trades WHERE trade_id=?", (trades[-1].tid,))
+    c.commit()
+    c.close()
+    ab.write_manifest(root)
+    assert evaluate(root)["reason"] == "P4_open_seq_gap_or_duplicate:%d" % len(trades)
+
+
+def test_foreign_pid_in_r2_copy_detected_before_dedup(tmp_path):
+    root = str(tmp_path / "a")
+    trades = ab.default_trades()
+    ab.build(root, trades=trades, open_ids={trades[0].tid})
+    path = os.path.join(root, "R2", "paper_open_positions.json")
+    with open(path, encoding="utf-8") as fh:
+        state = json.load(fh)
+    state[trades[0].tid]["research"]["pid"] = 9999
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    ab.write_manifest(root)
+    assert evaluate(root)["reason"] == "P4_foreign_open_pid"
+
+
+def test_member_close_without_research_close_even_without_projection(tmp_path):
+    root = str(tmp_path / "a")
+    trades = ab.default_trades()
+    ab.build(root, trades=trades, skip_cache={trades[3].tid})
+    _sql(root, ("UPDATE research_close SET research_close=json_set(research_close, '$.proc_nonce', 'zzz') "
+                "WHERE trade_id=?", (trades[3].tid,)))
+    assert evaluate(root)["reason"] == "member_close_without_main_research_close:" + trades[3].tid
+
+
+def test_snapshot_conflict_is_disputed_not_stopped_before(tmp_path):
+    root = str(tmp_path / "a")
+    trades = ab.default_trades()
+    ab.build(root, trades=trades)
+    a = ev.load_archive(root, "final")
+    t = trades[1]
+    research, _ = ev.research_of(t.tid, a)
+    research = dict(research, ref=dict(research["ref"], collecting=False, boundary_mono_ns=research["ref"]
+                                       ["boundary_mono_ns"] + 1))
+    w = ev.Window.from_params(ab.simple_params())
+    cls, keep = ev.classify_keep(t.tid, research, w, {"boot_id": ab.BOOT}, a,
+                                 ev.Model(**ab.simple_params()["model"]), Fraction(20), {})
+    assert (cls, keep) == ("disputed", False)
+
+
+def test_minima_exclude_disputed(tmp_path):
+    trades = ab.default_trades(n=1010, disputed_every=50)        # 20 disputed -> 990 documented
+    ab.build(str(tmp_path / "a"), trades=trades)
+    assert evaluate(tmp_path / "a")["reason"] == "minimum_pnl_known_1000"
+
+
+def test_unavailability_tail_gap_across_t_end():
+    m = ab.MIN
+    rows = [{"boot_id": "b", "mono_ns": 58 * m, "stopped": 0, "fault": 0},
+            {"boot_id": "b", "mono_ns": 70 * m, "stopped": 0, "fault": 0}]
+    head = [{"boot_id": "b", "mono_ns": t * m, "stopped": 0, "fault": 0} for t in range(0, 57, 4)]
+    assert ev.unavailable_ns(head + rows, 0, 60 * m, "b") == 2 * m      # 58 -> 70 gap, 2 min inside TEST
+
+
+def test_journal_only_needs_same_run_attempt(tmp_path):
+    root = str(tmp_path / "a")
+    ab.build(root)
+    _sql(root,
+         ("INSERT INTO runs(run_id, boot_id, pid, proc_nonce) VALUES (2, ?, ?, ?)", (ab.BOOT, ab.PID, "x")),
+         ("INSERT INTO events(run_id, kind, trade_id, payload) VALUES (2, 'open', 'ghost', ?)",
+          (json.dumps({"trade_id": "ghost", "learning_source": ab.SOURCE}),)),
+         ("INSERT INTO events(run_id, kind, trade_id, payload) VALUES (1, 'attempt', 'ghost', ?)",
+          (json.dumps({"status": "opened", "trade_id": "ghost", "anchor": {"m0": ab.TEST_START + 10}}),)))
+    out = evaluate(root)
+    assert out["verdict"] != ev.INSUFFICIENT and out["journal_only"] == []
+
+
+def test_train_identity_not_in_health_excluded(tmp_path):
+    import random
+    rnd = random.Random(5)
+    trades = []
+    for k in range(1, 401):
+        t = ab.Trade(k, 0, 0.1)
+        t.entry_ts = ab.T0 + (k % 20) * ab.DAY_S + 100
+        t.spread = rnd.gauss(0, 1)
+        trades.append(t)
+    root = str(tmp_path / "train")
+    ab.build(root, trades=trades, kind="train")
+    _sql(root, *[("INSERT INTO labels(run_id, trade_id, label) VALUES (1, ?, ?)",
+                  (t.tid, 1 if t.spread > 0.4 else 0)) for t in trades],
+         ("UPDATE research_close SET research=json_set(research, '$.pid', 1) WHERE trade_id=?", (trades[0].tid,)))
+    params = ev.fit(ev.load_archive(root, "train"), ab.T0, ab.FREEZE)
+    assert params["excluded"] == {trades[0].tid: "origin_anomaly"} and params["n_fit"] == 399
+
+
+def test_train_snapshot_outside_window(tmp_path):
+    root = str(tmp_path / "train")
+    ab.build(root, trades=ab.default_trades(n=10), kind="train")
+    _patch_meta(root, lambda m: m["reads"]["R1"].update(start_wall=ab.T0 + 30 * ab.DAY_S))
+    with pytest.raises(ev.Insufficient, match="train_snapshot_outside_window"):
+        ev.fit(ev.load_archive(root, "train"), ab.T0, ab.FREEZE)
+
+
+def test_uri_with_hash_in_path(tmp_path):
+    root = str(tmp_path / "x#y")
+    ab.build(root, trades=ab.default_trades(n=5))
+    assert len(ev.load_closes(os.path.join(root, "R1", "paper_open_positions.closes.sqlite"))) == 5

@@ -157,7 +157,7 @@ def write_journal(path, trades, H=None, health_override=None, extra_health=None)
 
 
 def build(root, trades=None, open_ids=(), cache_override=None, drop_from_r2=(), H=None, health_override=None,
-          extra_health=None, skip_cache=(), extra_cache=()):
+          extra_health=None, skip_cache=(), extra_cache=(), kind="final"):
     """Final-export archive: closed trades in both close copies, open_ids only in the JSON copies."""
     trades = trades if trades is not None else default_trades()
     for i, t in enumerate(trades, 1):
@@ -178,9 +178,17 @@ def build(root, trades=None, open_ids=(), cache_override=None, drop_from_r2=(), 
                 [t for t in closed if t.tid not in skip_cache] + list(extra_cache), cache_override)
     t1 = write_journal(os.path.join(root, "decision_journal.sqlite"), trades, H, health_override, extra_health)
     systemctl = {"MainPID": PID, "ExecMainStartTimestampMonotonic": (FREEZE["mono_ns"] - DAY) // 1000}
-    meta = {"kind": "final", "reads": {
-        "R1": {"boot_id": BOOT, "t1_mono": t1, "systemctl": systemctl},
-        "R2": {"boot_id": BOOT, "start_mono": t1 + 4 * MIN, "systemctl": systemctl}}}
+    t_end_wall = T0 + 50 * DAY_S
+    if kind == "final":
+        meta = {"kind": "final", "reads": {
+            "R1": {"boot_id": BOOT, "t1_mono": t1, "end_mono": t1 + 30 * NS, "systemctl": systemctl,
+                   "start_wall": t_end_wall + 2 * 3600 + 6 * 60, "end_wall": t_end_wall + 2 * 3600 + 6 * 60 + 30},
+            "R2": {"boot_id": BOOT, "start_mono": t1 + 4 * MIN, "systemctl": systemctl,
+                   "start_wall": t_end_wall + 2 * 3600 + 10 * 60, "end_wall": t_end_wall + 2 * 3600 + 10 * 60 + 20}}}
+    else:
+        meta = {"kind": "train", "reads": {"R1": {
+            "boot_id": BOOT, "t1_mono": t1, "end_mono": t1 + 30 * NS, "systemctl": systemctl,
+            "start_wall": T0 + 21 * DAY_S + 3600 + 60, "end_wall": T0 + 21 * DAY_S + 3600 + 120}}}
     with open(os.path.join(root, "meta.json"), "w", encoding="utf-8") as fh:
         json.dump(meta, fh)
     write_manifest(root)
