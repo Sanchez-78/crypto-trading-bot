@@ -92,10 +92,21 @@ from src.services.p0_8_plus_shadow_evaluator import (
 
 log = logging.getLogger(__name__)
 
-# Decision journal (PAPER research, design rev. 16 §A2/§A3). Import has no side effects; every hook below is
-# wrapped and only acts while the journal is enabled. _PDJ_SEQ = [run_id, attempt_seq] of this process.
-from src.services import paper_decision_journal_v1 as _pdj
+# Decision journal (PAPER research, design rev. 16 §A2/§A3). Import has no side effects and a failed import
+# leaves _pdj = None (no hook acts); every hook below is wrapped and only acts while the journal is enabled.
+# _PDJ_SEQ = [run_id, attempt_seq] of this process.
+try:
+    from src.services import paper_decision_journal_v1 as _pdj
+except Exception:
+    _pdj = None
 _PDJ_SEQ = [0, 0]
+
+
+def _pdj_fault() -> None:
+    try:
+        _pdj.hook_fault()
+    except Exception:
+        pass
 
 # Distinct identifiers for this pipeline's positions in dashboards, segment
 # stats, and the audit trail. NEVER reuse "PAPER_STARVATION_DISCOVERY" --
@@ -282,11 +293,12 @@ def run_live_tick(
     Never raises -- one symbol's or one candidate's failure is logged and
     skipped, matching evaluate_symbol()'s own per-strategy exception
     discipline (§8.1 spirit)."""
-    try:
-        _pdj.note_pipeline_tick()
-        _PDJ_SEQ[0] += 1
-    except Exception:
-        pass
+    if _pdj is not None:
+        try:
+            _pdj.note_pipeline_tick()
+            _PDJ_SEQ[0] += 1
+        except Exception:
+            pass
     from src.services.paper_trade_executor import open_paper_position
 
     # 2026-08-17 (reviewer-agent finding C2): the shadow evaluator's own
@@ -357,10 +369,18 @@ def run_live_tick(
                 signal_dict, extra = _map_to_legacy_signal(r, price)
                 _pdj_att = None
                 try:
-                    if _pdj._ENABLED:
+                    if _pdj is not None and _pdj._ENABLED:
                         _PDJ_SEQ[1] += 1
                         _sg = r.signal
+                        try:  # same identity rule as the executor; invalid identity -> executor blocks
+                            from src.services.paper_trade_executor import _paper_decision_identity
+                            _pdj_ident = _paper_decision_identity(signal_dict, extra) or {}
+                        except ValueError:
+                            _pdj_ident = {}
                         _pdj_att = {"run_id": _PDJ_SEQ[0], "attempt_seq": _PDJ_SEQ[1],
+                                    "decision_id": _pdj_ident.get("decision_id"),
+                                    "decision_namespace": _pdj_ident.get("decision_namespace"),
+                                    "decision_trade_id": _pdj_ident.get("trade_id"),
                                     "side_sign": 1 if _normalize_side(r.side) == "BUY" else -1,
                                     "reference_price": getattr(_sg, "reference_price", None),
                                     "signal_id": getattr(_sg, "signal_id", None),
@@ -372,17 +392,17 @@ def run_live_tick(
                         if _pdj_rref is not None:
                             extra["research_ref"] = _pdj_rref
                 except Exception:
-                    _pdj.hook_fault()
+                    _pdj_fault()
                 _pdj_m0 = _pdj_m1 = None
                 try:
                     _pdj_m0 = time.monotonic_ns() if _pdj_att is not None else None
                 except Exception:
-                    _pdj.hook_fault()
+                    _pdj_fault()
                 _entry_wall = time.time()
                 try:
                     _pdj_m1 = time.monotonic_ns() if _pdj_att is not None else None
                 except Exception:
-                    _pdj.hook_fault()
+                    _pdj_fault()
                 result = open_paper_position(
                     signal_dict, price, _entry_wall,
                     reason="P0_8_PLUS_EVIDENCE_COLLECTION",
@@ -392,11 +412,14 @@ def run_live_tick(
                     if _pdj_att is not None:
                         _pdj.put_attempt({"attempt_seq": _pdj_att["attempt_seq"], "run_id": _pdj_att["run_id"],
                                           "symbol": r.symbol, "strategy_id": r.strategy_id,
+                                          "decision_id": _pdj_att["decision_id"],
+                                          "decision_namespace": _pdj_att["decision_namespace"],
+                                          "decision_trade_id": _pdj_att["decision_trade_id"],
                                           "status": result.get("status"), "reason": result.get("reason"),
                                           "trade_id": result.get("trade_id"),
                                           "anchor": {"m0": _pdj_m0, "m1": _pdj_m1, "entry_wall": _entry_wall}})
                 except Exception:
-                    _pdj.hook_fault()
+                    _pdj_fault()
                 log.warning(
                     "[P0_8_PLUS_LIVE_OPEN] %s %s strategy=%s status=%s reason=%s",
                     r.symbol, r.side, r.strategy_id,
@@ -488,11 +511,12 @@ def start_live_pipeline_thread(
     if not enabled:
         log.info("[P0_8_PLUS_LIVE] pipeline thread disabled (default) via PAPER_P0_8_PLUS_LIVE_ENABLED")
         return None
-    try:
-        if _pdj.flag_enabled():
-            _pdj.activate_runtime()
-    except Exception:
-        _pdj.hook_fault()
+    if _pdj is not None:
+        try:
+            if _pdj.flag_enabled():
+                _pdj.activate_runtime()
+        except Exception:
+            _pdj_fault()
 
     def _loop() -> None:
         from src.services import paper_neural_context

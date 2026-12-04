@@ -1654,13 +1654,20 @@ def put_close(payload: dict) -> None:
 
 
 def _install_sigterm(j: "DecisionJournal") -> bool:
-    """A5 end on SIGTERM (<= 2 s), then the previous disposition runs as before. Main thread only;
-    elsewhere no handler is installed and the next start refuses as unclean_previous_run (conservative)."""
+    """A5 end on SIGTERM (<= 2 s), then the previous disposition runs as before. Main thread only (False
+    elsewhere: the caller stops collecting). A repeated SIGTERM during the end starts no second shutdown;
+    the first handler still chains the previous disposition once."""
     import signal
+    if threading.current_thread() is not threading.main_thread():
+        return False
     try:
         prev = signal.getsignal(signal.SIGTERM)
+        fired = []
 
         def _on_sigterm(signum, frame):
+            if fired:
+                return
+            fired.append(1)
             try:
                 j.shutdown("shutdown", timeout_s=2.0)
             except Exception:
@@ -1682,10 +1689,16 @@ def _install_sigterm(j: "DecisionJournal") -> bool:
 
 def activate_runtime() -> Optional["DecisionJournal"]:
     """Activation from p0_8_plus_live_pipeline.start_live_pipeline_thread (once per process, flag on only):
-    start the journal, pre-bind the market_stream ingest hook, register the executor counter reader."""
+    start the journal, install the SIGTERM end, then register the executor counter reader and pre-bind the
+    market_stream ingest hook. Without the SIGTERM handler (not the main thread) collection stops before the
+    first tick is taken."""
     import logging
     j = activate(JournalConfig(log=logging.getLogger("paper_decision_journal").warning))
     if j is None or j.stopped:
+        return j
+    if not _install_sigterm(j):
+        j.counters["sigterm_handler_missing"] += 1
+        j.shutdown("sigterm_handler_missing")
         return j
     try:
         from src.services import paper_trade_executor as _ex
@@ -1695,7 +1708,4 @@ def activate_runtime() -> Optional["DecisionJournal"]:
         _ms._J = j.ingest
     except Exception:
         hook_fault()
-        return j
-    if not _install_sigterm(j):
-        j.counters["sigterm_handler_missing"] += 1
     return j

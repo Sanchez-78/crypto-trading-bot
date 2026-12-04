@@ -77,9 +77,69 @@ def test_journal_active_records_open_close_and_research_close(tmp_path):
     assert out["end_kind"] == ["clean"]
 
 
-def test_save_failure_returns_open_seq(tmp_path):
+def test_save_failure_never_publishes_open_seq(tmp_path):
     out = run(tmp_path, "save_failure", True)
     assert out["open"]["reason"] == "paper_state_save_failed" and out["open_seq"] == 0
+    assert out["seen_during_save"] and set(out["seen_during_save"]) == {0}   # watchdog never saw 1
+    assert out["second"]["status"] == "opened" and out["second_seq"] == 1 and out["stored_seq"] == [1]
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_stale_research_never_reaches_operational_copies(tmp_path, flag):
+    out = run(tmp_path, "stale_research_flag_off", flag)
+    assert out["pdj_on"] is flag
+    assert not any(out[k] for k in ("getter", "getter_list", "getter_one", "closed", "journal_position",
+                                    "journal_closed_trade")), out
+
+
+def test_journal_import_failure_keeps_bot_working(tmp_path):
+    out = run(tmp_path, "journal_import_fails", True)
+    assert out == {"pdj_on": False, "pl_pdj": True, "open": "opened", "closed_keys": True}
+
+
+def test_bad_research_ref_stored_as_none_and_open_succeeds(tmp_path):
+    out = run(tmp_path, "bad_research_ref", True)
+    assert out["open"] == "opened" and out["ref"] is None
+    assert out["good_ref"] == {"run_id": 1, "attempt_seq": 1, "collecting": True, "boundary_mono_ns": 5}
+
+
+def test_failed_replace_does_not_mark_next_save_foreign(tmp_path):
+    out = run(tmp_path, "replace_failure", True)
+    assert out["a"] == "opened" and out["b"] == "paper_state_save_failed" and out["c"] == "opened"
+    assert out["foreign"] == 0
+
+
+def test_activation_off_main_thread_stops_collection(tmp_path):
+    out = run(tmp_path, "activate_off_main_thread", True)
+    assert out["stopped"] is True and out["reason"] == "sigterm_handler_missing"
+    assert out["ms_hook"] is False and out["missing"] == 1
+
+
+def test_sigterm_handler_reentry_runs_one_shutdown_and_chains_once():
+    import signal
+    import threading
+    from src.services import paper_decision_journal_v1 as pdj
+    assert threading.current_thread() is threading.main_thread()
+    original = signal.getsignal(signal.SIGTERM)
+    chained, shutdowns = [], []
+
+    class FakeJournal:
+        def shutdown(self, reason, timeout_s):
+            shutdowns.append((reason, timeout_s))
+            handler(signal.SIGTERM, None)              # a second SIGTERM arrives during the end
+    try:
+        signal.signal(signal.SIGTERM, lambda s, f: chained.append(s))
+        assert pdj._install_sigterm(FakeJournal()) is True
+        handler = signal.getsignal(signal.SIGTERM)
+        handler(signal.SIGTERM, None)
+        assert shutdowns == [("shutdown", 2.0)] and chained == [signal.SIGTERM]
+        box = {}
+        th = threading.Thread(target=lambda: box.update(ok=pdj._install_sigterm(FakeJournal())))
+        th.start()
+        th.join(5)
+        assert box["ok"] is False
+    finally:
+        signal.signal(signal.SIGTERM, original)
 
 
 def test_foreign_json_replace_is_counted(tmp_path):
@@ -101,6 +161,11 @@ def test_pipeline_anchor_and_boundary(tmp_path):
     a = out["attempt"]["anchor"]
     assert 0 <= a["m1"] - a["m0"] <= 50_000_000
     assert out["boundary_marks"] == 1
+    ident = out["expected_identity"]
+    for d in (out["attempt"], out["mark_ref"]):
+        assert d["decision_id"] == ident["decision_id"] == "sig-p"
+        assert d["decision_namespace"] == ident["decision_namespace"]
+        assert d["decision_trade_id"] == ident["trade_id"]
 
 
 def test_pipeline_flag_off_no_research(tmp_path):

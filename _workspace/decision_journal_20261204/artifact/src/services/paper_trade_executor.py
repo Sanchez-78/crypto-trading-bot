@@ -189,26 +189,42 @@ _PAPER_STATE_STATUS = "UNINITIALIZED"
 _STATE_FILE = "data/paper_open_positions.json"
 
 # ── Decision journal research fields (design rev. 16 §A3), fixed at process start ──────────────────────
-# Flag off: _PDJ_ON is False and nothing below changes behaviour or bytes.
-from src.services import paper_decision_journal_v1 as _pdj
-_PDJ_ON = _pdj.flag_enabled()
+# Flag off (or a failed import/identity): _PDJ_ON is False and nothing below changes behaviour or bytes,
+# except that a "research" key left in loaded state by an earlier flag-on process is kept out of every
+# operational copy (getters, closed_trade, prepare) regardless of the flag.
+_PDJ_ON = False
 _PDJ_BOOT_ID = None
 _PDJ_NONCE = None
-if _PDJ_ON:
-    try:
-        with open("/proc/sys/kernel/random/boot_id", "r", encoding="ascii") as _pdj_fh:
-            _PDJ_BOOT_ID = _pdj_fh.read().strip() or None
-    except Exception:
-        _PDJ_BOOT_ID = None
-    _PDJ_NONCE = os.urandom(16).hex()
+try:
+    from src.services import paper_decision_journal_v1 as _pdj
+    if _pdj.flag_enabled():
+        try:
+            with open("/proc/sys/kernel/random/boot_id", "r", encoding="ascii") as _pdj_fh:
+                _PDJ_BOOT_ID = _pdj_fh.read().strip() or None
+        except Exception:
+            _PDJ_BOOT_ID = None
+        _PDJ_NONCE = os.urandom(16).hex()
+        _PDJ_ON = True
+except Exception:
+    _pdj = None
+    _PDJ_ON = False
 _OPEN_SEQ = 0
 _FOREIGN_JSON_WRITES = 0
 _RESEARCH_WRITE_ERRORS = 0
 _PDJ_LAST_STATE_INO = None
+_PDJ_REF_INT = ("run_id", "attempt_seq", "boundary_mono_ns")
+
+
+def _pdj_fault() -> None:
+    try:
+        _pdj.hook_fault()
+    except Exception:
+        pass
 
 
 def _pdj_counters():
-    """Read-only counter snapshot for the journal watchdog (A0 bod 6); no lock, no I/O."""
+    """Read-only counter snapshot for the journal watchdog (A0 bod 6); no lock, no I/O.
+    _OPEN_SEQ only counts opens whose state save succeeded."""
     return (_OPEN_SEQ, _FOREIGN_JSON_WRITES, _RESEARCH_WRITE_ERRORS, os.getpid(), _PDJ_NONCE)
 
 
@@ -217,9 +233,24 @@ def _pdj_strip(pos: dict) -> dict:
     return {k: v for k, v in pos.items() if k != "research"}
 
 
-def _pdj_check_foreign_json(tmp_path: str) -> None:
-    """Before os.replace: the current state file must be the inode this process wrote last (rev. 12)."""
-    global _FOREIGN_JSON_WRITES, _PDJ_LAST_STATE_INO
+def _pdj_ref(extra) -> Optional[dict]:
+    """research_ref reduced to its four expected scalars; anything else is stored as None."""
+    try:
+        ref = (extra or {}).get("research_ref")
+        if not isinstance(ref, dict) or type(ref.get("collecting")) is not bool:
+            return None
+        if any(type(ref.get(k)) is not int for k in _PDJ_REF_INT):
+            return None
+        return {"run_id": ref["run_id"], "attempt_seq": ref["attempt_seq"], "collecting": ref["collecting"],
+                "boundary_mono_ns": ref["boundary_mono_ns"]}
+    except Exception:
+        return None
+
+
+def _pdj_check_foreign_json(tmp_path: str):
+    """Before os.replace: the current state file must be the inode this process wrote last (rev. 12).
+    Returns the temp file's inode; it becomes 'ours' only after the replace succeeded (_pdj_note_ino)."""
+    global _FOREIGN_JSON_WRITES
     try:
         new_ino = os.stat(tmp_path).st_ino
         try:
@@ -228,9 +259,16 @@ def _pdj_check_foreign_json(tmp_path: str) -> None:
             cur_ino = None
         if _PDJ_LAST_STATE_INO is not None and cur_ino != _PDJ_LAST_STATE_INO:
             _FOREIGN_JSON_WRITES += 1
-        _PDJ_LAST_STATE_INO = new_ino
+        return new_ino
     except Exception:
-        _pdj.hook_fault()
+        _pdj_fault()
+        return None
+
+
+def _pdj_note_ino(ino) -> None:
+    global _PDJ_LAST_STATE_INO
+    if ino is not None:
+        _PDJ_LAST_STATE_INO = ino
 
 
 def _pdj_after_prepare(entry: dict, research, delivery: str) -> None:
@@ -250,7 +288,7 @@ def _pdj_after_prepare(entry: dict, research, delivery: str) -> None:
                 _RESEARCH_WRITE_ERRORS += 1
     except Exception:
         _RESEARCH_WRITE_ERRORS += 1
-        _pdj.hook_fault()
+        _pdj_fault()
 
 # P0-FIX (2026-08-05): Single source of truth for the TP/SL fallback bps.
 # Previously _normalize_position_for_loading() (legacy/corrupted-state
@@ -872,10 +910,11 @@ def _save_paper_state() -> bool:
                 json.dump(snapshot, handle, indent=2, sort_keys=True, allow_nan=False)
                 handle.flush()
                 os.fsync(handle.fileno())
-            if _PDJ_ON:
-                _pdj_check_foreign_json(tmp_file)
+            _pdj_ino = _pdj_check_foreign_json(tmp_file) if _PDJ_ON else None
             os.replace(tmp_file, _STATE_FILE)
             tmp_file = None
+            if _pdj_ino is not None:
+                _pdj_note_ino(_pdj_ino)
         return True
     except Exception as exc:
         _PAPER_STATE_STATUS = "FAILED"
@@ -1801,7 +1840,7 @@ def open_paper_position(
         try:
             _pdj_open_mono = time.monotonic_ns()
         except Exception:
-            _pdj.hook_fault()
+            _pdj_fault()
     from src.services.strategy_safety import shadow_execution_forbidden
     if shadow_execution_forbidden(signal) or shadow_execution_forbidden(extra or {}):
         return {"status": "blocked", "reason": "research_shadow_only"}
@@ -2401,9 +2440,9 @@ def open_paper_position(
         try:
             position["research"] = {"boot_id": _PDJ_BOOT_ID, "pid": os.getpid(), "proc_nonce": _PDJ_NONCE,
                                     "open_mono_ns": _pdj_open_mono, "open_seq": None,
-                                    "ref": (extra or {}).get("research_ref")}
+                                    "ref": _pdj_ref(extra)}
         except Exception:
-            _pdj.hook_fault()
+            _pdj_fault()
 
     # P0.3F GUARD: Fail-closed check — all positions MUST have P0 metadata
     if "learning_source" not in position or position["learning_source"] is None:
@@ -2547,17 +2586,16 @@ def open_paper_position(
         _POSITIONS[trade_id] = position
         _pdj_seq_taken = False
         if _PDJ_ON and isinstance(position.get("research"), dict):
-            _OPEN_SEQ += 1
-            position["research"]["open_seq"] = _OPEN_SEQ
+            # candidate number under the lock; the watchdog-visible counter moves only after a saved open
+            position["research"]["open_seq"] = _OPEN_SEQ + 1
             _pdj_seq_taken = True
         try:
             _require_paper_state_save()
         except OSError:
-            if _pdj_seq_taken:
-                _OPEN_SEQ -= 1
             _POSITIONS.pop(trade_id, None)
             return {"status": "blocked", "reason": "paper_state_save_failed"}
         if _pdj_seq_taken:
+            _OPEN_SEQ += 1
             try:
                 _pdj_open_copy = {k: position.get(k) for k in (
                     "trade_id", "symbol", "side", "learning_source", "entry_price", "entry_ts", "tp", "sl",
@@ -2565,7 +2603,7 @@ def open_paper_position(
                     "paper_slippage_round_trip_fraction", "training_bucket", "bucket", "explore_bucket",
                     "paper_source", "mode", "max_hold_s", "timeout_s")}
             except Exception:
-                _pdj.hook_fault()
+                _pdj_fault()
         # Publish admission/cooldown/metrics only after the position is durable.
         if _unbucketed_admission_key is not None:
             _UNBUCKETED_LAST_ADMISSION[_unbucketed_admission_key] = _race_now
@@ -2575,7 +2613,7 @@ def open_paper_position(
             _pdj_open_copy["effective_hold_s"] = _effective_paper_hold_s(dict(_pdj_open_copy))
             _pdj.put_open(_pdj_open_copy)
         except Exception:
-            _pdj.hook_fault()
+            _pdj_fault()
 
     log.warning(
         "[PAPER_ENTRY] symbol=%s side=%s price=%.8f size_usd=%.2f ev=%.4f score=%.3f reason=%s",
@@ -2751,7 +2789,7 @@ def check_and_close_timeout_positions(now: Optional[float] = None) -> List[dict]
                 if trade_id not in _POSITIONS:
                     continue
                 pos = dict(_POSITIONS[trade_id])
-            _pdj_research = pos.pop("research", None) if _PDJ_ON else None
+            _pdj_research = pos.pop("research", None)   # always: no research key in closed_trade/prepare
             with _CLOSED_TRADES_LOCK:
                 if trade_id in _CLOSED_TRADES_THIS_SESSION:
                     continue
@@ -3731,7 +3769,7 @@ def close_paper_position(
         if position_id not in _POSITIONS:
             return None
         pos = dict(_POSITIONS[position_id])
-    _pdj_research = pos.pop("research", None) if _PDJ_ON else None
+    _pdj_research = pos.pop("research", None)   # always: no research key in closed_trade/prepare
 
     log.info(
         "[PAPER_CLOSE_PATH] trade_id=%s symbol=%s reason=%s",
@@ -3826,9 +3864,7 @@ def get_paper_open_positions() -> list[dict]:
         list of position dicts
     """
     with _POSITION_LOCK:
-        if _PDJ_ON:
-            return [_pdj_strip(pos) for pos in _POSITIONS.values()]
-        return [dict(pos) for pos in _POSITIONS.values()]
+        return [_pdj_strip(pos) for pos in _POSITIONS.values()]
 
 
 def get_paper_trade_by_id(trade_id: str) -> Optional[dict]:
@@ -3842,7 +3878,7 @@ def get_paper_trade_by_id(trade_id: str) -> Optional[dict]:
     """
     with _POSITION_LOCK:
         if trade_id in _POSITIONS:
-            return _pdj_strip(_POSITIONS[trade_id]) if _PDJ_ON else dict(_POSITIONS[trade_id])
+            return _pdj_strip(_POSITIONS[trade_id])
     return None
 
 
@@ -3855,9 +3891,7 @@ def get_open_positions():
     Returns: dict mapping position_id -> position_dict (with entry_ts, created_at, etc.)
     """
     with _POSITION_LOCK:
-        if _PDJ_ON:
-            return {tid: _pdj_strip(pos) for tid, pos in _POSITIONS.items()}
-        return dict(_POSITIONS)
+        return {tid: (_pdj_strip(pos) if "research" in pos else pos) for tid, pos in _POSITIONS.items()}
 
 
 def calibrate_paper_training_geometry(

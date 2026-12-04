@@ -100,10 +100,69 @@ def scenario_save_failure():
     load("paper_decision_journal_v1")
     ex = load("paper_trade_executor")
     ex._PAPER_STATE_STATUS = "READY"
-    ex._save_paper_state = lambda: False
+    real_save = ex._save_paper_state
+    seen = []
+
+    def failing_save():
+        seen.append(ex._pdj_counters()[0])          # what the watchdog could read during the save
+        return False
+    ex._save_paper_state = failing_save
     sig, extra = signal_extra()
     r = ex.open_paper_position(sig, 100000.0, 1_800_000_000.0, reason=B, extra=extra)
-    return {"open": r, "open_seq": ex._OPEN_SEQ}
+    after_fail = ex._OPEN_SEQ
+    ex._save_paper_state = real_save
+    r2 = ex.open_paper_position(sig, 100000.0, 1_800_000_000.0, reason=B, extra=extra)
+    state = json.load(open("data/paper_open_positions.json"))
+    return {"open": r, "open_seq": after_fail, "seen_during_save": seen, "second": r2,
+            "second_seq": ex._OPEN_SEQ, "stored_seq": [p["research"]["open_seq"] for p in state.values()]}
+
+
+def scenario_stale_research_flag_off():
+    """Flag off, but loaded state still carries a research key from an earlier flag-on process."""
+    load("paper_decision_journal_v1")
+    ex = load("paper_trade_executor")
+    ex._PAPER_STATE_STATUS = "READY"
+    sig, extra = signal_extra(ref=False)
+    r = ex.open_paper_position(sig, 100000.0, 1_800_000_000.0, reason=B, extra=extra)
+    tid = r["trade_id"]
+    ex._POSITIONS[tid]["research"] = {"open_seq": 7, "pid": 1}
+    out = {"pdj_on": ex._PDJ_ON,
+           "getter": "research" in ex.get_open_positions()[tid],
+           "getter_list": any("research" in p for p in ex.get_paper_open_positions()),
+           "getter_one": "research" in ex.get_paper_trade_by_id(tid)}
+    closed = ex.close_paper_position(tid, 100100.0, 1_800_000_030.0, "TP")
+    import sqlite3
+    row = sqlite3.connect("data/paper_open_positions.closes.sqlite").execute(
+        "SELECT position, closed_trade FROM paper_close_journal").fetchone()
+    out.update(closed="research" in closed, journal_position="research" in json.loads(row[0]),
+               journal_closed_trade="research" in json.loads(row[1]))
+    return out
+
+
+def scenario_journal_import_fails():
+    """Flag on, but the journal module cannot be imported: the bot files must still load and trade."""
+    sys.modules["src.services.paper_decision_journal_v1"] = None    # import -> ImportError
+    ex = load("paper_trade_executor")
+    load("market_stream")
+    pl = load("p0_8_plus_live_pipeline")
+    ex._PAPER_STATE_STATUS = "READY"
+    out = open_close(ex)
+    return {"pdj_on": ex._PDJ_ON, "pl_pdj": pl._pdj is None, "open": out["open"]["status"],
+            "closed_keys": out["closed_keys"] is not None}
+
+
+def scenario_bad_research_ref():
+    load("paper_decision_journal_v1")
+    ex = load("paper_trade_executor")
+    ex._PAPER_STATE_STATUS = "READY"
+    sig, extra = signal_extra()
+    extra["research_ref"] = {"run_id": 1, "attempt_seq": 1, "collecting": True, "boundary_mono_ns": float("nan")}
+    r = ex.open_paper_position(sig, 100000.0, 1_800_000_000.0, reason=B, extra=extra)
+    sig2, extra2 = signal_extra("sig-2", symbol="ETHUSDT")
+    r2 = ex.open_paper_position(sig2, 3000.0, 1_800_000_000.0, reason=B, extra=extra2)
+    state = json.load(open("data/paper_open_positions.json"))
+    return {"open": r["status"], "ref": state[r["trade_id"]]["research"]["ref"],
+            "good_ref": state[r2["trade_id"]]["research"]["ref"]}
 
 
 def scenario_foreign_json():
@@ -120,6 +179,29 @@ def scenario_foreign_json():
     sig, extra = signal_extra("sig-b", symbol="ETHUSDT")
     r2 = ex.open_paper_position(sig, 3000.0, 1_800_000_100.0, reason=B, extra=extra)
     return {"before": before, "after": ex._FOREIGN_JSON_WRITES, "second": r2}
+
+
+def scenario_replace_failure():
+    """A failed os.replace must not make the untouched state file look foreign on the next save."""
+    load("paper_decision_journal_v1")
+    ex = load("paper_trade_executor")
+    ex._PAPER_STATE_STATUS = "READY"
+    sig, extra = signal_extra("sig-a")
+    ra = ex.open_paper_position(sig, 100000.0, 1_800_000_000.0, reason=B, extra=extra)
+    real_replace = os.replace
+
+    def failing_replace(a, b):
+        raise OSError("replace failed")
+    os.replace = failing_replace
+    sig, extra = signal_extra("sig-b", symbol="ETHUSDT")
+    rb = ex.open_paper_position(sig, 3000.0, 1_800_000_050.0, reason=B, extra=extra)
+    os.replace = real_replace
+    status_after_fail = ex._PAPER_STATE_STATUS
+    ex._PAPER_STATE_STATUS = "READY"              # operator re-arm after the failed save
+    sig, extra = signal_extra("sig-c", symbol="SOLUSDT")
+    rc = ex.open_paper_position(sig, 150.0, 1_800_000_100.0, reason=B, extra=extra)
+    return {"a": ra["status"], "b": rb.get("reason"), "c": rc["status"], "c_reason": rc.get("reason"),
+            "status_after_fail": status_after_fail, "foreign": ex._FOREIGN_JSON_WRITES}
 
 
 def scenario_market_stream():
@@ -187,7 +269,8 @@ def scenario_pipeline():
     pl.live_quote_cache_v1.get_last_quote = lambda *a, **k: _Quote()
     pl.ensure_registered = lambda syms: None
     pl._revalidate_paper_probe = lambda r, q, now_ms: r
-    pl._map_to_legacy_signal = lambda r, price: ({"symbol": r.symbol}, {"paper_source": pl.PAPER_SOURCE})
+    pl._map_to_legacy_signal = lambda r, price: ({"symbol": r.symbol, "trade_id": r.signal.signal_id},
+                                                 {"paper_source": pl.PAPER_SOURCE, "strategy_id": r.strategy_id})
     j = None
     if pdj.flag_enabled():
         j = pdj.activate(pdj.JournalConfig(), start_threads=False)
@@ -198,7 +281,25 @@ def scenario_pipeline():
         evs = list(j.events)
         out["attempt"] = next((p for (_m, k, p) in evs if k == "attempt"), None)
         out["boundary_marks"] = sum(1 for it in j.stream if it[1] == pdj.MARK and it[2] == "boundary")
+        out["mark_ref"] = next((it[-1] for it in j.stream if it[1] == pdj.MARK and it[2] == "boundary"), None)
+        out["expected_identity"] = ex._paper_decision_identity({"trade_id": "sig-p"},
+                                                               {"strategy_id": "trend_cost_aware_v2"})
     return out
+
+
+def scenario_activate_off_main_thread():
+    """activate_runtime outside the main thread: no SIGTERM handler -> collection stops, no tick hook bound."""
+    import threading
+    pdj = load("paper_decision_journal_v1")
+    load("paper_trade_executor")
+    ms = load("market_stream")
+    box = {}
+    th = threading.Thread(target=lambda: box.update(j=pdj.activate_runtime()))
+    th.start()
+    th.join(10)
+    j = box.get("j")
+    return {"stopped": j.stopped, "reason": j.stopped_reason, "ms_hook": ms._J is not None,
+            "missing": j.counters.get("sigterm_handler_missing")}
 
 
 if __name__ == "__main__":
