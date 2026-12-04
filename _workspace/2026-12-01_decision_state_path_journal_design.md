@@ -1,6 +1,6 @@
-# Návrh: záznam stavu při rozhodnutí + 1s cesta PAPER pozic, s předregistrací filtru vstupu (rev. 15, 2026-12-04)
+# Návrh: záznam stavu při rozhodnutí + 1s cesta PAPER pozic, s předregistrací filtru vstupu (rev. 16, 2026-12-04)
 
-**Stav:** návrh k Codex re-review R15. Žádný kód není napsaný ani nasazený. Vyhodnocení měřicího okna proběhlo
+**Stav:** návrh k Codex re-review R16. Žádný kód není napsaný ani nasazený. Vyhodnocení měřicího okna proběhlo
 2026-12-02 09:43 UTC (`KEEP_CURRENT`), podmínka „po okně“ je tedy splněná; implementace čeká jen na APPROVE.
 
 ## 0. Na čem stojí platnost B (rev. 9)
@@ -35,6 +35,15 @@ tento kód počítá, včetně jeho chyb.
 **Důsledek:** odpadá bariéra přes zásobníky, zneplatnění celého běhu, sledovač probíhajících otevření, sémantika
 `clean` jako podmínka platnosti a podmínky na snímek TRAIN (§D). Detekce ztrát z A0 zůstává jako best-effort
 kvalita dat a vykazuje se.
+
+**Změny rev. 16** (R15 `_workspace/2026-12-04_codex_rereview_decision_state_path_journal_r15.md`, mapování v §Q):
+1. **Výzkumná metadata close nejsou v close žurnálu (R15 §1):**
+   - `paper_close_journal.py` se nemění a close žurnál má bajty, SQL i spotřebu stránek jako bez flagu;
+   - executor po `prepare` vloží `research_close` přes `put_nowait` do prioritní fronty žurnálu rozhodnutí;
+   - writer žurnálu ho zapíše v rámci kontroly disku A5;
+   - chyba ani plná fronta se nepropagují. Chybějící doklad znamená `INSUFFICIENT_DATA`.
+2. **NIT:** E1 ověří pád mezi `prepare` a dávkou writeru po restartu. Čítač chyb se vyžaduje jen tam, kde ho proces
+   stihl zvýšit.
 
 **Změny rev. 15** (R14 `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r14.md`, mapování v §P):
 1. **Výzkumný zápis až po provozním commitu (R14 §1):**
@@ -247,7 +256,8 @@ v rev. 9 zrušené nebo nahrazené) (R7 `_workspace/2026-12-02_codex_rereview_de
 - rev. 12: `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r11.md`. Mapování R11 je v §M;
 - rev. 13: `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r12.md`. Mapování R12 je v §N;
 - rev. 14: `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r13.md`. Mapování R13 je v §O;
-- rev. 15: `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r14.md`. Mapování R14 je v §P.
+- rev. 15: `_workspace/2026-12-03_codex_rereview_decision_state_path_journal_r14.md`. Mapování R14 je v §P;
+- rev. 16: `_workspace/2026-12-04_codex_rereview_decision_state_path_journal_r15.md`. Mapování R15 je v §Q.
 
 **Změny rev. 5** (zachované v rev. 6):
 1. **Úplnost:** mezery se ztrátou jsou **uzavřené** intervaly (v rev. 6 doplněno monotónní `invalid_before_mono`).
@@ -377,7 +387,7 @@ uvolní. Výpočty, digest i předání writeru probíhají mimo zámek.
   vykáže.
 
 **5. Writer:** dávka 1× za 1 s, nejvýš 500 řádků a **2 MiB dat**. Prioritní fronta (pokusy, otevření, uzavření,
-štítky, stavy) má kapacitu 4 096 a její ztráta = `stopped`. Cestová fronta (části segmentů, A4) má mez **64 MiB**
+štítky, stavy, `research_close` z rev. 16) má kapacitu 4 096 a její ztráta = `stopped`. Cestová fronta (části segmentů, A4) má mez **64 MiB**
 a 2 000 položek a zahazuje se dřív. Každé zahození části zapíše do prioritní fronty poznámku
 `(trade_id, segment, part, dropped)`. Před **každou** dávkou proběhne kontrola disku (A5).
 
@@ -408,7 +418,7 @@ nearchivují (`raw_truncated` v prioritním záznamu). Štítek ani příznaky t
     - Pipeline má jediné vlákno a `_OPEN_SEQ` se zvýší uvnitř volání executoru, které vrátí před dalším
       `run_live_tick`;
     - `H` v řádku proto zahrnuje každé otevření dokončené před průchodem zapsaným v témže řádku;
-  - **(rev. 14)** `research_write_errors` = počet chyb výzkumného zápisu v `prepare` (A3);
+  - **(rev. 14/16)** `research_write_errors` = počet chyb vložení `research_close` do fronty žurnálu (A3);
 
   Pro B se z `health` používá potvrzení průchodu (P3) a kontinuita řádků (nedostupnost). Chybějící
   nebo `NULL` hodnoty znamenají nedoloženo, tedy `INSUFFICIENT_DATA`;
@@ -526,32 +536,23 @@ nic nemění:
   stejným PID ve stejném bootu;
 - pod `_POSITION_LOCK` těsně před `_require_paper_state_save()`: `_OPEN_SEQ += 1`, `research.open_seq =
   _OPEN_SEQ`. Při `OSError` (`:2469`) se ve stejném zamčeném úseku `_OPEN_SEQ -= 1`;
-- **(rev. 13) výzkumná metadata close mimo provozní serializaci:**
-  - `PaperCloseJournal.prepare(closed_trade, position, pnl, research=None)` dostane volitelný argument;
-  - executor předá `position` **bez** klíče `research`, tedy se stejnými bajty jako s vypnutým flagem;
-  - do argumentu `research` předá `{"research": …, "research_close": {boot_id, pid, proc_nonce, mono_ns}}`;
-  - **(rev. 15) samostatná transakce až po provozním commitu** (nahrazuje savepoint z rev. 14, R14 §1):
-    - provozní transakce `prepare` (`BEGIN IMMEDIATE`, `INSERT`, `COMMIT`) i obsluha nejistého commitu běží
-      **beze změny** a v bajtech stejně jako s vypnutým flagem;
-    - teprve po úspěšném návratu provozní části zapíše `prepare` řádek
-      `paper_close_research(trade_id PRIMARY KEY, research TEXT NOT NULL)` ve **vlastní** krátké transakci
-      (`BEGIN IMMEDIATE`, `INSERT OR IGNORE`, `COMMIT`);
-    - celý výzkumný krok obaluje `try/except BaseException` kromě `KeyboardInterrupt` / `SystemExit`. Při chybě:
-      - je-li `conn.in_transaction`, provede se `ROLLBACK` v dalším `try/except`;
-      - `_RESEARCH_WRITE_ERRORS += 1`;
-      - výjimka se **nikdy** nepropaguje a návratová hodnota `prepare` je stejná jako bez flagu;
-    - `SQLITE_FULL`, zaniklá transakce ani selhaný `ROLLBACK` tak nemohou zasáhnout provozní close, který je už
-      commitnutý;
-    - **místo:** výzkumný krok se přeskočí (čítač), je-li na souborovém systému DB volno pod rezervou bota z A5
-      (`os.statvfs`). Výzkumné řádky tak nespotřebují místo, které by bez flagu zbylo dalšímu provoznímu close;
-    - pád mezi provozním a výzkumným commitem → výzkumný řádek chybí. Chybějící doklad člena znamená
-      `INSUFFICIENT_DATA` (§B), což je konzervativní výsledek;
-  - **(rev. 14)** tabulku zakládá **aktivace** samostatným `CREATE TABLE IF NOT EXISTS` ve vlastní krátké
-    transakci, ne `prepare`. Selhání = žurnál `stopped` (A0) a `prepare` dostane `research=None`;
-  - u existujícího řádku (obnova, `:108`) se nic nepřepisuje;
-  - s vypnutým flagem je `research=None` a SQL i bajty zůstávají beze změny;
-  - provozní čtenáři (`read_entries()`, `pending()`, `get()`) novou tabulku nečtou. Pole `position` má tedy
-    stejnou délku jako s vypnutým flagem (limit 131 072 znaků, `paper_learning_budget.py:109`);
+- **(rev. 16) výzkumná metadata close mimo close žurnál** (nahrazuje tabulku `paper_close_research` z rev. 13–15,
+  R15 §1):
+  - `paper_close_journal.py` se **nemění**. `prepare` dostane `position` **bez** klíče `research`, tedy se stejnými
+    bajty jako s vypnutým flagem. Close žurnál, jeho SQL, stránky i spotřeba místa jsou stejné jako bez flagu;
+  - po návratu `prepare` (úspěch i nejistý commit, stejné místo jako dnešní `:3411`) executor vloží do
+    **prioritní fronty žurnálu rozhodnutí** (A0 bod 5) záznam `research_close(trade_id, research, research_close =
+    {boot_id, pid, proc_nonce, mono_ns})` přes `put_nowait`;
+  - celé vložení obaluje `try/except Exception`. Plná fronta, zastavený žurnál nebo jiná chyba znamenají
+    `_RESEARCH_WRITE_ERRORS += 1`, výjimka se nepropaguje a executor pokračuje stejně jako bez flagu. Na executor
+    se nikdy nečeká;
+  - writer žurnálu zapíše záznam do tabulky `research_close(trade_id PRIMARY KEY, …)` v
+    `paper_decision_journal.sqlite` ve své dávce. Podléhá kontrole disku z A5 (`F ≥ 6 GiB + …`, mez DB 4 GiB),
+    takže místo pro provozní DB bota nezmenšuje;
+  - ztráta záznamu (plná fronta, `stopped`, pád před dávkou) znamená chybějící doklad člena → `INSUFFICIENT_DATA`
+    (§B), což je konzervativní výsledek;
+  - tabulku `research_close` zakládá schéma žurnálu při aktivaci (A5);
+  - s vypnutým flagem se nic nevkládá;
 - **(rev. 13)** `get_open_positions()` (`:3736`) vrací při zapnutém flagu mělké kopie pozic bez klíče `research`.
   Ostatní provozní čtenáři tak vidí stejné klíče jako s vypnutým flagem;
 - **kontrola cizího zápisu JSON (rev. 12):** při každém vlastním uložení JSON executor těsně před `os.replace`
@@ -569,8 +570,8 @@ nic nemění:
 
   Proto se při sestavení `closed_trade` v běžné větvi (`:3657`) i ve větvi `TIMEOUT_NO_PRICE` (`:2653`) vyjmou
   klíče `research` a `research_close`. Pro následné účinky (`:3382`, včetně recovery) se předá očištěná kopie
-  `entry["position"]`. Výzkumná metadata zůstanou jen v otevřeném JSON a v tabulce `paper_close_research`
-  (rev. 13). Pole `position` close žurnálu je stejné jako s vypnutým flagem.
+  `entry["position"]`. Výzkumná metadata zůstanou jen v otevřeném JSON a v tabulce `research_close` žurnálu
+  rozhodnutí (rev. 16). Pole `position` close žurnálu je stejné jako s vypnutým flagem.
   E1 porovná se stavem s vypnutým flagem:
   - skutečný argument Firebase `.add()`;
   - argument `learner.record_close()`;
@@ -850,8 +851,8 @@ Exportér proto živé DB nikdy neotevírá přes SQLite a nedrží na nich žá
     - **pro konečný export** se pořídí až po `period_end` (`T_end + 3 h`) a `end_kind`.
 - **Výzkumná pole executoru (rev. 11/13)** zapisuje executor jen při zapnutém flagu (A3):
   - u otevřených pozic v JSON;
-  - u close v tabulce `paper_close_research` close žurnálu (rev. 13), spojené podle `trade_id`. Pole `position`
-    je provozní a nic z nich neobsahuje.
+  - u close v tabulce `research_close` žurnálu rozhodnutí (rev. 16), spojené podle `trade_id`. Čte se z kopie DB
+    žurnálu pořízené po `period_end` (výše). Pole `position` close žurnálu je provozní a nic z nich neobsahuje.
 
   Pole:
   - `research.boot_id`, `research.pid`, `research.proc_nonce` (rev. 13);
@@ -860,7 +861,7 @@ Exportér proto živé DB nikdy neotevírá přes SQLite a nedrží na nich žá
   - `research.ref`: `run_id`, `attempt_seq`, `collecting_at_boundary` z pipeline, nebo `NULL`;
   - u close `research_close.{boot_id, pid, proc_nonce, mono_ns}`.
 
-  Řádek close žurnálu bez řádku `paper_close_research` (nebo naopak) znamená u člena chybějící pole `research`.
+  Řádek close žurnálu bez řádku `research_close` (nebo naopak) znamená u člena chybějící pole `research`.
 - **Fáze TEST v monotónním čase (rev. 11):**
   - krok fitu na serveru zapíše do hashovaného souboru parametrů `freeze = (boot_id, mono_ns, wall)`;
   - `TEST_start_mono = freeze.mono_ns + (T0+22 d − freeze.wall)`, `T_end_mono = TEST_start_mono + 28 d`;
@@ -960,7 +961,7 @@ Exportér proto živé DB nikdy neotevírá přes SQLite a nedrží na nich žá
   a `outcome` se berou z téže kopie.
   - **Sesouhlasení původu P/L (rev. 13).** Každý řádek `pnl_known = 1` člena TEST musí mít v close žurnálu
     R1 ∪ R2 potvrzený close hlavního běhu:
-    - řádek `paper_close_journal` a `paper_close_research` se stejným `trade_id`;
+    - řádek `paper_close_journal` a řádek `research_close` žurnálu rozhodnutí (rev. 16) se stejným `trade_id`;
     - `research_close.(boot_id, pid, proc_nonce)` = hlavní běh;
     - `closed_trade` bez `learning_skipped`, bez `quarantined` a s `exit_reason ≠ TIMEOUT_NO_PRICE`. To jsou
       větve, které projekci záměrně nezapisují (`paper_trade_executor.py:3354`, `:2658`).
@@ -1094,8 +1095,9 @@ s `entry_ts` v TRAIN, `scoreable=1` a `label_known`. Projekce P/L není podmínk
   P1, P3 a P4.
 
 **Hashe:**
-- **před `T0`** SHA-256 tohoto návrhu, všech nasazených instalovaných souborů (§E4: nový modul a šest
-  hookovaných souborů, které určují `src`, hranici, kotvu, důvod učení a výzkumná pole executoru), kódu modelu, vyhodnocovacího skriptu,
+- **před `T0`** SHA-256 tohoto návrhu, všech nasazených instalovaných souborů (§E4: nový modul a pět
+  hookovaných souborů, které určují `src`, hranici, kotvu, důvod učení a výzkumná pole executoru; rev. 16:
+  `paper_close_journal.py` se nemění a hashuje se jako nezměněný), kódu modelu, vyhodnocovacího skriptu,
   **exportéru a jednotky jeho časovače**, jednotky a skriptu dohledu DB (rev. 14) (pravidlo prvního automatického pokusu, pořadí kroků, pořadí ID podle
   `trade_id`). Vše se uloží do `_workspace/`;
 - **po fitu a před TEST** zvlášť SHA-256 naučených transformací, sloupců, koeficientů a číselného prahu.
@@ -1346,7 +1348,7 @@ pohybu po stopu.
 
            Projekce u close bez projekce → `INSUFFICIENT_DATA`. Totéž platí pro:
            - známé ID s rozporným `pnl_pct`, `pnl_usd`, `outcome` nebo časem;
-           - projekci bez řádku `paper_close_research`;
+           - projekci bez řádku `research_close`;
            - projekci u `quarantined`;
          - **(rev. 13) mapovací funkce:** hodnoty, které evaluátor odvodí z `closed_trade` close žurnálu, jsou
            přesně shodné se skutečně zapsaným řádkem `closed_trades` pro běžný close i recovery (souhlas na 100 %
@@ -1374,22 +1376,22 @@ pohybu po stopu.
            131 072 znaků. `current_reason()` a `pacing_reason()` dávají s flagem zapnutým i vypnutým stejný výsledek
            (`allow`). Pozice s 131 073 znaky dál dává `oversized_probe_position` (zachovaný test
            `tests/test_paper_learning_budget.py:258`);
-         - `prepare` s `research` zapíše provozní řádek a po jeho commitu výzkumný řádek ve vlastní transakci
-           (rev. 15). Provozní bajty, SQL i návratová hodnota se shodují s během bez flagu. Při obnově se nic
-           nepřepíše;
-         - **(rev. 14/15) injekce chyby jen do výzkumného zápisu** se skutečným `prepare` a obsluhou chyb executoru,
+         - **(rev. 16) close žurnál beze změny:** se zapnutým flagem jsou bajty souboru close žurnálu, jeho SQL
+           (trace callback), `page_count` a návratové hodnoty `prepare` shodné s během bez flagu u běžného close,
+           `TIMEOUT_NO_PRICE` i recovery. **Protipříklad R15 §1:** close žurnál s `max_page_count` na hranici, kdy
+           další provozní close potřebuje novou stránku. Výsledek dalšího close je s flagem i bez něj stejný;
+         - **(rev. 16) injekce chyby jen do výzkumného zápisu** se skutečným `prepare` a obsluhou chyb executoru,
            u běžného close i `TIMEOUT_NO_PRICE`. Injektované chyby:
-           - zakázaný `INSERT` do `paper_close_research`;
-           - chyba serializace;
-           - **`SQLITE_FULL` u výzkumného `INSERT`**, když se provozní řádek vešel (malý `max_page_count`);
-           - selhaný `ROLLBACK`;
-           - pád procesu mezi oběma commity;
-           - volno pod rezervou A5 (výzkumný krok přeskočen).
+           - plná prioritní fronta žurnálu (`queue.Full`);
+           - zastavený žurnál;
+           - výjimka při sestavení záznamu;
+           - `SQLITE_FULL` a jiná chyba writeru žurnálu;
+           - pád procesu po `prepare` a před dávkou writeru.
            Očekává se:
            - právě jeden potvrzený provozní řádek se stejnými bajty jako bez flagu;
-           - jedna finalizace a stav PAPER `READY`;
+           - jedna finalizace a stav PAPER `READY`. U pádu se ověří **po restartu**;
            - další `open_paper_position()` projde;
-           - `research_write_errors = 1`;
+           - `research_write_errors` se zvýší u chyb, při kterých proces čítač stihl zvýšit;
            - u člena TEST chybí výzkumný doklad → `INSUFFICIENT_DATA`.
 
            Skutečná chyba provozního `INSERT` nebo commitu dál vede k `FAILED` jako bez flagu;
@@ -1438,7 +1440,7 @@ pohybu po stopu.
      v `tmp_path`, ne na produkčních souborech. Překročení = nové posouzení před aktivací;
    - **dry run P3/P4 před `T0`:** exportér nad kopiemi pořízenými během `pre_t0` ověří:
      - souvislou řadu `open_seq` pro `MainPID` a jeho `proc_nonce` (rev. 13);
-     - `research_close` (`paper_close_research`) u všech close;
+     - `research_close` (tabulka žurnálu rozhodnutí, rev. 16) u všech close;
      - sesouhlasení všech projekcí s close hlavního běhu (rev. 13);
      - kroky 0 a 3a kopie na serveru: kanonickou cestu, `st_nlink = 1` a jediného držitele `MainPID`;
      - **(rev. 14)** dohled `fanotify` za celé `pre_t0` bez záznamu `foreign_db_write`, `gap` a `overflow`.
@@ -1453,8 +1455,8 @@ pohybu po stopu.
    - rozdíl = stop a hlášení.
 4. **Nasazení a převzetí:**
    - **instalované soubory:** `market_stream.py`, `p0_8_plus_live_pipeline.py`, `p0_8_plus_shadow_evaluator.py`,
-     `paper_trade_executor.py`, `paper_source_learning.py`, `paper_close_journal.py` (rev. 13: volitelný argument
-     `research` v `prepare`), nový modul;
+     `paper_trade_executor.py`, `paper_source_learning.py`, nový modul. `paper_close_journal.py` se od rev. 16
+     nemění;
    - **review** zahrnuje instalované soubory, testy a `tests/conftest.py` a samostatně změny nasazovacího nástroje:
      allowlist souborů a klíčů (`deploy/research_eval/deploy_bot_files.sh:55`, `deploy_pinned.sh:38`), validátor
      flagu (`deploy_env_check.py:123`) a instalaci nového souboru;
@@ -1648,3 +1650,10 @@ pohybu po stopu.
 | 1 `SQLITE_FULL` u výzkumného `INSERT` vrátí celou transakci a zablokuje PAPER | A3: výzkumný řádek ve vlastní transakci až po provozním commitu (provozní `prepare` beze změny); obal `try/except`, `ROLLBACK` v dalším `try`, nic se nepropaguje; přeskočení při volnu pod rezervou A5; pád mezi commity → chybějící doklad → `INSUFFICIENT_DATA`; E1 `SQLITE_FULL`, selhaný `ROLLBACK`, pád mezi commity, nízké volno |
 | 2 nezpracovaná událost `fanotify` ve frontě při čtení logu | §B dohled: `instance_nonce`, vyčtení fronty do `EAGAIN` a pak `fsync` nálezů a záznam `drained`; export čeká na `drained` s `drain_start_mono > t_last_read_mono` téže instance (nejvýš 5 min, jinak `INSUFFICIENT_DATA`); E1 pozdržené zpracování za R2 |
 | NIT `outcome` při `pnl_pct = None` | §B `pnl_known`: náhradní klasifikace jen při `pnl_pct` různém od `None`, jinak `NULL` |
+
+## Q. Mapování re-review R15 → rev. 16
+
+| R15 | Rev. 16 |
+|---|---|
+| 1 úspěšný výzkumný zápis spotřebuje stránku close žurnálu a zablokuje další provozní close | A3: `research_close` jde přes `put_nowait` do prioritní fronty žurnálu rozhodnutí a do jeho DB (kontrola disku A5). `paper_close_journal.py` beze změny, close žurnál bajtově i stránkově shodný s během bez flagu; §B čte `research_close` z kopie DB žurnálu po `period_end`; E1 protipříklad `max_page_count` na hranici, trace SQL a `page_count`; E4 bez `paper_close_journal.py` mezi měněnými soubory |
+| NIT pád mezi commity, čítač | E1: pád po `prepare` a před dávkou writeru ověřen po restartu (jedna finalizace, `READY`, chybějící doklad); čítač jen u chyb, při kterých ho proces stihl zvýšit |
