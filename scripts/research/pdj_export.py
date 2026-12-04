@@ -81,48 +81,71 @@ class Env:
 
 
 # ── dbwatch log rules (§B Dohled rev. 14/15) ─────────────────────────────────────────────────────────────
+RECORD_TYPES = ("start", "heartbeat", "finding", "drained")
+KNOWN_FINDINGS = HOT_KINDS + ("mainpid_change",)
+
+
 def parse_dbwatch(raw: bytes) -> List[dict]:
     out = []
     for line in raw.decode("utf-8").splitlines():
         if line.strip():
-            rec = json.loads(line)
-            need(isinstance(rec, dict) and isinstance(rec.get("type"), str), "dbwatch_log_malformed")
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                raise Insufficient("dbwatch_log_malformed")
+            need(isinstance(rec, dict) and rec.get("type") in RECORD_TYPES, "dbwatch_log_malformed")
             out.append(rec)
     return out
 
 
-def dbwatch_verdict(records: List[dict], takeover_mono: int, t_last_read_mono: int) -> Optional[dict]:
+def _int(v) -> bool:
+    return type(v) is int
+
+
+def dbwatch_verdict(records: List[dict], takeover_mono: int, t_last_read_mono: int, now_mono: int
+                    ) -> Optional[dict]:
     """The accepted drained record, or None while it is still missing. Raises Insufficient on any finding.
 
-    - exactly one watcher instance runs since takeover: its start precedes takeover_mono and no later start
-      exists (every later start is a gap);
-    - heartbeats of that instance are never more than 5 min apart from takeover to the drained record;
-    - accepted drained: same instance_nonce and drain_start_mono > t_last_read_mono;
-    - any foreign_db_write / overflow / db_replaced / nlink_changed / gap from takeover to it -> INSUFFICIENT."""
+    - one watcher instance since takeover: its start precedes takeover_mono, no later start (= gap);
+    - accepted drained (first in log order): same instance_nonce, t_last < drain_start <= drain_end <= now,
+      and drain_end within 5 min of the last read;
+    - every finding logged before that drained record (log order, whatever its own time) from takeover on
+      is judged: foreign_db_write / overflow / db_replaced / nlink_changed / gap, an unknown kind or an
+      invalid time -> INSUFFICIENT; mainpid_change is recorded only (P1 decides);
+    - real heartbeats of that instance are never more than 5 min apart from takeover to drain_start."""
     starts = [r for r in records if r["type"] == "start"]
-    before = [r for r in starts if isinstance(r.get("mono"), int) and r["mono"] < takeover_mono]
+    need(all(_int(r.get("mono")) for r in starts), "dbwatch_start_time_invalid")
+    before = [r for r in starts if r["mono"] < takeover_mono]
     need(bool(before), "dbwatch_no_start_before_takeover")
     nonce = before[-1].get("instance_nonce")
     need(isinstance(nonce, str) and bool(nonce), "dbwatch_nonce_missing")
-    need(not [r for r in starts if isinstance(r.get("mono"), int) and r["mono"] >= takeover_mono],
-         "dbwatch_restart_after_takeover")
-    drained = next((r for r in records if r["type"] == "drained" and r.get("instance_nonce") == nonce
-                    and isinstance(r.get("drain_start_mono"), int) and r["drain_start_mono"] > t_last_read_mono),
-                   None)
-    if drained is None:
+    need(not [r for r in starts if r["mono"] >= takeover_mono], "dbwatch_restart_after_takeover")
+    idx = None
+    for i, r in enumerate(records):
+        if r["type"] == "drained" and r.get("instance_nonce") == nonce:
+            ds, de = r.get("drain_start_mono"), r.get("drain_end_mono")
+            if _int(ds) and _int(de) and t_last_read_mono < ds <= de <= now_mono:
+                idx = i
+                break
+    if idx is None:
         return None
-    upto = drained["drain_start_mono"]
-    last_beat = takeover_mono
-    for r in records:
-        mono = r.get("mono") if r["type"] != "drained" else r.get("drain_end_mono")
-        if not isinstance(mono, int) or mono < takeover_mono or mono > upto:
+    drained = records[idx]
+    need(drained["drain_end_mono"] <= t_last_read_mono + DRAIN_WAIT_NS, "dbwatch_drained_late")
+    for r in records[:idx]:
+        if r["type"] != "finding":
             continue
-        if r["type"] == "finding" and r.get("kind") in HOT_KINDS:
-            raise Insufficient("dbwatch_" + str(r.get("kind")))
-        if r["type"] in ("heartbeat", "drained") and r.get("instance_nonce") == nonce:
-            need(mono - last_beat <= 5 * MIN_NS, "dbwatch_heartbeat_gap")
-            last_beat = mono
-    need(upto - last_beat <= 5 * MIN_NS, "dbwatch_heartbeat_gap")
+        need(_int(r.get("mono")), "dbwatch_finding_time_invalid")
+        if r["mono"] < takeover_mono:
+            continue
+        need(r.get("kind") in KNOWN_FINDINGS, "dbwatch_unknown_finding")
+        if r["kind"] in HOT_KINDS:
+            raise Insufficient("dbwatch_" + r["kind"])
+    upto = drained["drain_start_mono"]
+    beats = sorted(r["mono"] for r in records[:idx] if r["type"] == "heartbeat"
+                   and r.get("instance_nonce") == nonce and _int(r.get("mono"))
+                   and takeover_mono <= r["mono"] <= upto)
+    points = [takeover_mono] + beats + [upto]
+    need(all(b - a <= 5 * MIN_NS for a, b in zip(points, points[1:])), "dbwatch_heartbeat_gap")
     return drained
 
 
@@ -135,6 +158,37 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def _open_excl(path: str, mode: int = 0o600) -> int:
+    """Exclusive create that never follows a symbolic link (O_EXCL fails on any existing entry)."""
+    return os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), mode)
+
+
+def write_json_replace(path: str, obj) -> None:
+    """Write via an exclusively created temp file in the same directory, then rename over the target."""
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix=".tmp.", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, sort_keys=True, indent=1)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+
+
+def verify_manifest(root: str) -> None:
+    man = os.path.join(root, "manifest.sha256")
+    need(os.path.isfile(man) and not os.path.islink(man), "manifest_missing")
+    with open(man, encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                digest, rel = line.rstrip("\n").split("  ", 1)
+                full = os.path.join(root, rel)
+                need(not os.path.islink(full) and sha256_file(full) == digest, "manifest_mismatch:" + rel)
+
+
 def write_manifest(root: str) -> None:
     lines = []
     for dirpath, _dirs, files in os.walk(root):
@@ -144,12 +198,17 @@ def write_manifest(root: str) -> None:
             full = os.path.join(dirpath, name)
             lines.append("%s  %s" % (sha256_file(full), os.path.relpath(full, root).replace("\\", "/")))
     lines.sort(key=lambda l: l.split("  ", 1)[1])
-    tmp = os.path.join(root, ".manifest.tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, os.path.join(root, "manifest.sha256"))
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix=".tmp.", dir=root)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, os.path.join(root, "manifest.sha256"))
+    finally:
+        if os.path.lexists(tmp):
+            os.remove(tmp)
 
 
 def quick_check(path: str) -> bool:
@@ -180,10 +239,16 @@ def seal_db(path: str) -> None:
 
 
 def write_bytes(path: str, data: bytes) -> None:
-    with open(path, "xb") as fh:
+    with os.fdopen(_open_excl(path), "wb") as fh:
         fh.write(data)
         fh.flush()
         os.fsync(fh.fileno())
+
+
+def real_dir(path: str) -> bool:
+    """An existing directory reached without any symbolic link in its path."""
+    ap = os.path.abspath(path)
+    return os.path.isdir(ap) and os.path.realpath(ap) == ap
 
 
 # ── export ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -225,7 +290,7 @@ class Exporter:
         def go():
             dst = os.path.join(self.root, sub, name)
             for attempt in range(1, COPY_ATTEMPTS + 1):
-                if os.path.exists(dst):
+                if os.path.lexists(dst):
                     os.remove(dst)                     # a discarded attempt never stays in the archive
                 res = e.copy_db_once(e.paths[key], dst)
                 if res.ok and quick_check(dst):
@@ -233,7 +298,7 @@ class Exporter:
                     return
                 read.setdefault("discarded", []).append({"file": name, "attempt": attempt,
                                                          "reason": res.reason or "quick_check"})
-                if os.path.exists(dst):
+                if os.path.lexists(dst):
                     os.remove(dst)
                 if attempt < COPY_ATTEMPTS:
                     e.sleep(1.0)
@@ -247,30 +312,29 @@ class Exporter:
 
     def run(self) -> dict:
         """First automatic attempt only. Returns the status dict also written into meta.json."""
-        os.makedirs(self.root, exist_ok=True)
+        parent = os.path.dirname(os.path.abspath(self.root))
+        if not real_dir(parent):
+            return {"status": "refused", "reason": "archive_parent_not_a_real_directory"}
         try:
-            fd = os.open(os.path.join(self.root, "attempt.started"), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.mkdir(self.root, 0o700)                 # private and new: an existing root = not the first attempt
         except FileExistsError:
             return {"status": "refused", "reason": "not_the_first_attempt"}
-        os.close(fd)
+        os.close(_open_excl(os.path.join(self.root, "attempt.started")))
         try:
             status = self._run()
         except Insufficient as exc:
             status = {"status": INSUFFICIENT, "reason": str(exc)}
         self.meta["status"] = status
-        meta_path = os.path.join(self.root, "meta.json")
-        with open(meta_path + ".tmp", "w", encoding="utf-8") as fh:
-            json.dump(self.meta, fh, sort_keys=True, indent=1)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(meta_path + ".tmp", meta_path)
+        write_json_replace(os.path.join(self.root, "meta.json"), self.meta)
         write_manifest(self.root)
         return status
 
     def _run(self) -> dict:
         e = self.env
         self._in_window()
-        sizes = sum(e.size_of(e.paths[k]) for k in ("json", "closes", "cache"))
+        reads = 2 if self.kind == "final" else 1
+        sizes = (reads * (e.size_of(e.paths["json"]) + e.size_of(e.paths["closes"])) + e.size_of(e.paths["cache"])
+                 + e.size_of(e.paths["journal"]))      # every copy this export and its finalize will take
         need(e.free_bytes(self.root) >= 6 * GIB + 3 * sizes, "archive_space")
         for sub in (("R1", "R2") if self.kind == "final" else ("R1",)):
             os.makedirs(os.path.join(self.root, sub))
@@ -291,15 +355,23 @@ class Exporter:
             t_last = r2["end_mono"]
             need(r2["end_wall"] <= window(self.kind, self.T0)[1], "read_ended_after_window")
         else:
-            need(r1["end_wall"] <= window(self.kind, self.T0)[1], "read_ended_after_window")
             dst = os.path.join(self.root, "decision_journal.sqlite")
-            self.env.backup_journal(dst)
-            seal_db(dst)
+            need(not os.path.lexists(dst), "journal_copy_exists")
+            jb: dict = {}
+
+            def backup():
+                self.env.backup_journal(dst)
+                seal_db(dst)
+            self._step(jb, "journal_backup", backup)
+            self.meta["journal_copy"] = jb
+            lo, hi = window(self.kind, self.T0)
+            need(lo <= r1["start_wall"] and r1["end_wall"] <= hi and lo <= jb["start_wall"]
+                 and jb["end_wall"] <= hi, "read_ended_after_window")
         self.meta["t_last_read_mono"] = t_last
         deadline = t_last + DRAIN_WAIT_NS
         while True:
             raw = e.read_dbwatch_log()
-            drained = dbwatch_verdict(parse_dbwatch(raw), self.takeover_mono, t_last)
+            drained = dbwatch_verdict(parse_dbwatch(raw), self.takeover_mono, t_last, e.mono_ns())
             if drained is not None:
                 write_bytes(os.path.join(self.root, "dbwatch.log"), raw)
                 self.meta["dbwatch"] = {"drained": drained}
@@ -309,28 +381,44 @@ class Exporter:
         return {"status": "archived" if self.kind == "train" else "archived_pending_journal"}
 
 
-def finalize(env: Env, root: str, T0: float, end_kind: Callable[[], Optional[str]]) -> dict:
-    """Final export only: add the decision-journal copy after period_end and a set end_kind, then reseal."""
+def finalize(env: Env, root: str, T0: float) -> dict:
+    """Final export only: verify the sealed archive, then add the decision-journal copy after period_end
+    (taken from the archive's own T0) when the journal run of the export boot has an end_kind, and reseal."""
+    try:
+        verify_manifest(root)
+    except Insufficient as exc:
+        return {"status": INSUFFICIENT, "reason": str(exc)}
     with open(os.path.join(root, "meta.json"), encoding="utf-8") as fh:
         meta = json.load(fh)
-    if meta.get("status", {}).get("status") != "archived_pending_journal":
+    if meta.get("kind") != "final" or meta.get("status", {}).get("status") != "archived_pending_journal":
         return {"status": "refused", "reason": "export_not_archived"}
-    if env.wall() < period_end(T0):
+    if meta.get("T0") != T0:
+        return {"status": "refused", "reason": "T0_mismatch"}
+    if env.wall() < period_end(meta["T0"]):
         return {"status": "refused", "reason": "before_period_end"}
-    if not end_kind():
-        return {"status": INSUFFICIENT, "reason": "journal_end_kind_missing"}
     dst = os.path.join(root, "decision_journal.sqlite")
-    if os.path.exists(dst):
+    if os.path.lexists(dst):
         return {"status": "refused", "reason": "journal_copy_exists"}
+    if env.free_bytes(root) < 6 * GIB + 3 * env.size_of(env.paths["journal"]):
+        return {"status": INSUFFICIENT, "reason": "archive_space"}
     env.backup_journal(dst)
     seal_db(dst)
     if not quick_check(dst):
         os.remove(dst)
         return {"status": INSUFFICIENT, "reason": "journal_copy_quick_check"}
+    boot = meta.get("reads", {}).get("R1", {}).get("boot_id")
+    from pathlib import Path
+    conn = sqlite3.connect(Path(dst).resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+    try:
+        row = conn.execute("SELECT end_kind FROM runs WHERE boot_id=? ORDER BY run_id DESC LIMIT 1",
+                           (boot,)).fetchone()
+    finally:
+        conn.close()
+    if row is None or not row[0]:
+        os.remove(dst)
+        return {"status": INSUFFICIENT, "reason": "journal_end_kind_missing"}
     meta["status"] = {"status": "archived"}
-    meta["journal_copy"] = {"wall": env.wall(), "mono": env.mono_ns()}
-    with open(os.path.join(root, "meta.json.tmp"), "w", encoding="utf-8") as fh:
-        json.dump(meta, fh, sort_keys=True, indent=1)
-    os.replace(os.path.join(root, "meta.json.tmp"), os.path.join(root, "meta.json"))
+    meta["journal_copy"] = {"wall": env.wall(), "mono": env.mono_ns(), "end_kind": row[0]}
+    write_json_replace(os.path.join(root, "meta.json"), meta)
     write_manifest(root)
     return meta["status"]

@@ -38,6 +38,9 @@ class Host:
             c = sqlite3.connect(self.paths[k])
             c.execute("CREATE TABLE t(x)")
             c.execute("INSERT INTO t VALUES (1)")
+            if k == "journal":
+                c.execute("CREATE TABLE runs(run_id INTEGER PRIMARY KEY, boot_id TEXT, end_kind TEXT)")
+                c.execute("INSERT INTO runs VALUES (1, 'boot', 'clean')")
             c.commit()
             c.close()
         self.log = log
@@ -65,15 +68,22 @@ class Host:
                 fh.write(b"\xff" * 200)
         return ex.CopyResult(True)
 
-    def default_log(self):
-        nonce = "n" * 32
+    def now(self):
+        return self.mono0 + int(self.t * NS)
+
+    def default_log(self, stall_after=None):
+        """What a watcher would have logged by now: heartbeat every 60 s, a drained pass every 5 s."""
+        nonce, now = "n" * 32, self.now()
         recs = [{"type": "start", "instance_nonce": nonce, "mono": TAKEOVER - NS}]
-        recs += [{"type": "heartbeat", "instance_nonce": nonce, "mono": m}
-                 for m in range(TAKEOVER, self.mono0 + int((self.t + 4000) * NS), 60 * NS)]
-        last = recs[-1]["mono"]
-        recs.append({"type": "drained", "instance_nonce": nonce, "drain_start_mono": last + NS,
-                     "drain_end_mono": last + 2 * NS})
-        return recs
+        events = [(m, {"type": "heartbeat", "instance_nonce": nonce, "mono": m})
+                  for m in range(TAKEOVER, now + 1, 60 * NS)]
+        for m in range(TAKEOVER, now + 1, 5 * NS):
+            if stall_after is not None and m > stall_after:
+                break
+            if m + NS // 10 <= now:
+                events.append((m + NS // 10, {"type": "drained", "instance_nonce": nonce, "drain_start_mono": m,
+                                              "drain_end_mono": m + NS // 10}))
+        return recs + [r for _m, r in sorted(events, key=lambda x: x[0])]
 
     def read_log(self):
         recs = self.log(self) if callable(self.log) else self.default_log()
@@ -100,7 +110,7 @@ def test_train_export_archives_and_loads(tmp_path):
     meta = json.load(open(os.path.join(root, "meta.json")))
     assert meta["kind"] == "train" and meta["reads"]["R1"]["t1_mono"] < meta["reads"]["R1"]["end_mono"]
     assert [s["name"] for s in meta["steps"]] == ["R1:json", "R1:paper_open_positions.closes.sqlite",
-                                                  "R1:cache.sqlite"]
+                                                  "R1:cache.sqlite", "journal_backup"]
     ev.verify_archive_manifest(root, ev.REQUIRED["train"])
     assert os.path.isfile(os.path.join(root, "dbwatch.log"))
 
@@ -111,10 +121,10 @@ def test_final_export_r2_three_minutes_after_r1_then_finalize(tmp_path):
     meta = json.load(open(os.path.join(root, "meta.json")))
     r1, r2 = meta["reads"]["R1"], meta["reads"]["R2"]
     assert r2["start_mono"] >= r1["end_mono"] + 3 * ex.MIN_NS
-    assert ex.finalize(h.env(), root, T0, lambda: "clean") == {"status": "refused", "reason": "before_period_end"}
+    assert ex.finalize(h.env(), root, T0) == {"status": "refused", "reason": "before_period_end"}
     h.t += ex.period_end(T0) - h.wall0
-    assert ex.finalize(h.env(), root, T0, lambda: None)["reason"] == "journal_end_kind_missing"
-    assert ex.finalize(h.env(), root, T0, lambda: "clean") == {"status": "archived"}
+    assert ex.finalize(h.env(), root, T0 - 1) == {"status": "refused", "reason": "T0_mismatch"}
+    assert ex.finalize(h.env(), root, T0) == {"status": "archived"}
     ev.verify_archive_manifest(root, ev.REQUIRED["final"])
 
 
@@ -156,7 +166,7 @@ def test_unparseable_json(tmp_path):
     assert status["reason"] == "json_unparseable"
 
 
-def _log_with(extra=None, nonce_drained=None, drain_start_delta=10 * NS, restart=False, gap=False):
+def _log_with(extra=None, nonce_drained=None, restart=False, gap=False):
     def make(h):
         recs = h.default_log()
         if extra:
@@ -166,9 +176,10 @@ def _log_with(extra=None, nonce_drained=None, drain_start_delta=10 * NS, restart
         if gap:
             recs = [r for r in recs if not (r["type"] == "heartbeat" and TAKEOVER + 100 * NS < r["mono"]
                                             < TAKEOVER + 900 * NS)]
-        d = recs[-1]
         if nonce_drained:
-            d["instance_nonce"] = nonce_drained
+            for r in recs:
+                if r["type"] == "drained":
+                    r["instance_nonce"] = nonce_drained
         return recs
     return make
 
@@ -191,8 +202,9 @@ def test_drained_must_start_after_last_read():
             {"type": "heartbeat", "instance_nonce": "n", "mono": TAKEOVER + NS},
             {"type": "drained", "instance_nonce": "n", "drain_start_mono": TAKEOVER + 2 * NS,
              "drain_end_mono": TAKEOVER + 3 * NS}]
-    assert ex.dbwatch_verdict(recs, TAKEOVER, TAKEOVER + 2 * NS) is None          # not strictly after
-    assert ex.dbwatch_verdict(recs, TAKEOVER, TAKEOVER + NS)["drain_start_mono"] == TAKEOVER + 2 * NS
+    now = TAKEOVER + 10 * NS
+    assert ex.dbwatch_verdict(recs, TAKEOVER, TAKEOVER + 2 * NS, now) is None          # not strictly after
+    assert ex.dbwatch_verdict(recs, TAKEOVER, TAKEOVER + NS, now)["drain_start_mono"] == TAKEOVER + 2 * NS
 
 
 def test_finding_before_takeover_is_ignored():
@@ -201,4 +213,96 @@ def test_finding_before_takeover_is_ignored():
             {"type": "heartbeat", "instance_nonce": "n", "mono": TAKEOVER + NS},
             {"type": "drained", "instance_nonce": "n", "drain_start_mono": TAKEOVER + 2 * NS,
              "drain_end_mono": TAKEOVER + 3 * NS}]
-    assert ex.dbwatch_verdict(recs, TAKEOVER, TAKEOVER + NS) is not None
+    assert ex.dbwatch_verdict(recs, TAKEOVER, TAKEOVER + NS, TAKEOVER + 10 * NS) is not None
+
+
+
+# ── round-2 regressions (Codex review 3a-2 round 1) ──────────────────────────────────────────────────────
+def test_finding_logged_before_drained_counts_even_with_later_time():
+    recs = [{"type": "start", "instance_nonce": "n", "mono": 0},
+            {"type": "heartbeat", "instance_nonce": "n", "mono": TAKEOVER + NS},
+            {"type": "finding", "kind": "foreign_db_write", "mono": TAKEOVER + 9 * NS},     # processed late
+            {"type": "drained", "instance_nonce": "n", "drain_start_mono": TAKEOVER + 5 * NS,
+             "drain_end_mono": TAKEOVER + 10 * NS}]
+    with pytest.raises(ex.Insufficient, match="dbwatch_foreign_db_write"):
+        ex.dbwatch_verdict(recs, TAKEOVER, TAKEOVER + 2 * NS, TAKEOVER + 20 * NS)
+
+
+def test_unknown_finding_and_invalid_time():
+    base = [{"type": "start", "instance_nonce": "n", "mono": 0},
+            {"type": "heartbeat", "instance_nonce": "n", "mono": TAKEOVER + NS}]
+    tail = [{"type": "drained", "instance_nonce": "n", "drain_start_mono": TAKEOVER + 5 * NS,
+             "drain_end_mono": TAKEOVER + 6 * NS}]
+    with pytest.raises(ex.Insufficient, match="dbwatch_unknown_finding"):
+        ex.dbwatch_verdict(base + [{"type": "finding", "kind": "weird", "mono": TAKEOVER + 2 * NS}] + tail,
+                           TAKEOVER, TAKEOVER + 2 * NS, TAKEOVER + 20 * NS)
+    with pytest.raises(ex.Insufficient, match="dbwatch_finding_time_invalid"):
+        ex.dbwatch_verdict(base + [{"type": "finding", "kind": "gap", "mono": "x"}] + tail,
+                           TAKEOVER, TAKEOVER + 2 * NS, TAKEOVER + 20 * NS)
+
+
+def test_drained_records_do_not_mask_missing_heartbeats():
+    recs = [{"type": "start", "instance_nonce": "n", "mono": 0}]
+    recs += [{"type": "drained", "instance_nonce": "n", "drain_start_mono": TAKEOVER + k * 5 * NS,
+              "drain_end_mono": TAKEOVER + k * 5 * NS + 1} for k in range(1, 200)]
+    with pytest.raises(ex.Insufficient, match="dbwatch_heartbeat_gap"):
+        ex.dbwatch_verdict(recs, TAKEOVER, TAKEOVER + 600 * NS, TAKEOVER + 2000 * NS)
+
+
+def test_drained_in_the_future_or_late():
+    recs = [{"type": "start", "instance_nonce": "n", "mono": 0},
+            {"type": "heartbeat", "instance_nonce": "n", "mono": TAKEOVER + NS},
+            {"type": "drained", "instance_nonce": "n", "drain_start_mono": TAKEOVER + 2 * NS,
+             "drain_end_mono": TAKEOVER + 50 * NS}]
+    assert ex.dbwatch_verdict(recs, TAKEOVER, TAKEOVER + NS, TAKEOVER + 10 * NS) is None   # end after now
+    late = [dict(r) for r in recs]
+    late[2].update(drain_start_mono=TAKEOVER + 2 * NS, drain_end_mono=TAKEOVER + 400 * NS)
+    late.insert(2, {"type": "heartbeat", "instance_nonce": "n", "mono": TAKEOVER + 2 * NS})
+    with pytest.raises(ex.Insufficient, match="dbwatch_drained_late"):
+        ex.dbwatch_verdict(late, TAKEOVER, TAKEOVER + NS, TAKEOVER + 500 * NS)
+
+
+def test_stalled_watcher_times_out(tmp_path):
+    _h, _root, status = export(tmp_path, log=lambda h: h.default_log(stall_after=TAKEOVER))
+    assert status == {"status": ex.INSUFFICIENT, "reason": "dbwatch_not_drained_within_5_min"}
+
+
+def test_train_backup_after_window_refused(tmp_path):
+    lo, hi = ex.window("train", T0)
+    _h, _root, status = export(tmp_path, wall_start=hi - 0.05)
+    assert status == {"status": ex.INSUFFICIENT, "reason": "read_ended_after_window"}
+
+
+def test_space_counts_every_copy(tmp_path):
+    h = Host(tmp_path)
+    with open(h.paths["journal"], "ab") as fh:
+        fh.write(b"\0" * 4096)
+    need = 6 * ex.GIB + 3 * sum(os.path.getsize(h.paths[k]) for k in ("json", "closes", "cache", "journal"))
+    h.free = need - 1
+    status = ex.Exporter(h.env(), "train", T0, str(tmp_path / "arch"), TAKEOVER).run()
+    assert status["reason"] == "archive_space"
+
+
+def test_finalize_refuses_changed_archive(tmp_path):
+    h, root, status = export(tmp_path, kind="final")
+    with open(os.path.join(root, "R1", "paper_open_positions.json"), "ab") as fh:
+        fh.write(b" ")
+    h.t += ex.period_end(T0) - h.wall0
+    assert ex.finalize(h.env(), root, T0)["reason"] == "manifest_mismatch:R1/paper_open_positions.json"
+
+
+def test_finalize_needs_end_kind_of_the_export_boot(tmp_path):
+    h, root, _status = export(tmp_path, kind="final")
+    c = sqlite3.connect(h.paths["journal"])
+    c.execute("UPDATE runs SET end_kind=NULL")
+    c.commit()
+    c.close()
+    h.t += ex.period_end(T0) - h.wall0
+    assert ex.finalize(h.env(), root, T0)["reason"] == "journal_end_kind_missing"
+    assert not os.path.exists(os.path.join(root, "decision_journal.sqlite"))
+
+
+def test_archive_parent_must_be_real(tmp_path):
+    h = Host(tmp_path)
+    status = ex.Exporter(h.env(), "train", T0, str(tmp_path / "missing" / "arch"), TAKEOVER).run()
+    assert status == {"status": "refused", "reason": "archive_parent_not_a_real_directory"}

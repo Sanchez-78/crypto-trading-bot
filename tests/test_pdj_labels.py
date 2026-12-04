@@ -13,6 +13,7 @@ NS = pdj.NS
 M0 = 1_000 * NS
 M1 = M0 + 20_000_000
 PX = 100.0
+WALL = 1_800_000_000.25
 
 
 def tick(seq, mono, mid, src="binance_ws", half=0.005):
@@ -54,10 +55,11 @@ def build(tmp, cases):
         label, why = lab.result(False)
         parts = pdj._pack_raw_parts(raw)
         conn.execute("INSERT INTO events(run_id, kind, trade_id, payload) VALUES (1,'attempt',?,?)",
-                     (tid, json.dumps({"status": "opened", "trade_id": tid, "anchor": {"m0": M0, "m1": M1}})))
+                     (tid, json.dumps({"status": "opened", "trade_id": tid,
+                                       "anchor": {"m0": M0, "m1": tweak.get("m1", M1), "entry_wall": WALL}})))
         conn.execute("INSERT INTO events(run_id, kind, trade_id, payload) VALUES (1,'open',?,?)",
-                     (tid, json.dumps({"trade_id": tid, "side": "BUY", "entry_price": PX})))
-        row = {"label": label, "unknown": why, "digest": lab.digest.hexdigest()}
+                     (tid, json.dumps({"trade_id": tid, "side": "BUY", "entry_price": PX, "entry_ts": WALL})))
+        row = {"label": label, "unknown": why, "digest": None if tweak.get("no_digest") else lab.digest.hexdigest()}
         if tweak.get("label") is not None:
             row["label"] = tweak["label"]
         conn.execute("INSERT INTO labels(run_id, trade_id, label, label_unknown, label_digest) VALUES (1,?,?,?,?)",
@@ -69,9 +71,9 @@ def build(tmp, cases):
         expected = [{"segment": p["segment"], "part": p["part"], "n": p["n"], "sha256": p["sha256"]} for p in parts]
         conn.execute("INSERT INTO path_complete(run_id, trade_id, completed, expected_parts, raw_truncated) "
                      "VALUES (1,?,1,?,?)", (tid, json.dumps(expected), int(tweak.get("truncated", 0))))
-        if tweak.get("note"):
+        for part in tweak.get("notes", (0,) if tweak.get("note") else ()):
             conn.execute("INSERT INTO notes(run_id, kind, payload) VALUES (1,'drop',?)",
-                         (pdj.drop_note_payload("path_parts", tid, "raw0", 0),))
+                         (pdj.drop_note_payload("path_parts", tid, "raw0", part),))
     conn.commit()
     conn.close()
     return path
@@ -115,3 +117,72 @@ def test_check_opens_read_only(tmp_path):
     before = open(path, "rb").read()
     pl.check(path)
     assert open(path, "rb").read() == before
+
+
+
+def filler(n=9000):
+    """Ticks long before the label window (seq 1..n): they only make raw0 span several parts."""
+    return [tick(1 + i, M0 - 200 * NS + i * 1_000_000, PX) for i in range(n)]
+
+
+def shifted(ticks, k):
+    out = []
+    for t in ticks:
+        t = list(t)
+        t[pdj.T_SEQ] += k
+        out.append(tuple(t))
+    return out
+
+
+def test_each_missing_part_needs_its_own_note(tmp_path):
+    ticks = filler() + shifted(series(down_at=30), 9000)
+    path = build(tmp_path, [("x", ticks, {"drop_parts": (0, 1), "notes": (0,)})])
+    assert pl.check(path)[(1, "x")] == {"label": None, "status": "unexplained_absence"}
+    p2 = tmp_path / "two"
+    p2.mkdir()
+    path2 = build(p2, [("x", ticks, {"drop_parts": (0, 1), "notes": (0, 1)})])
+    assert pl.check(path2)[(1, "x")] == {"label": 1, "status": "documented_absence"}
+
+
+def test_truncated_with_decisive_contradiction_is_conflict(tmp_path):
+    rest = tick(10_000, M0 + 30 * NS, PX, src="binance_rest")
+    path = build(tmp_path, [("x", series(down_at=30), {"truncated": 1})])
+    assert pl.check(path)[(1, "x")] == {"label": 1, "status": "documented_absence"}
+    p2 = tmp_path / "mixed"
+    p2.mkdir()
+    # the worker saw only ws ticks (label 1), the archived raw0 holds a REST tick in the window
+    import sqlite3 as sq
+    path2 = build(p2, [("x", series(down_at=30), {"truncated": 1})])
+    conn = sq.connect(path2)
+    raw = b"".join(pdj.RAW_STRUCT.pack(t[pdj.T_SEQ], t[pdj.T_MONO], t[pdj.T_BID], t[pdj.T_ASK],
+                                       pdj._SRC_CODE[t[pdj.T_SRC]]) for t in series(down_at=30) + [rest])
+    part = pdj._pack_raw_parts(raw)[0]
+    conn.execute("UPDATE path_parts SET n=?, sha256=?, data=? WHERE trade_id='x'", (part["n"], part["sha256"],
+                                                                                    part["data"]))
+    conn.execute("UPDATE path_complete SET expected_parts=? WHERE trade_id='x'",
+                 (json.dumps([{"segment": "raw0", "part": 0, "n": part["n"], "sha256": part["sha256"]}]),))
+    conn.commit()
+    conn.close()
+    assert pl.check(path2)[(1, "x")] == {"label": None, "status": "conflict"}
+
+
+def test_wide_anchor_is_conflict(tmp_path):
+    path = build(tmp_path, [("x", series(), {"m1": M0 + 100_000_000})])
+    assert pl.check(path)[(1, "x")]["label"] is None
+
+
+def test_missing_digest_on_complete_data_is_conflict(tmp_path):
+    path = build(tmp_path, [("x", series(down_at=30), {"no_digest": True})])
+    assert pl.check(path)[(1, "x")] == {"label": None, "status": "conflict"}
+
+
+def test_symlinked_journal_path_refused(tmp_path):
+    import pytest
+    path = build(tmp_path, [("x", series(), {})])
+    link = str(tmp_path / "alias.sqlite")
+    try:
+        os.symlink(path, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not available")
+    with pytest.raises(ValueError, match="journal_copy_path_not_a_real_file"):
+        pl.check(link)

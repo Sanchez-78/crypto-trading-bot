@@ -33,8 +33,12 @@ MODEL_SRC = "binance_ws"
 
 
 def ro_connect(path: str) -> sqlite3.Connection:
+    """Read-only, immutable, and only a real file reached without symbolic links (never a live DB alias)."""
     from pathlib import Path
-    conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+    ap = os.path.abspath(path)
+    if os.path.islink(ap) or os.path.realpath(ap) != ap or not os.path.isfile(ap):
+        raise ValueError("journal_copy_path_not_a_real_file")
+    conn = sqlite3.connect(Path(ap).as_uri() + "?mode=ro&immutable=1", uri=True)
     conn.execute("PRAGMA query_only=ON")
     return conn
 
@@ -89,46 +93,57 @@ def recompute(ticks: List[tuple], m0: int, m1: int, sign: int, px: float) -> Tup
     return (1 if core_down and not core_up else 0), None, digest
 
 
-def load_raw(conn, run_id: int, tid: str) -> Tuple[Optional[List[tuple]], str]:
-    """Raw0 ticks of one path, or (None, why) when parts are missing / corrupt."""
+ANCHOR_MAX_NS = 50_000_000
+
+
+def load_raw(conn, run_id: int, tid: str) -> dict:
+    """Raw0 evidence of one path: {"ticks", "missing": set of part numbers, "corrupt": bool,
+    "truncated": bool, "ok": bool (completion row and part list readable)}."""
     rows = conn.execute("SELECT part, n, sha256, data FROM path_parts WHERE run_id=? AND trade_id=? AND "
                         "segment='raw0' ORDER BY part", (run_id, tid)).fetchall()
     comp = conn.execute("SELECT completed, expected_parts, raw_truncated FROM path_complete WHERE run_id=? AND "
                         "trade_id=?", (run_id, tid)).fetchone()
+    out = {"ticks": [], "missing": set(), "corrupt": False, "truncated": False, "ok": False}
     if comp is None:
-        return None, "path_incomplete"
+        return out
     try:
         exp = json.loads(comp[1]) if comp[1] else None
     except ValueError:
         exp = None
     if not isinstance(exp, list):
-        return None, "expected_parts_unreadable"
+        return out
     expected = {e.get("part"): e for e in exp if isinstance(e, dict) and e.get("segment") == "raw0"}
-    if len(rows) != len(expected):
-        return None, "part_count"
-    ticks = []
-    for i, (part, n, sha, data) in enumerate(rows):
+    out["ok"], out["truncated"] = True, bool(comp[2])
+    seen = set()
+    for part, n, sha, data in rows:
         e = expected.get(part)
-        if part != i or e is None or e.get("sha256") != sha or e.get("n") != n:
-            return None, "part_mismatch"
-        raw = zlib.decompress(data)
-        if hashlib.sha256(raw).hexdigest() != sha or len(raw) != n * RAW.size:
-            return None, "part_corrupt"
+        seen.add(part)
+        try:
+            raw = zlib.decompress(data)
+        except zlib.error:
+            out["corrupt"] = True
+            continue
+        if e is None or e.get("sha256") != sha or e.get("n") != n or hashlib.sha256(raw).hexdigest() != sha                 or len(raw) != n * RAW.size:
+            out["corrupt"] = True
+            continue
         for k in range(n):
             seq, mono, bid, ask, code = RAW.unpack_from(raw, k * RAW.size)
-            ticks.append((seq, mono, bid, ask, SRC.get(code, "unknown")))
-    return ticks, "truncated" if comp[2] else "ok"
+            out["ticks"].append((seq, mono, bid, ask, SRC.get(code, "unknown")))
+    out["missing"] = set(expected) - seen
+    return out
 
 
-def documented_drop(conn, run_id: int, tid: str) -> bool:
+def documented_parts(conn, run_id: int, tid: str) -> set:
+    """Part numbers of raw0 for which the writer left a drop note."""
+    parts = set()
     for (payload,) in conn.execute("SELECT payload FROM notes WHERE run_id=?", (run_id,)):
         try:
             p = json.loads(payload)
         except ValueError:
             continue
-        if p.get("dropped") and p.get("trade_id") == tid and p.get("segment") == "raw0":
-            return True
-    return False
+        if p.get("dropped") and p.get("trade_id") == tid and p.get("segment") == "raw0"                 and type(p.get("part")) is int:
+            parts.add(p["part"])
+    return parts
 
 
 def check(journal_db: str) -> Dict[Tuple[int, str], dict]:
@@ -152,20 +167,29 @@ def check(journal_db: str) -> Dict[Tuple[int, str], dict]:
                 continue
             a, o = anchors.get(key, {}), opens.get(key, {})
             m0, m1, sign, px = a.get("m0"), a.get("m1"), side_sign(o.get("side")), o.get("entry_price")
-            if not (type(m0) is int and type(m1) is int and sign and isinstance(px, (int, float)) and px > 0):
-                out[key] = {"label": None, "status": "conflict"}       # a known label needs these inputs
+            wall, entry_ts = a.get("entry_wall"), o.get("entry_ts")
+            anchor_ok = (type(m0) is int and type(m1) is int and 0 <= m1 - m0 <= ANCHOR_MAX_NS
+                         and isinstance(wall, float) and wall == entry_ts)
+            if not (anchor_ok and sign and type(px) in (int, float) and math.isfinite(px) and px > 0):
+                out[key] = {"label": None, "status": "conflict"}       # a known label needs a confirmed anchor
                 continue
-            ticks, why = load_raw(conn, run_id, tid)
-            if ticks is None:
-                status = "documented_absence" if documented_drop(conn, run_id, tid) else "unexplained_absence"
-                out[key] = {"label": label if status == "documented_absence" else None, "status": status}
+            ev = load_raw(conn, run_id, tid)
+            if not ev["ok"] or ev["corrupt"]:
+                out[key] = {"label": None, "status": "unexplained_absence"}
                 continue
-            got, got_why, got_digest = recompute(ticks, m0, m1, sign, float(px))
-            if why == "truncated":
-                agree = got == label or got is None
-                out[key] = {"label": label if agree else None, "status": "documented_absence" if agree else "conflict"}
+            got, got_why, got_digest = recompute(ev["ticks"], m0, m1, sign, float(px))
+            partial = bool(ev["missing"]) or ev["truncated"]
+            if partial:
+                documented = ev["missing"] <= documented_parts(conn, run_id, tid)
+                decisive = got_why in ("mixed_source", "anchor_ambiguous") or (got is not None and got != label)
+                if decisive:
+                    out[key] = {"label": None, "status": "conflict"}
+                elif documented:
+                    out[key] = {"label": label, "status": "documented_absence"}
+                else:
+                    out[key] = {"label": None, "status": "unexplained_absence"}
                 continue
-            if got != label or got_why is not None or (digest and digest != got_digest):
+            if got != label or got_why is not None or not digest or digest != got_digest:
                 out[key] = {"label": None, "status": "conflict"}
             else:
                 out[key] = {"label": label, "status": "ok"}
