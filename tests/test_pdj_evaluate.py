@@ -576,3 +576,20 @@ def test_write_result_cleans_up_on_dump_failure(tmp_path):
     with pytest.raises(TypeError):
         ev.write_result(out, {"bad": object()})
     assert os.listdir(tmp_path) == []
+
+
+
+def test_publication_before_completion_refused(tmp_path):
+    root = str(tmp_path / "a")
+    ab.build(root)
+    p = simple()
+    early = [{"params_sha256": fp(p), "published_wall": p["completed_wall"] - 1}]
+    assert evaluate(root, p, publications=early)["reason"] == "fit_publication_not_documented"
+
+
+def test_missing_publication_log_file_is_insufficient(tmp_path):
+    with pytest.raises(ev.Insufficient, match="fit_publication_not_documented"):
+        ev.read_publications(str(tmp_path / "missing.log"))
+    log = str(tmp_path / "pub.log")
+    ev.append_publication(log, {"params_sha256": "a", "published_wall": 1.0})
+    assert ev.read_publications(log) == [{"params_sha256": "a", "published_wall": 1.0}]

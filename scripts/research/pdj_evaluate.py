@@ -815,15 +815,17 @@ def params_fingerprint(params: dict) -> str:
     return hashlib.sha256(json.dumps(core, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def publication_ok(records: List[dict], fingerprint: str, deadline: float) -> bool:
+def publication_ok(records: List[dict], fingerprint: str, completed: float, deadline: float) -> bool:
     """The fit is usable only with a publication record written after the parameters were linked and the
     directory fsynced, carrying a publication time before the deadline (a crash before it = not published)."""
     return any(r.get("params_sha256") == fingerprint and finite(r.get("published_wall"))
-               and r["published_wall"] <= deadline for r in records if isinstance(r, dict))
+               and completed <= r["published_wall"] <= deadline for r in records if isinstance(r, dict))
 
 
 def read_publications(path: str) -> List[dict]:
     out = []
+    if not os.path.isfile(path):
+        raise Insufficient("fit_publication_not_documented")
     with open(path, "r", encoding="utf-8") as fh:
         for line in fh:
             if line.strip():
@@ -837,14 +839,15 @@ def read_publications(path: str) -> List[dict]:
 def evaluate(a: Archive, params: dict, expected_params_sha256: str, publications: List[dict]) -> dict:
     """expected_params_sha256 = the fingerprint stored in _workspace after the fit and before TEST."""
     need(params_fingerprint(params) == expected_params_sha256, "params_fingerprint_mismatch")
-    need(publication_ok(publications, expected_params_sha256, params["T0"] + 22 * DAY_S - 3600),
-         "fit_publication_not_documented")
     need(hashlib.sha256(json.dumps(params["model"], sort_keys=True).encode()).hexdigest()
          == params.get("model_sha256"), "model_sha256_mismatch")
     need(test_window(params["T0"], params["freeze"]) == (params["test_start_mono"], params["t_end_mono"]),
          "test_window_mismatch")
     need(finite(params.get("completed_wall")) and params["completed_wall"] <= params["T0"] + 22 * DAY_S - 3600,
          "fit_completed_after_deadline")
+    need(finite(params.get("completed_wall")) and publication_ok(
+        publications, expected_params_sha256, params["completed_wall"], params["T0"] + 22 * DAY_S - 3600),
+        "fit_publication_not_documented")
     w = Window.from_params(params)
     model = Model(**params["model"])
     run = check_p1_p3(a, w)
@@ -1049,6 +1052,7 @@ def append_publication(path: str, rec: dict) -> None:
         fh.write(json.dumps(rec, sort_keys=True) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
+    fsync_dir(os.path.dirname(os.path.abspath(path)))   # a newly created log survives a system crash
 
 
 def write_result(path: str, result: dict, replace: bool = False) -> None:
