@@ -366,6 +366,7 @@ class DecisionJournal:
         self.stopped = False
         self.stopped_reason: Optional[str] = None
         self.stop_persisted = False
+        self.intake_closed = False
         self.data_loss = False
         self.run_id: Optional[int] = None
         self.boot_id: Optional[str] = None
@@ -394,6 +395,8 @@ class DecisionJournal:
             with open(cfg.status_path, "r", encoding="utf-8") as fh:
                 status = json.load(fh)
         except FileNotFoundError:
+            if os.path.lexists(cfg.status_path):
+                raise _StartRefused("status_unreadable")   # dangling link
             status = _MISSING
         except Exception:
             raise _StartRefused("status_unreadable")
@@ -468,8 +471,16 @@ class DecisionJournal:
         deadline = time.monotonic() + timeout_s
         if reason != "shutdown":
             self.request_stop(reason)
+        # Close intake under the producers' lock: a producer that already passed its check finishes its
+        # append before this returns, and none can append afterwards (producers re-check under the lock).
+        got = self.lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
         self.stopped = True
         _STOPPED = True
+        if got:
+            self.lock.release()
+        else:
+            self.counters["intake_close_timeout"] += 1
+        self.intake_closed = got
         self._halt.set()
         caller = threading.current_thread()
         fin = threading.Thread(target=self._finalize, args=(reason, deadline, caller), name="pdj-finalize",
@@ -500,13 +511,23 @@ class DecisionJournal:
         clean = (reason in ("shutdown", "period_end") and not _FAULT and not self.data_loss
                  and self.stopped_reason in (None, "period_end"))
         confirmed = clean or self.stop_persisted
-        if not (drained and confirmed) or time.monotonic() > deadline:
+        if not (drained and confirmed and self.intake_closed) or time.monotonic() > deadline:
             self.counters["end_unconfirmed"] += 1
             return  # leave end_kind NULL: the next start refuses (unclean_previous_run)
+        conn = self._conn
         try:
-            self._conn.execute("UPDATE runs SET end_kind=?, end_reason=?, fault_at=COALESCE(fault_at, ?) "
-                               "WHERE run_id=?", ("clean" if clean else "fault", self.stopped_reason or reason,
-                                                  self.cfg.wall_ns() if _FAULT else None, self.run_id))
+            conn.execute("PRAGMA busy_timeout=%d" % max(0, int((deadline - time.monotonic()) * 1000)))
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("UPDATE runs SET end_kind=?, end_reason=?, fault_at=COALESCE(fault_at, ?) "
+                             "WHERE run_id=?", ("clean" if clean else "fault", self.stopped_reason or reason,
+                                                self.cfg.wall_ns() if _FAULT else None, self.run_id))
+                if time.monotonic() > deadline:
+                    raise TimeoutError("end confirmation past deadline")
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
         except Exception:
             self.counters["end_write_error"] += 1
 
@@ -584,6 +605,8 @@ class DecisionJournal:
             self._fault("lock_timeout")
             return
         try:
+            if self.stopped:
+                return
             mono = self.cfg.mono_ns()
             wall = self.cfg.wall_ns()
             self.seq += 1
@@ -627,6 +650,8 @@ class DecisionJournal:
             return
         overflow = False
         try:
+            if self.stopped:
+                return
             if len(self.events) >= EVENT_CAP:
                 overflow = True
             else:
@@ -641,8 +666,25 @@ class DecisionJournal:
 
         After stop, external producers may only add health rows; the worker (internal=True) still hands over
         items it accepted before the stop so the writer can finish them (A5)."""
-        if self.stopped and not internal and table != "health":
-            return False
+        if internal:
+            if self._overflow:                        # keep FIFO once overflow started
+                self._overflow.append((table, row))
+                return True
+        elif table != "health":
+            # external producers: stopped check and insert under the producers' lock (no race with shutdown)
+            if self.stopped or not self.lock.acquire(timeout=LOCK_TIMEOUT_S):
+                return False
+            try:
+                if self.stopped:
+                    return False
+                self.priority.put_nowait((table, row))
+                return True
+            except queue.Full:
+                self.data_loss = True
+                self.request_stop("priority_overflow")
+                return False
+            finally:
+                self.lock.release()
         try:
             self.priority.put_nowait((table, row))
             return True
@@ -783,13 +825,15 @@ class DecisionJournal:
         while len(batch) < WRITER_ROWS:
             if self._carry is not None:
                 item, self._carry = self._carry, None
-            elif self._overflow:
-                item = self._overflow.popleft()
             else:
                 try:
-                    item = self.priority.get_nowait()
+                    item = self.priority.get_nowait()   # older than anything in _overflow
                 except queue.Empty:
-                    break
+                    if not self._overflow:
+                        break
+                    item = self._overflow.popleft()
+            item = (item[0], {k: bytes(v) if isinstance(v, (bytearray, memoryview)) else v
+                              for k, v in item[1].items()})   # measure and write the same immutable copy
             b = self._row_bytes(item[1])
             if b is None or b > WRITER_BYTES:
                 self.data_loss = True

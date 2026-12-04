@@ -569,7 +569,7 @@ def test_full_queue_keeps_accepted_items_for_drain(tmp_path):
     j.put_event("open", {"trade_id": "t1"})
     j.put_event("open", {"trade_id": "t2"})
     j.shutdown()
-    assert sorted(r[0] for r in rows(j, "SELECT trade_id FROM events")) == ["t1", "t2"]
+    assert [r[0] for r in rows(j, "SELECT trade_id FROM events ORDER BY id")] == ["t1", "t2"]
     assert not j.data_loss and j.stopped_reason == "priority_overflow"
     assert rows(j, "SELECT end_kind FROM runs") == [("fault",)]
 
@@ -594,3 +594,66 @@ def test_shutdown_caller_bounded_by_timeout(tmp_path):
     j.shutdown(timeout_s=0.2)
     assert time.monotonic() - t0 < 1.0
     block.set()
+
+
+# ── phase-1 review round 4 fixes ─────────────────────────────────────────────────────────────────────────
+def test_overflow_keeps_fifo_across_three_events(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    j.priority = pdj.queue.Queue(maxsize=1)
+    for t in ("t1", "t2", "t3"):
+        j.put_event("ev", {"trade_id": t})
+    j.worker_step()
+    j.put_event("ev", {"trade_id": "late"})  # rejected: journal already stopped by the overflow
+    j.shutdown()
+    assert [r[0] for r in rows(j, "SELECT trade_id FROM events ORDER BY id")] == ["t1", "t2", "t3"]
+
+
+def test_producer_cannot_append_after_intake_closed(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    j.shutdown()
+    j.stopped = False  # simulate a producer that passed the unlocked check before the close
+    j.lock.acquire()
+    j.stopped = True
+    j.lock.release()
+    j.put_event("ev", {"trade_id": "x"})
+    j.ingest("A", 1.0, 1.1, 1, 1, True, "binance_ws")
+    assert not j.events and not j.stream
+    assert j.put_priority("research_close", {"trade_id": "r"}) is False
+
+
+def test_end_not_confirmed_when_db_locked_past_deadline(tmp_path):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    other = pdj.sqlite3.connect(str(tmp_path / "j.sqlite"), isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    try:
+        t0 = time.monotonic()
+        j.shutdown(timeout_s=0.3)
+        assert time.monotonic() - t0 < 1.5
+    finally:
+        other.execute("ROLLBACK")
+        other.close()
+    time.sleep(0.5)
+    assert rows(j, "SELECT end_kind FROM runs") == [(None,)]
+
+
+def test_bytearray_measured_and_written_as_same_copy(tmp_path, monkeypatch):
+    clock = Clock()
+    j = activate(tmp_path, clock)
+    seen = []
+    real = j._insert_batch
+    monkeypatch.setattr(j, "_insert_batch", lambda batch: (seen.extend(batch), real(batch)))
+    j.put_priority("notes", {"run_id": j.run_id, "kind": "b", "payload": bytearray(b"abc")})
+    assert j.writer_step() == 1
+    assert type(seen[0][1]["payload"]) is bytes  # the measured value is the immutable value written
+
+
+def test_dangling_status_link_refused(tmp_path):
+    clock = Clock()
+    try:
+        os.symlink(str(tmp_path / "missing.json"), str(tmp_path / "status.json"))
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not permitted on this host")
+    assert activate(tmp_path, clock).stopped_reason == "status_unreadable"
