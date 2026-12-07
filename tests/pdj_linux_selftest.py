@@ -339,6 +339,7 @@ def test_dbwatch_real_mainpid_change():
     d, db = fresh("watch2")
     svc = {"v": (os.getpid(), 1)}
     w, log = watcher(d, db, service=lambda: svc["v"])
+    takeover = time.monotonic_ns()                     # real takeover: after the watcher's start record
     writer = subprocess.Popen(
         [sys.executable, "-c", "import sqlite3,sys;sys.stdout.write('ready\\n');sys.stdout.flush();"
          "sys.stdin.readline();c=sqlite3.connect(sys.argv[1]);c.execute(\"insert into t(v) values('m')\");"
@@ -348,7 +349,6 @@ def test_dbwatch_real_mainpid_change():
     writer.stdin.write("go\n")
     writer.stdin.flush()
     writer.wait(timeout=60)
-    takeover = time.monotonic_ns() - 10 ** 9
     w.one_pass()
     kinds = [f["kind"] for f in findings(log)]
     assert kinds == ["mainpid_change", "ambiguous_writer"], kinds
@@ -476,6 +476,21 @@ def test_dbwatch_takeover_ready():
 @case
 def test_hot_journal_scan():
     d, db = fresh("scan")
+    hidden = os.path.join(os.getcwd(), "hidden")      # a whole fs at hidden/db, then a subtree bind over hidden
+    os.makedirs(os.path.join(hidden, "db"))
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "size=16m", "tmpfs", os.path.join(hidden, "db")], check=True)
+    src_tree = os.path.join(os.getcwd(), "bindsrc")
+    os.makedirs(os.path.join(src_tree, "db"))
+    subprocess.run(["mount", "--bind", src_tree, hidden], check=True)
+    try:
+        try:
+            dw.mount_point(os.path.join(hidden, "db"))    # visible: a plain dir of the bind, not the old tmpfs
+            raise AssertionError("hidden mount accepted")
+        except dw.WatchError as exc:
+            assert str(exc).startswith("partial_tree_mount"), str(exc)
+    finally:
+        subprocess.run(["umount", hidden], check=True)
+        subprocess.run(["umount", os.path.join(hidden, "db")], check=True)
     try:
         dw.scan_hot_journals([d], [db])                # a subdirectory is not a whole file system
         raise AssertionError("subdirectory root accepted")

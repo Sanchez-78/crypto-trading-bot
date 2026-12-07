@@ -232,27 +232,28 @@ def _unescape(field: str) -> str:
     return "".join(out)
 
 
-def mounts(mountinfo: str = "/proc/self/mountinfo") -> List[Tuple[str, str]]:
-    """(mount point, root of the mounted tree within its file system) for every mount."""
-    out = []
+def mounts(mountinfo: str = "/proc/self/mountinfo") -> Dict[int, Tuple[str, str]]:
+    """mnt_id -> (mount point, root of the mounted tree within its file system)."""
+    out = {}
     with open(mountinfo, encoding="utf-8") as fh:
         for line in fh:
             f = line.split()
-            out.append((_unescape(f[4]), _unescape(f[3])))
+            out[int(f[0])] = (_unescape(f[4]), _unescape(f[3]))
     return out
 
 
-def mount_of(path: str, mountinfo: str = "/proc/self/mountinfo") -> Tuple[str, str]:
-    """The mount holding path (longest mount-point prefix; later entries win, as they stack on top)."""
-    p = os.path.realpath(path)
-    best = None
-    for mp, root in mounts(mountinfo):
-        if p == mp or p.startswith(mp.rstrip(os.sep) + os.sep) or mp == os.sep:
-            if best is None or len(mp) >= len(best[0]):
-                best = (mp, root)
-    if best is None:
-        raise WatchError("no_mount_for:" + p)
-    return best
+def mount_of(path: str) -> Tuple[str, str]:
+    """The mount that actually serves path: the mnt_id of an opened descriptor (never a hidden mount)."""
+    fd = os.open(path, getattr(os, "O_PATH", 0) | os.O_RDONLY)
+    try:
+        with open("/proc/self/fdinfo/%d" % fd, encoding="ascii") as fh:
+            mnt_id = next(int(l.split(":", 1)[1]) for l in fh if l.startswith("mnt_id:"))
+    finally:
+        os.close(fd)
+    entry = mounts().get(mnt_id)
+    if entry is None:
+        raise WatchError("no_mount_for:" + path)
+    return entry
 
 
 def mount_point(path: str) -> str:
