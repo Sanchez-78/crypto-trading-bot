@@ -212,22 +212,55 @@ def takeover_ready(records: List[dict], since_mono: int, boot_id: str) -> Tuple[
     if [r for r in tail if r.get("type") == "finding"]:
         return False, "finding_since_start"
     nonce = start.get("instance_nonce")
+    if not (isinstance(nonce, str) and nonce):
+        return False, "start_without_nonce"
     if not [r for r in tail if r.get("type") == "drained" and r.get("instance_nonce") == nonce
             and type(r.get("drain_start_mono")) is int and r["drain_start_mono"] > since_mono]:
         return False, "no_fresh_drained"
     return True, "ready"
 
 
-def mount_point(path: str) -> str:
-    """Root of the file system that holds path (walk up while the device stays the same)."""
+def _unescape(field: str) -> str:
+    out, i = [], 0
+    while i < len(field):
+        if field[i] == "\\" and i + 3 < len(field) and field[i + 1:i + 4].isdigit():
+            out.append(chr(int(field[i + 1:i + 4], 8)))
+            i += 4
+        else:
+            out.append(field[i])
+            i += 1
+    return "".join(out)
+
+
+def mounts(mountinfo: str = "/proc/self/mountinfo") -> List[Tuple[str, str]]:
+    """(mount point, root of the mounted tree within its file system) for every mount."""
+    out = []
+    with open(mountinfo, encoding="utf-8") as fh:
+        for line in fh:
+            f = line.split()
+            out.append((_unescape(f[4]), _unescape(f[3])))
+    return out
+
+
+def mount_of(path: str, mountinfo: str = "/proc/self/mountinfo") -> Tuple[str, str]:
+    """The mount holding path (longest mount-point prefix; later entries win, as they stack on top)."""
     p = os.path.realpath(path)
-    dev = os.lstat(p).st_dev
-    while p != os.sep:
-        parent = os.path.dirname(p)
-        if os.lstat(parent).st_dev != dev:
-            break
-        p = parent
-    return p
+    best = None
+    for mp, root in mounts(mountinfo):
+        if p == mp or p.startswith(mp.rstrip(os.sep) + os.sep) or mp == os.sep:
+            if best is None or len(mp) >= len(best[0]):
+                best = (mp, root)
+    if best is None:
+        raise WatchError("no_mount_for:" + p)
+    return best
+
+
+def mount_point(path: str) -> str:
+    """Mount point of the whole file system holding path; a bind mount of a subtree is not a whole one."""
+    mp, root = mount_of(path)
+    if root != "/":
+        raise WatchError("partial_tree_mount:" + mp)
+    return mp
 
 
 # ── takeover baseline: hot journals (design §B "výchozí stav při převzetí") ──────────────────────────────

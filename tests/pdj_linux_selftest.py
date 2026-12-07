@@ -348,9 +348,18 @@ def test_dbwatch_real_mainpid_change():
     writer.stdin.write("go\n")
     writer.stdin.flush()
     writer.wait(timeout=60)
+    takeover = time.monotonic_ns() - 10 ** 9
     w.one_pass()
     kinds = [f["kind"] for f in findings(log)]
-    assert kinds == ["mainpid_change"], kinds
+    assert kinds == ["mainpid_change", "ambiguous_writer"], kinds
+    t_last = time.monotonic_ns()
+    time.sleep(0.01)
+    w.one_pass()
+    try:
+        ex.dbwatch_verdict(ex.parse_dbwatch(open(log, "rb").read()), takeover, t_last, time.monotonic_ns())
+        raise AssertionError("ambiguous batch accepted")
+    except ex.Insufficient as exc:
+        assert str(exc) == "dbwatch_ambiguous_writer", str(exc)
 
 
 @case
@@ -447,11 +456,15 @@ def test_dbwatch_restart_is_refused_by_export():
 def test_dbwatch_takeover_ready():
     d, db = fresh("watch8")
     w, log = watcher(d, db)
+    w.one_pass()                                      # an old drained exists ...
     since = time.monotonic_ns()
-    assert dw.takeover_ready(read_log(log), since, "b") == (False, "no_fresh_drained")   # dead/old drained
+    assert dw.takeover_ready(read_log(log), since, "b") == (False, "no_fresh_drained")   # ... but is not fresh
+    time.sleep(0.01)
     w.one_pass()
     assert dw.takeover_ready(read_log(log), since, "b") == (True, "ready")
     assert dw.takeover_ready(read_log(log), since, "other") == (False, "start_of_other_boot")
+    assert dw.takeover_ready([{"type": "start", "boot_id": "b"}, {"type": "drained", "drain_start_mono": since + 1}],
+                             since, "b") == (False, "start_without_nonce")
     os.link(db, os.path.join(d, "hard.sqlite"))
     d2 = os.path.join(os.getcwd(), "watch8b")
     os.mkdir(d2)

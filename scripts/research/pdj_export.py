@@ -497,12 +497,11 @@ def _finalize(env: Env, root: str, T0: float) -> dict:
     if os.path.lexists(dst):
         return {"status": "refused", "reason": "journal_copy_exists"}
     try:
-        _backup_into(env, dst)
+        _backup_into(env, dst)                         # cleans only its private dir; publishes last, by link
     except FileExistsError:
         return {"status": "refused", "reason": "journal_copy_exists"}
     except Exception:
-        remove_copy(dst)
-        return {"status": INSUFFICIENT, "reason": "journal_copy_failed"}
+        return {"status": INSUFFICIENT, "reason": "journal_copy_failed"}   # nothing of ours under dst
     if not quick_check(dst):
         remove_copy(dst)
         return {"status": INSUFFICIENT, "reason": "journal_copy_quick_check"}
