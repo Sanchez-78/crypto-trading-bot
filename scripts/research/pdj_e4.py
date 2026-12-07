@@ -664,6 +664,64 @@ class OrderedFan:
                 off += ln if ln else dw.META.size
 
 
+def new_journal_state() -> dict:
+    return {"open": False, "write": False, "confirmed": 0, "ambiguous": 0, "out_of_order": 0,
+            "journal_by_other_pid": 0}
+
+
+def process_batch(state: dict, batch: list, names: dict, main_pid: int, writers: dict, foreign: list,
+                  problems: list) -> None:
+    """One drained batch (merged order is lost inside it). Every MainPID FAN_MODIFY of a DB is a single token
+    used by at most one journal deletion of that DB: first the write recorded while the journal was open,
+    then this batch's pool. A deletion with no token left is ambiguous."""
+    pool = {k: 0 for k in state}
+    for mask, pid, d, name in batch:
+        if d is None or name is None or mask & dw.FAN_Q_OVERFLOW:
+            continue
+        key = names.get((d, name))
+        if key is not None and mask & dw.FAN_MODIFY:
+            writers[pid] = writers.get(pid, 0) + 1
+            if pid != main_pid:
+                foreign.append({"pid": pid, "db": key, "mask": hex(mask), "comm": dw.comm_of(pid)})
+            else:
+                pool[key] += 1
+    for mask, pid, d, name in batch:
+        if mask & dw.FAN_Q_OVERFLOW:
+            problems.append("fanotify_overflow")
+            continue
+        if d is None or name is None:
+            continue
+        if name.endswith("-wal") or name.endswith("-shm"):
+            if names.get((d, name[:-4])):
+                problems.append("%s_wal_activity" % names[(d, name[:-4])])
+            continue
+        jkey = names.get((d, name[:-len("-journal")])) if name.endswith("-journal") else None
+        if jkey is None:
+            continue
+        st = state[jkey]
+        if pid != main_pid:
+            st["journal_by_other_pid"] += 1
+        if mask & FAN_CREATE:
+            if st["open"] and not mask & FAN_DELETE:
+                st["out_of_order"] += 1
+            st["open"] = True
+        if mask & FAN_DELETE:
+            if not st["open"]:
+                st["out_of_order"] += 1
+                continue
+            token = False
+            if st["write"]:
+                st["write"], token = False, True
+            elif pool[jkey] > 0:
+                pool[jkey] -= 1
+                token = True
+            st["confirmed" if (token and pid == main_pid) else "ambiguous"] += 1
+            st["open"] = False
+    for key, st in state.items():                    # a write while the journal stays open is its token
+        if st["open"] and pool[key] > 0 and not st["write"]:
+            st["write"] = True
+
+
 def check_connects_dynamic(rep: Report, main_pid: int, paths: Dict[str, str], window_s: int) -> None:
     """Effective settings of every connection of the running bot over the whole window, from ONE fanotify
     queue (FAN_REPORT_DFID_NAME). The kernel merges queued events of the same name and PID into one event at
@@ -688,57 +746,14 @@ def check_connects_dynamic(rep: Report, main_pid: int, paths: Dict[str, str], wi
     except OSError as exc:
         rep.add("E4.4b_settings_effective", "NOT_VERIFIED", reason="fanotify DFID_NAME: %s" % exc)
         return
-    state = {k: {"open": False, "write": False, "confirmed": 0, "ambiguous": 0, "out_of_order": 0,
-                 "journal_by_other_pid": 0} for k in ("closes", "cache")}
+    state = {k: new_journal_state() for k in ("closes", "cache")}
     writers, foreign, samples = {}, [], 0
     last_sample = 0.0
     deadline = time.monotonic() + window_s
     try:
         while time.monotonic() < deadline:
             select.select([fan.fd], [], [], 0.2)
-            batch = fan.drain()
-            main_db_writes = {k: 0 for k in state}
-            for mask, pid, d, name in batch:              # writes of this batch first (merged order is lost)
-                if d is None or name is None or mask & dw.FAN_Q_OVERFLOW:
-                    continue
-                key = names.get((d, name))
-                if key is not None and mask & dw.FAN_MODIFY:
-                    writers[pid] = writers.get(pid, 0) + 1
-                    if pid != main_pid:
-                        foreign.append({"pid": pid, "db": key, "mask": hex(mask), "comm": dw.comm_of(pid)})
-                    else:
-                        main_db_writes[key] += 1
-            for mask, pid, d, name in batch:
-                if mask & dw.FAN_Q_OVERFLOW:
-                    problems.append("fanotify_overflow")
-                    continue
-                if d is None or name is None:
-                    continue
-                if name.endswith("-wal") or name.endswith("-shm"):
-                    if names.get((d, name[:-4])):
-                        problems.append("%s_wal_activity" % names[(d, name[:-4])])
-                    continue
-                jkey = names.get((d, name[:-len("-journal")])) if name.endswith("-journal") else None
-                if jkey is None:
-                    continue
-                st = state[jkey]
-                if pid != main_pid:
-                    st["journal_by_other_pid"] += 1
-                if mask & FAN_CREATE:
-                    if st["open"] and not mask & FAN_DELETE:
-                        st["out_of_order"] += 1
-                    st["open"] = True
-                    st["write"] = st["write"] or bool(main_db_writes[jkey])
-                if mask & FAN_DELETE:
-                    if not st["open"]:
-                        st["out_of_order"] += 1
-                    else:
-                        wrote = st["write"] or bool(main_db_writes[jkey])
-                        st["confirmed" if (wrote and pid == main_pid) else "ambiguous"] += 1
-                        st["open"], st["write"] = False, False
-            for key in state:
-                if state[key]["open"] and main_db_writes[key]:
-                    state[key]["write"] = True
+            process_batch(state, fan.drain(), names, main_pid, writers, foreign, problems)
             now = time.monotonic()
             if now - last_sample >= 1.0:
                 last_sample = now
@@ -758,13 +773,15 @@ def check_connects_dynamic(rep: Report, main_pid: int, paths: Dict[str, str], wi
     for key, st in state.items():
         if st["out_of_order"]:
             problems.append("%s_journal_out_of_order" % key)
-        if st["open"] and os.path.exists(paths[key] + "-journal"):
-            problems.append("%s_journal_left_open" % key)
+        if os.path.lexists(paths[key] + "-journal"):            # end state on disk, whatever the events say
+            problems.append("%s_journal_present_at_end" % key)
+        elif st["open"]:
+            st["unfinished"] = True
     ev.update(journal=state, modify_writers=writers, foreign_modify=foreign[:50], maps_samples=samples)
     problems = sorted(set(problems))
     if problems:
         rep.add("E4.4b_settings_effective", "FAIL", problems=problems, **ev)
-    elif any(st["ambiguous"] or not st["confirmed"] for st in state.values()):
+    elif any(st["ambiguous"] or not st["confirmed"] or st.get("unfinished") for st in state.values()):
         rep.add("E4.4b_settings_effective", "NOT_VERIFIED", reason="ambiguous or no confirmed cycle", **ev)
     else:
         rep.add("E4.4b_settings_effective", "PASS", **ev)
