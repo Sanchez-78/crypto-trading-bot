@@ -954,27 +954,33 @@ def run(args) -> dict:
         def host_clean() -> dict:
             st = {"cgroup_removed": gone(o.cg.path), "work_removed": gone(work)}
             if o.cg.before is not None:
-                st["controllers_restored"] = sorted(root_controllers()) == sorted(o.cg.before)
+                try:
+                    st["controllers_restored"] = sorted(root_controllers()) == sorted(o.cg.before)
+                except OSError:                            # unreadable = not confirmed
+                    st["controllers_restored"] = False
             else:
                 st["controllers_restored"] = True
             return st
         first = host_clean()
         td["own_cleanup"] = first
-        if all(first.values()):                            # confirmed: drop the intent, release the janitor
+        released = False
+        if all(first.values()):                            # confirmed: drop the intent and the control dir
             for pth in (intent + ".tmp", intent):
                 try:
                     os.remove(pth)
-                except FileNotFoundError:
+                except OSError:
                     pass
             try:
                 os.rmdir(priv)
             except OSError:
                 pass
-            try:
-                janitor.communicate(b"done", timeout=30)
-            except Exception:                              # noqa: BLE001
-                janitor.kill()
-        else:                                              # not confirmed: the janitor cleans up from the intent
+            if gone(priv):                                 # only then the janitor has nothing left to do
+                try:
+                    janitor.communicate(b"done", timeout=30)
+                except Exception:                          # noqa: BLE001
+                    janitor.kill()
+                released = True
+        if not released:                                   # not confirmed: the janitor cleans up (intent or not)
             try:
                 janitor.stdin.close()
             except OSError:
