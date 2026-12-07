@@ -378,8 +378,35 @@ def test_duplicate_manifest_path_refused(tmp_path):
 def test_concurrent_finalize_is_deterministic(tmp_path):
     h, root, _s = export(tmp_path, kind="final")
     h.t += ex.period_end(T0) - h.wall0
-    open(os.path.abspath(root) + ".finalize.lock", "w").close()          # another finalize is running
-    assert ex.finalize(h.env(), root, T0) == {"status": "refused", "reason": "finalize_in_progress"}
+    lock = os.path.abspath(root) + ".finalize.lock"
+    fd = os.open(lock, os.O_CREAT | os.O_WRONLY)
+    assert ex._try_lock(fd)                                              # another finalize holds the lock
+    try:
+        assert ex.finalize(h.env(), root, T0) == {"status": "refused", "reason": "finalize_in_progress"}
+    finally:
+        os.close(fd)                                                     # holder gone -> lock released
+    assert ex.finalize(h.env(), root, T0) == {"status": "archived"}
+
+
+def test_stale_lock_file_without_holder_does_not_block(tmp_path):
+    h, root, _s = export(tmp_path, kind="final")
+    h.t += ex.period_end(T0) - h.wall0
+    open(os.path.abspath(root) + ".finalize.lock", "w").close()          # left by a killed finalize
+    assert ex.finalize(h.env(), root, T0) == {"status": "archived"}
+
+
+def test_manifest_failure_rolls_back_to_pending(tmp_path):
+    h, root, _s = export(tmp_path, kind="final")
+    h.t += ex.period_end(T0) - h.wall0
+    real = ex.write_manifest
+    ex.write_manifest = lambda r: (_ for _ in ()).throw(OSError("disk"))
+    try:
+        assert ex.finalize(h.env(), root, T0)["reason"] == "finalize_write_failed"
+    finally:
+        ex.write_manifest = real
+    assert not os.path.exists(os.path.join(root, "decision_journal.sqlite"))
+    ex.verify_manifest(root, ex.FINAL_PENDING)                           # consistent pending archive again
+    assert ex.finalize(h.env(), root, T0) == {"status": "archived"}
 
 
 def test_failed_seal_removes_sidecars(tmp_path):
@@ -398,4 +425,3 @@ def test_failed_seal_removes_sidecars(tmp_path):
     finally:
         ex.seal_db = real
     assert not any(n.startswith("decision_journal") for n in os.listdir(root))
-    assert not os.path.exists(os.path.abspath(root) + ".finalize.lock")

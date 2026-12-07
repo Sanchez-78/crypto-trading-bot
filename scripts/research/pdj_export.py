@@ -417,16 +417,29 @@ class Exporter:
 def finalize(env: Env, root: str, T0: float) -> dict:
     """Final export only: verify the sealed archive, then add the decision-journal copy after period_end
     (taken from the archive's own T0) when the journal run of the export boot has an end_kind, and reseal.
-    A sibling lock taken exclusively first makes concurrent finalizations deterministic."""
-    lock = os.path.abspath(root) + ".finalize.lock"
+    A sibling lock file held with a kernel lock (flock / msvcrt) makes concurrent finalizations deterministic;
+    the kernel drops the lock when the holder dies, so a killed finalize never blocks the next one."""
+    lock_path = os.path.abspath(root) + ".finalize.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        os.close(_open_excl(lock))
-    except FileExistsError:
-        return {"status": "refused", "reason": "finalize_in_progress"}
-    try:
+        if not _try_lock(fd):
+            return {"status": "refused", "reason": "finalize_in_progress"}
         return _finalize(env, root, T0)
     finally:
-        os.remove(lock)
+        os.close(fd)                                   # closing releases the lock; the file itself stays
+
+
+def _try_lock(fd: int) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
 
 
 def _finalize(env: Env, root: str, T0: float) -> dict:
@@ -473,8 +486,23 @@ def _finalize(env: Env, root: str, T0: float) -> dict:
     if row is None or not row[0]:
         remove_copy(dst)
         return {"status": INSUFFICIENT, "reason": "journal_end_kind_missing"}
+    meta_path = os.path.join(root, "meta.json")
+    with open(meta_path, "rb") as fh:
+        old_meta = fh.read()
     meta["status"] = {"status": "archived"}
     meta["journal_copy"] = {"wall": env.wall(), "mono": env.mono_ns(), "end_kind": row[0]}
-    write_json_replace(os.path.join(root, "meta.json"), meta)
-    write_manifest(root)
+    try:
+        write_json_replace(meta_path, meta)
+        write_manifest(root)
+    except Exception:
+        # roll back to the consistent pending archive: old metadata, old manifest (unchanged), no copy
+        import tempfile
+        fd, tmp = tempfile.mkstemp(prefix=".tmp.", dir=root)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(old_meta)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, meta_path)
+        remove_copy(dst)
+        return {"status": INSUFFICIENT, "reason": "finalize_write_failed"}
     return meta["status"]
