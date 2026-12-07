@@ -26,6 +26,7 @@ NS = 1_000_000_000
 SYMBOLS = ("BTCUSDT", "ETHUSDT", "ADAUSDT", "BNBUSDT", "DOTUSDT", "SOLUSDT", "XRPUSDT")
 ATTEMPTS_PER_DAY = 20000                              # design rev. 16 §E2 estimate: <= 20 000 attempts/day
 PATHS_PER_DAY = 300                                   # and 300 paths/day
+MAX_LATE_NS = 1_000_000_000
 HOLD_S = 300                                          # capture-time hold of a synthetic position
 CLOSE_MARGIN_S = 120                                  # completion margin after the close (holdback 30 s + slack)
 
@@ -82,20 +83,24 @@ def valid(r):
         b, a, bq, aq = float(r["b"]), float(r["a"]), float(r["B"]), float(r["A"])
     except (KeyError, TypeError, ValueError):
         return None
-    if r.get("sym") not in SYMBOLS or not all(math.isfinite(x) for x in (b, a, bq, aq)) or not 0 < b <= a:
+    if (r.get("sym") not in SYMBOLS or not all(math.isfinite(x) for x in (b, a, bq, aq)) or not 0 < b <= a
+            or bq < 0 or aq < 0):
         return None
     return b, a, bq, aq
 
 
 def load_prefix(path, span_s, expected):
     """The capture prefix [0, span_s]: contiguous seq from 1, every line valid, count = the capture's own count."""
-    out, first, seq = [], None, 0
+    out, first, seq, prev = [], None, 0, None
     with open(path, encoding="utf-8") as fh:
         for line in fh:
             r = json.loads(line)
             seq += 1
             if r.get("seq") != seq:
                 raise Abort("capture_seq_gap_at_%d" % seq)
+            if prev is not None and r["mono_ns"] < prev:
+                raise Abort("capture_time_backwards_at_%d" % seq)
+            prev = r["mono_ns"]
             first = r["mono_ns"] if first is None else first
             off = r["mono_ns"] - first
             if off > span_s * NS:
@@ -211,7 +216,8 @@ def projection(path, elapsed_s, counts):
     per_path = (path_tables + ev_share("open", "close")) / max(1, completed)
     health_per_day = tb.get("health", 0) / max(1.0, elapsed_s) * 86400
     day = ATTEMPTS_PER_DAY * per_attempt + PATHS_PER_DAY * per_path + health_per_day
-    ok = completed >= 2 and incomplete == 0 and completed == counts["opens"] == counts["closes"]
+    ok = (completed >= 2 and incomplete == 0 and completed == counts["opens"] == counts["closes"]
+          and n_att == counts["attempts"] and n_snap == counts["attempts"])   # every attempt and boundary stored
     return {"table_bytes": tb, "event_kinds": kinds, "paths_completed": completed, "paths_incomplete": incomplete,
             "health_rows": n_health, "snapshot_rows": n_snap, "bytes_per_attempt": per_attempt,
             "bytes_per_path": per_path, "health_bytes_per_day": health_per_day,
@@ -302,7 +308,8 @@ def replay(mode, speed, seconds, capture, hb, posts, prefix):
     else:
         durs, sent, max_late, elapsed = run_ticks(ms, ticks, speed, hb, upd)
         intended = ticks[-1][0] / speed / 1e9
-        rate_ok = abs(elapsed - intended) <= 0.02 * intended + 1 and elapsed >= 0.95 * seconds
+        rate_ok = (abs(elapsed - intended) <= 0.02 * intended + 1 and elapsed >= 0.95 * seconds
+                   and max_late <= MAX_LATE_NS)          # no tick more than 1 s behind its schedule
     out = {"mode": mode, "speed": speed, "seconds": seconds, "ticks": sent, "prefix_expected": expected,
            "input_ok": mode == "overload" or sent == expected, "elapsed_s": elapsed, "rate_ok": rate_ok,
            "rate_per_s": sent / elapsed if elapsed else None, "max_late_ms": max_late / 1e6,
@@ -399,6 +406,7 @@ def checkpoint_case(name, hb):
     busy, log, done = w.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
     peak = max(peak, db_bytes(path))                   # DB grown by the copy, WAL still full
     t_busy, t_log, t_done = w.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    wal_after = os.path.getsize(path + "-wal") if os.path.exists(path + "-wal") else 0
     w.close()
     u = rows * size + 512 * rows
     limit = 4 * u + 256 * MIB
@@ -406,9 +414,9 @@ def checkpoint_case(name, hb):
     return {"wal_before_bytes": wal_before, "peak_growth": peak - before, "U": u, "limit": limit,
             "changed_pages": changed, "pages_ok": pages_ok,
             "passive": {"busy": busy, "log": log, "checkpointed": done},
-            "truncate": {"busy": t_busy, "log": t_log, "checkpointed": t_done},
+            "truncate": {"busy": t_busy, "log": t_log, "checkpointed": t_done, "wal_after": wal_after},
             "ok": (peak - before <= limit and busy == 0 and log == done and log > 0 and pages_ok
-                   and wal_before >= 250 * MIB)}
+                   and wal_before >= 250 * MIB and t_busy == 0 and wal_after == 0)}
 
 
 def main():

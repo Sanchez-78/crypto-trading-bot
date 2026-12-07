@@ -112,7 +112,7 @@ def root_controllers() -> List[str]:
 # ── janitor: started before the first mutation; holds the run lock until cleanup is confirmed ───────────
 JANITOR = r"""
 import json, os, shutil, sys, time
-intent_path, work = sys.argv[1], sys.argv[2]
+intent_path, work, priv, expected_cg = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 data = sys.stdin.buffer.read()             # EOF without b"done" = the orchestrator died
 if data.strip() == b"done":
     sys.exit(0)
@@ -121,7 +121,7 @@ try:
 except Exception:
     intent = {}
 cg = intent.get("cgroup")
-if cg and cg.startswith("/sys/fs/cgroup/pdj_e2_") and os.path.isdir(cg):
+if cg == expected_cg and os.path.isdir(cg):
     try:
         open(os.path.join(cg, "cgroup.kill"), "w").write("1")
     except OSError:
@@ -145,6 +145,7 @@ if intent.get("io_before") is False:
 shutil.rmtree(work, ignore_errors=True)
 try:
     os.remove(intent_path)
+    os.rmdir(priv)
 except OSError:
     pass
 """
@@ -159,8 +160,11 @@ class TestCgroup:
         self.before: Optional[List[str]] = None
 
     def _intent(self) -> None:
-        tmp = self.intent_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
+        tmp = self.intent_path + ".tmp"              # inside the private 0700 control dir
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump({"cgroup": self.path, "io_before": "io" in (self.before or [])}, fh)
             fh.flush()
             os.fsync(fh.fileno())
@@ -346,7 +350,13 @@ class Orchestrator:
             raise Fail("load_over_2h")
         if full or time.monotonic() - self.last_size_check > 5:
             self.last_size_check = time.monotonic()
-            used = sum(os.lstat(os.path.join(dp, f)).st_size for dp, _d, fs in os.walk(self.work) for f in fs)
+            used = 0
+            for dp, _d, fs in os.walk(self.work):
+                for f in fs:
+                    try:
+                        used += os.lstat(os.path.join(dp, f)).st_size
+                    except FileNotFoundError:     # renamed/removed by a step between listing and lstat
+                        pass
             if used > WORK_CAP:
                 raise Fail("work_dir_over_4GiB")
 
@@ -561,6 +571,11 @@ WRITER = r"""
 import json, os, signal, sqlite3, sys, time
 closes, cache, js, hb, interval, status = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5]), sys.argv[6]
 state = {"done": 0, "failed": 0, "times": [], "stop": False}
+orig = open(js, "rb").read()
+try:
+    doc = json.loads(orig)
+except ValueError:
+    doc = None
 signal.signal(signal.SIGTERM, lambda *a: state.update(stop=True))
 def publish(final=False):
     tmp = status + ".tmp"
@@ -589,8 +604,13 @@ while not state["stop"]:
             c.execute("UPDATE paper_close_journal SET stage='done', cache_done=1, updated_at=? WHERE trade_id=?", (time.time(), tid))
         c.close()
         tmp = js + ".tmp"
-        with open(tmp, "w") as fh:
-            json.dump({"n": i}, fh)
+        if isinstance(doc, dict):                  # same structure and size, one marker key updated
+            doc["_e2_writer_n"] = i
+            data = json.dumps(doc).encode()
+        else:
+            data = orig
+        with open(tmp, "wb") as fh:
+            fh.write(data)
         os.replace(tmp, js)
         state["done"] += 1
         state["times"].append(time.monotonic())
@@ -744,7 +764,8 @@ def verdict(r: dict) -> List[str]:
         if mode in EXPECTED_STOP:
             reacted = j.get("stopped_reason") in EXPECTED_STOP[mode]
         else:
-            reacted = bool(j.get("drops")) and j.get("stopped_reason") in (None, "worker_lag")
+            reacted = (bool(j.get("drops")) and j.get("stopped_reason") in (None, "worker_lag")
+                       and j.get("faults") == 0)
         if not reacted:
             bad.append(mode + "_expected_reaction_missing")
         p99 = (res.get("dispatch_ns") or {}).get("p99")
@@ -752,6 +773,8 @@ def verdict(r: dict) -> List[str]:
             bad.append(mode + "_dispatch_not_bounded")
         if not res.get("origin_ok"):
             bad.append(mode + "_dispatch_origin")
+        if not res.get("input_ok") or not res.get("rate_ok"):
+            bad.append(mode + "_input_or_rate")
     cp = rp.get("checkpoint_x1", {})
     for name in ("batch_2MiB", "scattered_500"):
         if not cp.get(name, {}).get("ok"):
@@ -782,13 +805,16 @@ def run(args) -> dict:
     except OSError:
         os.close(lock_fd)
         return {"verdict": "NOT_RUN", "reason": "another_e2_run_holds_the_lock"}
-    work = tempfile.mkdtemp(prefix="pdj_e2_", dir="/tmp")
-    os.chmod(work, 0o700)
-    intent = work + ".intent"                          # outside the work dir: survives its removal by the janitor
-    janitor = subprocess.Popen([sys.executable, "-I", "-c", JANITOR, intent, work], stdin=subprocess.PIPE,
+    priv = tempfile.mkdtemp(prefix="pdj_e2_", dir="/tmp")   # private 0700 control dir: work dir + intent
+    os.chmod(priv, 0o700)
+    work = os.path.join(priv, "work")
+    os.mkdir(work, 0o700)
+    intent = os.path.join(priv, "intent.json")         # outside the work dir: survives its removal
+    o = Orchestrator(work, intent)
+    janitor = subprocess.Popen([sys.executable, "-I", "-c", JANITOR, intent, work, priv, o.cg.path],
+                               stdin=subprocess.PIPE,
                                pass_fds=(lock_fd,), start_new_session=True,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    o = Orchestrator(work, intent)
     try:
         man = os.path.join(work, "MANIFEST.sha256")
         shutil.copyfile(args.manifest, man)            # the private copy is what gets hashed and read
@@ -854,20 +880,43 @@ def run(args) -> dict:
             except OSError:
                 pass
         shutil.rmtree(work, ignore_errors=True)
-        td["work_removed"] = not os.path.exists(work)
-        try:
-            os.remove(intent)
-        except OSError:
-            pass
-        td["intent_removed"] = not os.path.exists(intent)
-        if not (td["cgroup_removed"] and td["controllers_restored"] and td["work_removed"]):
+
+        def host_clean() -> dict:
+            st = {"cgroup_removed": not os.path.exists(o.cg.path), "work_removed": not os.path.exists(work)}
+            if o.cg.before is not None:
+                st["controllers_restored"] = sorted(root_controllers()) == sorted(o.cg.before)
+            else:
+                st["controllers_restored"] = True
+            return st
+        first = host_clean()
+        td["own_cleanup"] = first
+        if all(first.values()):                            # confirmed: drop the intent, release the janitor
+            try:
+                os.remove(intent)
+            except FileNotFoundError:
+                pass
+            try:
+                os.rmdir(priv)
+            except OSError:
+                pass
+            try:
+                janitor.communicate(b"done", timeout=30)
+            except Exception:                              # noqa: BLE001
+                janitor.kill()
+        else:                                              # not confirmed: the janitor cleans up from the intent
+            try:
+                janitor.communicate(b"", timeout=120)
+            except Exception:                              # noqa: BLE001
+                janitor.kill()
+            td["janitor_rc"] = janitor.returncode
+        final = host_clean()
+        final["intent_removed"] = not os.path.exists(intent)
+        final["control_dir_removed"] = not os.path.exists(priv)
+        td["final"] = final
+        if not all(final.values()):
             if report.get("verdict") == "E2_PASS":
                 report["verdict"] = "E2_FAIL"
             report.setdefault("failed_checks", []).append("teardown_not_confirmed")
-        try:                                               # cleanup confirmed: release the janitor, then the lock
-            janitor.communicate(b"done", timeout=30)
-        except Exception:                                  # noqa: BLE001
-            pass
         report["ended_wall"] = time.time()
         os.close(lock_fd)
     return report
