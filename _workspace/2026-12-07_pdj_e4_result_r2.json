@@ -1,0 +1,819 @@
+{
+ "items": {
+  "E4.0_service_unchanged": {
+   "after": {
+    "ExecMainStartTimestampMonotonic": 18420971775194,
+    "MainPID": 3840326
+   },
+   "before": {
+    "ExecMainStartTimestampMonotonic": 18420971775194,
+    "MainPID": 3840326
+   },
+   "status": "PASS"
+  },
+  "E4.10_fanotify": {
+   "booted_before_selftest": true,
+   "config_fanotify": true,
+   "db_fs_equals_selftest_fs": true,
+   "fanotify_init": true,
+   "kernel": "6.8.0-110-generic",
+   "selftest": "_workspace/2026-12-07_pdj_phase3b_server_selftest.md",
+   "selftest_cases": [
+    "test_dbwatch_foreign_write (FAN_MODIFY pid = writer, not watcher)",
+    "test_dbwatch_real_mainpid_change (FAN_MODIFY pid = declared MainPID)",
+    "test_dbwatch_writer_crash_under_alias (inode mark, alias name)"
+   ],
+   "status": "PASS"
+  },
+  "E4.1_single_pipeline_open": {
+   "all_open_calls": [
+    [
+     "src/services/p0_8_plus_live_pipeline.py",
+     348,
+     "run_live_tick",
+     "P0_8_PLUS_EVIDENCE_COLLECTION"
+    ],
+    [
+     "src/services/trade_executor.py",
+     2687,
+     "handle_signal",
+     null
+    ]
+   ],
+   "note": "unloadable files cannot be imported by the interpreter (compile error recorded)",
+   "rde_literals": [
+    [
+     "src/services/local_persistent_cache.py",
+     329,
+     "save_closed_trade._prediction_bps"
+    ],
+    [
+     "src/services/p0_8_plus_live_pipeline.py",
+     101,
+     null
+    ],
+    [
+     "src/services/p0_8_plus_live_pipeline.py",
+     350,
+     "run_live_tick"
+    ],
+    [
+     "src/services/paper_adaptive_learning.py",
+     711,
+     "_try_increment_qualification"
+    ],
+    [
+     "src/services/paper_trade_executor.py",
+     1546,
+     null
+    ],
+    [
+     "src/services/paper_trade_executor.py",
+     597,
+     "_can_admit_paper_evidence_collection"
+    ],
+    [
+     "src/services/paper_trade_executor.py",
+     1882,
+     "open_paper_position"
+    ],
+    [
+     "src/services/paper_trade_executor.py",
+     1841,
+     "open_paper_position"
+    ],
+    [
+     "src/services/paper_trade_executor.py",
+     2938,
+     "update_paper_positions"
+    ],
+    [
+     "src/services/v5_legacy_bridge/learning_bridge.py",
+     270,
+     "check_readiness_eligible"
+    ]
+   ],
+   "rde_opens": [
+    [
+     "src/services/p0_8_plus_live_pipeline.py",
+     348,
+     "run_live_tick",
+     "P0_8_PLUS_EVIDENCE_COLLECTION"
+    ]
+   ],
+   "status": "FAIL",
+   "unloadable_files": {
+    "dashboard_v2.py": "SyntaxError line 39: bytes can only contain ASCII literal characters"
+   }
+  },
+  "E4.2_single_pipeline_thread": {
+   "linkage": "one Thread(target=_loop) in start_live_pipeline_thread; _loop drives run_live_tick (both branches)",
+   "pipeline_threads": [
+    [
+     "src/services/p0_8_plus_live_pipeline.py",
+     461,
+     "start_live_pipeline_thread",
+     "threading.Thread(target=_loop, name='p0-8-plus-live-pipeline', daemon=True)"
+    ]
+   ],
+   "run_live_tick_refs": [
+    [
+     "src/services/p0_8_plus_live_pipeline.py",
+     384,
+     "_run_neural_scheduler"
+    ],
+    [
+     "src/services/p0_8_plus_live_pipeline.py",
+     456,
+     "start_live_pipeline_thread._loop"
+    ]
+   ],
+   "status": "PASS",
+   "thread_starters": [
+    [
+     "bot2/main.py",
+     1719,
+     "main"
+    ]
+   ]
+  },
+  "E4.3_first_statement_marker_postimage": {
+   "first_statement": "if _pdj is not None:\n    try:\n        _pdj.note_pipeline_tick()\n        _PDJ_SEQ[0] += 1\n    except Exception:\n        pass",
+   "sha256": "b87bb4e75dd461c7f7235138b39fac10e1e7b6de39e03c1480476d550311c500",
+   "status": "PASS"
+  },
+  "E4.3b_first_statement_marker_installed": {
+   "note": "hooks not installed yet (phase 4 re-check)",
+   "status": "PASS"
+  },
+  "E4.4a_settings_static": {
+   "conflicts": [],
+   "settings_elsewhere": [
+    [
+     "src/services/learning_archive.py",
+     91,
+     "journal_mode",
+     "PRAGMA journal_mode=WAL"
+    ],
+    [
+     "src/services/local_learning_storage.py",
+     67,
+     "journal_mode",
+     "journal_mode"
+    ],
+    [
+     "src/services/shadow_excursion_recorder.py",
+     304,
+     "journal_mode",
+     "PRAGMA journal_mode=WAL"
+    ]
+   ],
+   "sqlite_calls": [
+    [
+     "C\uf03aProjectsCryptoMaster_srvsrcapidashboard_metrics_endpoint.py",
+     31,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "C\uf03aProjectsCryptoMaster_srvsrcapidashboard_metrics_endpoint.py",
+     291,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "C\uf03aProjectsCryptoMaster_srvsrcapidashboard_metrics_endpoint.py",
+     360,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "dashboard_simple_db.py",
+     20,
+     "sqlite3.connect(\"/opt/cryptomaster/local_learning_storage/learning_database.sqlite\")"
+    ],
+    [
+     "init_learning_data.py",
+     159,
+     "__import__('sqlite3').connect('/opt/cryptomaster/local_learning_storage/strategy_learning.db')"
+    ],
+    [
+     "migrate_trades_v10_22.py",
+     21,
+     "sqlite3.connect(str(OLD_DB), timeout=5)"
+    ],
+    [
+     "migrate_trades_v10_22.py",
+     22,
+     "sqlite3.connect(str(NEW_DB), timeout=5)"
+    ],
+    [
+     "monitoring_daemon.py",
+     40,
+     "sqlite3.connect(DB_PATH)"
+    ],
+    [
+     "simple_dashboard.py",
+     1378,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "simple_dashboard.py",
+     1467,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "simple_dashboard.py",
+     1507,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "simple_dashboard.py",
+     1555,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "simple_dashboard.py",
+     1622,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "simple_dashboard.py",
+     311,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "simple_dashboard.py",
+     351,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "simple_dashboard.py",
+     393,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "simple_dashboard.py",
+     428,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "simple_dashboard.py",
+     477,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "simple_dashboard.py",
+     1290,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "simple_dashboard_minimal.py",
+     44,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "src/api/dashboard_metrics_endpoint.py",
+     31,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "src/api/dashboard_metrics_endpoint.py",
+     306,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "src/api/dashboard_metrics_endpoint.py",
+     375,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "src/services/dashboard_http_server.py",
+     29,
+     "sqlite3.connect(\"local_learning_storage/learning_database.sqlite\", timeout=2)"
+    ],
+    [
+     "src/services/dashboard_http_server.py",
+     198,
+     "sqlite3.connect(\"local_learning_storage/learning_database.sqlite\", timeout=2)"
+    ],
+    [
+     "src/services/dashboard_http_server.py",
+     222,
+     "sqlite3.connect(\"local_learning_storage/learning_database.sqlite\", timeout=2)"
+    ],
+    [
+     "src/services/dashboard_http_server.py",
+     102,
+     "sqlite3.connect(\"local_learning_storage/learning_database.sqlite\", timeout=2)"
+    ],
+    [
+     "src/services/dashboard_metrics_logger.py",
+     19,
+     "sqlite3.connect(\"local_learning_storage/learning_database.sqlite\", timeout=2)"
+    ],
+    [
+     "src/services/dashboard_read_model.py",
+     210,
+     "sqlite3.connect(f\"file:{cache_path}?mode=ro\", uri=True, timeout=2)"
+    ],
+    [
+     "src/services/dashboard_read_model.py",
+     274,
+     "sqlite3.connect(f\"file:{cache_path}?mode=ro\", uri=True, timeout=2)"
+    ],
+    [
+     "src/services/dashboard_web.py",
+     161,
+     "sqlite3.connect(f\"file:{cache_path}?mode=ro\", uri=True, timeout=2)"
+    ],
+    [
+     "src/services/dashboard_web.py",
+     281,
+     "sqlite3.connect(f\"file:{cache_path}?mode=ro\", uri=True, timeout=2)"
+    ],
+    [
+     "src/services/firebase_cache.py",
+     95,
+     "sqlite3.connect(self.db_path, check_same_thread=False)"
+    ],
+    [
+     "src/services/firebase_trade_hydration.py",
+     36,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "src/services/firebase_trade_hydration.py",
+     135,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "src/services/learning_archive.py",
+     89,
+     "sqlite3.connect(str(self.path), timeout=5.0)"
+    ],
+    [
+     "src/services/learning_storage_local.py",
+     38,
+     "sqlite3.connect(str(DB_PATH))"
+    ],
+    [
+     "src/services/learning_storage_local.py",
+     132,
+     "sqlite3.connect(str(DB_PATH))"
+    ],
+    [
+     "src/services/learning_storage_local.py",
+     154,
+     "sqlite3.connect(str(DB_PATH))"
+    ],
+    [
+     "src/services/learning_storage_local.py",
+     74,
+     "sqlite3.connect(str(DB_PATH))"
+    ],
+    [
+     "src/services/local_learning_storage.py",
+     195,
+     "sqlite3.connect(self.db_path, timeout=DB_TIMEOUT)"
+    ],
+    [
+     "src/services/local_learning_storage.py",
+     89,
+     "sqlite3.connect(self.db_path, timeout=DB_TIMEOUT)"
+    ],
+    [
+     "src/services/local_persistent_cache.py",
+     46,
+     "sqlite3.connect(LOCAL_DB_PATH, timeout=5)"
+    ],
+    [
+     "src/services/local_persistent_cache.py",
+     197,
+     "sqlite3.connect(LOCAL_DB_PATH, timeout=2)"
+    ],
+    [
+     "src/services/local_persistent_cache.py",
+     224,
+     "sqlite3.connect(LOCAL_DB_PATH, timeout=2)"
+    ],
+    [
+     "src/services/local_persistent_cache.py",
+     262,
+     "sqlite3.connect(LOCAL_DB_PATH, timeout=2)"
+    ],
+    [
+     "src/services/local_persistent_cache.py",
+     302,
+     "sqlite3.connect(LOCAL_DB_PATH, timeout=2)"
+    ],
+    [
+     "src/services/local_persistent_cache.py",
+     410,
+     "sqlite3.connect(LOCAL_DB_PATH, timeout=2)"
+    ],
+    [
+     "src/services/local_persistent_cache.py",
+     438,
+     "sqlite3.connect(LOCAL_DB_PATH, timeout=2)"
+    ],
+    [
+     "src/services/local_persistent_cache.py",
+     458,
+     "sqlite3.connect(LOCAL_DB_PATH, timeout=2)"
+    ],
+    [
+     "src/services/local_persistent_cache.py",
+     499,
+     "sqlite3.connect(LOCAL_DB_PATH, timeout=2)"
+    ],
+    [
+     "src/services/local_persistent_cache.py",
+     515,
+     "sqlite3.connect(LOCAL_DB_PATH, timeout=2)"
+    ],
+    [
+     "src/services/p0_8_plus_shadow_evaluator.py",
+     112,
+     "sqlite3.connect(cache_path.as_uri() + \"?mode=ro\", uri=True, timeout=2)"
+    ],
+    [
+     "src/services/paper_close_journal.py",
+     44,
+     "sqlite3.connect(str(self.path), timeout=10)"
+    ],
+    [
+     "src/services/paper_close_pipeline.py",
+     309,
+     "sqlite3.connect(db_path, timeout=5, isolation_level=None)"
+    ],
+    [
+     "src/services/paper_close_pipeline.py",
+     373,
+     "sqlite3.connect(db_path, timeout=5)"
+    ],
+    [
+     "src/services/paper_learning_budget.py",
+     102,
+     "sqlite3.connect(path.resolve().as_uri() + \"?mode=ro\", uri=True, timeout=1)"
+    ],
+    [
+     "src/services/paper_source_learning.py",
+     384,
+     "sqlite3.connect(db_path.resolve().as_uri() + \"?mode=ro\", uri=True, timeout=0.2)"
+    ],
+    [
+     "src/services/paper_trade_executor.py",
+     416,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "src/services/paper_trade_executor.py",
+     636,
+     "sqlite3.connect(Path(LOCAL_DB_PATH).resolve().as_uri() + '?mode=ro', uri=True)"
+    ],
+    [
+     "src/services/performance_epoch.py",
+     84,
+     "sqlite3.connect(Path(cache_path).resolve().as_uri() + \"?mode=ro\", uri=True, timeout=2)"
+    ],
+    [
+     "src/services/shadow_excursion_recorder.py",
+     294,
+     "sqlite3.connect(self.db_path, timeout=self._sqlite_timeout, check_same_thread=False)"
+    ],
+    [
+     "src/services/strategy_learning.py",
+     29,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/strategy_learning.py",
+     129,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/strategy_learning.py",
+     154,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/strategy_learning.py",
+     192,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/strategy_learning.py",
+     225,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/strategy_learning.py",
+     243,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/strategy_learning.py",
+     267,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/strategy_learning.py",
+     284,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/strategy_learning.py",
+     299,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/strategy_learning.py",
+     341,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/trade_executor.py",
+     61,
+     "sqlite3.connect(db_path)"
+    ],
+    [
+     "src/services/v5_legacy_bridge/outbox.py",
+     70,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/v5_legacy_bridge/outbox.py",
+     117,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/v5_legacy_bridge/outbox.py",
+     148,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/v5_legacy_bridge/outbox.py",
+     187,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/v5_legacy_bridge/outbox.py",
+     202,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/v5_legacy_bridge/outbox.py",
+     249,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/v5_legacy_bridge/outbox.py",
+     275,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/v5_legacy_bridge/quota.py",
+     61,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/v5_legacy_bridge/quota.py",
+     93,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/v5_legacy_bridge/quota.py",
+     114,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/v5_legacy_bridge/quota.py",
+     140,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/v5_legacy_bridge/quota.py",
+     166,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/v5_legacy_bridge/quota.py",
+     182,
+     "sqlite3.connect(self.db_path)"
+    ],
+    [
+     "src/services/v5_legacy_bridge/quota.py",
+     264,
+     "sqlite3.connect(self.db_path)"
+    ]
+   ],
+   "status": "PASS"
+  },
+  "E4.4b_settings_effective": {
+   "journal_cycles": {
+    "cache": {
+     "close_write_left": 0,
+     "created": 2,
+     "deleted": 2
+    },
+    "closes": {
+     "close_write_left": 0,
+     "created": 3,
+     "deleted": 3
+    }
+   },
+   "status": "PASS",
+   "window_s": 2700
+  },
+  "E4.5_bot_interpreter_and_library": {
+   "exe": "/usr/bin/python3.12",
+   "libsqlite3": "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0.8.6",
+   "mapped": [
+    "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0.8.6"
+   ],
+   "status": "PASS"
+  },
+  "E4.6_sqlite_library": {
+   "problems": [],
+   "results": {
+    "cache": {
+     "compile_options": [
+      "ATOMIC_INTRINSICS=1",
+      "COMPILER=gcc-13.3.0",
+      "DEFAULT_AUTOVACUUM",
+      "DEFAULT_CACHE_SIZE=-2000",
+      "DEFAULT_FILE_FORMAT=4",
+      "DEFAULT_JOURNAL_SIZE_LIMIT=-1",
+      "DEFAULT_MMAP_SIZE=0",
+      "DEFAULT_PAGE_SIZE=4096",
+      "DEFAULT_PCACHE_INITSZ=20",
+      "DEFAULT_RECURSIVE_TRIGGERS",
+      "DEFAULT_SECTOR_SIZE=4096",
+      "DEFAULT_SYNCHRONOUS=2",
+      "DEFAULT_WAL_AUTOCHECKPOINT=1000",
+      "DEFAULT_WAL_SYNCHRONOUS=2",
+      "DEFAULT_WORKER_THREADS=0",
+      "DIRECT_OVERFLOW_READ",
+      "ENABLE_COLUMN_METADATA",
+      "ENABLE_DBSTAT_VTAB",
+      "ENABLE_FTS3",
+      "ENABLE_FTS3_PARENTHESIS",
+      "ENABLE_FTS3_TOKENIZER",
+      "ENABLE_FTS4",
+      "ENABLE_FTS5",
+      "ENABLE_LOAD_EXTENSION",
+      "ENABLE_MATH_FUNCTIONS",
+      "ENABLE_PREUPDATE_HOOK",
+      "ENABLE_RTREE",
+      "ENABLE_SESSION",
+      "ENABLE_STMTVTAB",
+      "ENABLE_UNLOCK_NOTIFY",
+      "ENABLE_UPDATE_DELETE_LIMIT",
+      "HAVE_ISNAN",
+      "LIKE_DOESNT_MATCH_BLOBS",
+      "MALLOC_SOFT_LIMIT=1024",
+      "MAX_ATTACHED=10",
+      "MAX_COLUMN=2000",
+      "MAX_COMPOUND_SELECT=500",
+      "MAX_DEFAULT_PAGE_SIZE=32768",
+      "MAX_EXPR_DEPTH=1000",
+      "MAX_FUNCTION_ARG=127",
+      "MAX_LENGTH=1000000000",
+      "MAX_LIKE_PATTERN_LENGTH=50000",
+      "MAX_MMAP_SIZE=0x7fff0000",
+      "MAX_PAGE_COUNT=0xfffffffe",
+      "MAX_PAGE_SIZE=65536",
+      "MAX_SCHEMA_RETRY=25",
+      "MAX_SQL_LENGTH=1000000000",
+      "MAX_TRIGGER_DEPTH=1000",
+      "MAX_VARIABLE_NUMBER=250000",
+      "MAX_VDBE_OP=250000000",
+      "MAX_WORKER_THREADS=8",
+      "MUTEX_PTHREADS",
+      "SECURE_DELETE",
+      "SOUNDEX",
+      "SYSTEM_MALLOC",
+      "TEMP_STORE=1",
+      "THREADSAFE=1",
+      "USE_URI"
+     ],
+     "default_vfs": "unix",
+     "journal_mode_copy": "delete",
+     "lib_version": "3.45.1",
+     "mmap_size_new_connection": 0,
+     "python": "3.12.3",
+     "sqlite_version": "3.45.1",
+     "vfsname_main": "unix"
+    },
+    "closes": {
+     "compile_options": [
+      "ATOMIC_INTRINSICS=1",
+      "COMPILER=gcc-13.3.0",
+      "DEFAULT_AUTOVACUUM",
+      "DEFAULT_CACHE_SIZE=-2000",
+      "DEFAULT_FILE_FORMAT=4",
+      "DEFAULT_JOURNAL_SIZE_LIMIT=-1",
+      "DEFAULT_MMAP_SIZE=0",
+      "DEFAULT_PAGE_SIZE=4096",
+      "DEFAULT_PCACHE_INITSZ=20",
+      "DEFAULT_RECURSIVE_TRIGGERS",
+      "DEFAULT_SECTOR_SIZE=4096",
+      "DEFAULT_SYNCHRONOUS=2",
+      "DEFAULT_WAL_AUTOCHECKPOINT=1000",
+      "DEFAULT_WAL_SYNCHRONOUS=2",
+      "DEFAULT_WORKER_THREADS=0",
+      "DIRECT_OVERFLOW_READ",
+      "ENABLE_COLUMN_METADATA",
+      "ENABLE_DBSTAT_VTAB",
+      "ENABLE_FTS3",
+      "ENABLE_FTS3_PARENTHESIS",
+      "ENABLE_FTS3_TOKENIZER",
+      "ENABLE_FTS4",
+      "ENABLE_FTS5",
+      "ENABLE_LOAD_EXTENSION",
+      "ENABLE_MATH_FUNCTIONS",
+      "ENABLE_PREUPDATE_HOOK",
+      "ENABLE_RTREE",
+      "ENABLE_SESSION",
+      "ENABLE_STMTVTAB",
+      "ENABLE_UNLOCK_NOTIFY",
+      "ENABLE_UPDATE_DELETE_LIMIT",
+      "HAVE_ISNAN",
+      "LIKE_DOESNT_MATCH_BLOBS",
+      "MALLOC_SOFT_LIMIT=1024",
+      "MAX_ATTACHED=10",
+      "MAX_COLUMN=2000",
+      "MAX_COMPOUND_SELECT=500",
+      "MAX_DEFAULT_PAGE_SIZE=32768",
+      "MAX_EXPR_DEPTH=1000",
+      "MAX_FUNCTION_ARG=127",
+      "MAX_LENGTH=1000000000",
+      "MAX_LIKE_PATTERN_LENGTH=50000",
+      "MAX_MMAP_SIZE=0x7fff0000",
+      "MAX_PAGE_COUNT=0xfffffffe",
+      "MAX_PAGE_SIZE=65536",
+      "MAX_SCHEMA_RETRY=25",
+      "MAX_SQL_LENGTH=1000000000",
+      "MAX_TRIGGER_DEPTH=1000",
+      "MAX_VARIABLE_NUMBER=250000",
+      "MAX_VDBE_OP=250000000",
+      "MAX_WORKER_THREADS=8",
+      "MUTEX_PTHREADS",
+      "SECURE_DELETE",
+      "SOUNDEX",
+      "SYSTEM_MALLOC",
+      "TEMP_STORE=1",
+      "THREADSAFE=1",
+      "USE_URI"
+     ],
+     "default_vfs": "unix",
+     "journal_mode_copy": "delete",
+     "lib_version": "3.45.1",
+     "mmap_size_new_connection": 0,
+     "python": "3.12.3",
+     "sqlite_version": "3.45.1",
+     "vfsname_main": "unix"
+    }
+   },
+   "status": "PASS"
+  },
+  "E4.7_db_files_canonical_ext4": {
+   "files": {
+    "cache": {
+     "fstype": "ext4",
+     "nlink": 1,
+     "path": "/opt/cryptomaster/local_learning_storage/cache.sqlite",
+     "regular": true
+    },
+    "closes": {
+     "fstype": "ext4",
+     "nlink": 1,
+     "path": "/opt/cryptomaster/data/paper_open_positions.closes.sqlite",
+     "regular": true
+    }
+   },
+   "problems": [],
+   "status": "PASS"
+  },
+  "E4.8_consistent_copies": {
+   "attempts": {
+    "cache": {
+     "attempts": 1,
+     "discarded": [],
+     "ok": true
+    },
+    "cache_holders": [],
+    "closes": {
+     "attempts": 1,
+     "discarded": [],
+     "ok": true
+    },
+    "closes_holders": []
+   },
+   "main_pid": 3840326,
+   "status": "PASS"
+  },
+  "E4.9_proc_fd_access": {
+   "status": "PASS"
+  }
+ },
+ "verdict": "E4_FAIL"
+}
