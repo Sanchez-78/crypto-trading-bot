@@ -12,6 +12,7 @@ import json
 import math
 import os
 import random
+import statistics
 import struct
 import sys
 import threading
@@ -262,10 +263,13 @@ def synthetic(ms, seed_ticks, seconds, hb, on_tick):
         s = time.perf_counter_ns()
         ms._dispatch(sym, b * k, a * k, 1.0, 1.0, src="binance_ws", qty_present=True)
         durs.append(time.perf_counter_ns() - s)
+        idx = int(time.monotonic() - t0)            # one instant for the bucket and the total
+        if idx < int(seconds):
+            per_s[idx] += 1
         sent += 1
-        per_s[min(int(time.monotonic() - t0), int(seconds))] += 1
         on_tick(sym, b * k, a * k)
-    return durs, sent, per_s[:int(seconds)], time.monotonic() - t0
+    per_s = per_s[:int(seconds)]
+    return durs, sum(per_s), per_s, time.monotonic() - t0
 
 
 def replay(mode, speed, seconds, capture, hb, posts, prefix):
@@ -308,7 +312,7 @@ def replay(mode, speed, seconds, capture, hb, posts, prefix):
     if mode == "overload":
         durs, sent, per_s, elapsed = synthetic(ms, ticks, seconds, hb, upd)
         max_late = 0
-        med = sorted(per_s)[len(per_s) // 2] if per_s else 0
+        med = statistics.median(per_s) if per_s else 0
         # sustained flood: every second busy, no second below half the median, well above the tick cap
         overload_input = {"per_second_min": min(per_s) if per_s else 0, "per_second_median": med,
                           "total": sent, "min_total": OVERLOAD_MIN_TICKS}

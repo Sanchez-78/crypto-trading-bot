@@ -111,21 +111,33 @@ def root_controllers() -> List[str]:
 
 # ── janitor: started before the first mutation; holds the run lock until cleanup is confirmed ───────────
 JANITOR = r"""
-import json, os, shutil, sys, time
-intent_path, work, priv, expected_cg = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+import json, os, shutil, sys, tempfile, time
+# The janitor creates the private control dir itself, so no orchestrator death can leave it behind unowned.
+priv = tempfile.mkdtemp(prefix="pdj_e2_", dir="/tmp")
+os.chmod(priv, 0o700)
+work = os.path.join(priv, "work")
+os.mkdir(work, 0o700)
+intent_path = os.path.join(priv, "intent.json")
+expected_cg = "/sys/fs/cgroup/pdj_e2_" + os.urandom(6).hex()
+sys.stdout.write(json.dumps({"priv": priv, "work": work, "intent": intent_path, "cgroup": expected_cg}) + "\n")
+sys.stdout.flush()
 data = sys.stdin.buffer.read()             # EOF without b"done" = the orchestrator died or asked for cleanup
 if data.strip() == b"done":
     sys.exit(0)
 ROOT = "/sys/fs/cgroup/cgroup.subtree_control"
-try:
-    intent = json.load(open(intent_path))
-except FileNotFoundError:
+if os.path.lexists(intent_path):
+    try:
+        intent = json.load(open(intent_path))
+    except Exception:
+        sys.exit(4)                        # unreadable record: keep everything for a manual check
+    if (not isinstance(intent, dict) or not isinstance(intent.get("cgroup"), str)
+            or not isinstance(intent.get("io_before"), bool)):
+        sys.exit(4)                        # invalid record: keep it, touch nothing
+else:
     intent = None                          # nothing was changed on the host yet
-except Exception:
-    sys.exit(4)                            # unreadable record: keep everything for a manual check
 ok = True
 if intent is not None:
-    if intent.get("cgroup") != expected_cg:
+    if intent["cgroup"] != expected_cg:
         sys.exit(5)                        # mismatch: touch nothing, keep the record
     cg = expected_cg
     if os.path.isdir(cg):
@@ -145,12 +157,15 @@ if intent is not None:
         except OSError:
             pass
     ok = ok and not os.path.exists(cg)
-    if intent.get("io_before") is False:
+    if intent["io_before"] is False:
         try:
             open(ROOT, "w").write("-io")
         except OSError:
             pass
-        ok = ok and "io" not in open(ROOT).read().split()
+        try:
+            ok = ok and "io" not in open(ROOT).read().split()
+        except OSError:
+            sys.exit(6)
 shutil.rmtree(work, ignore_errors=True)
 ok = ok and not os.path.exists(work)
 if not ok:
@@ -165,8 +180,10 @@ os.rmdir(priv)
 
 
 class TestCgroup:
-    def __init__(self, intent_path: str):
-        self.path = "%s/pdj_e2_%s" % (CG_ROOT, os.urandom(6).hex())
+    def __init__(self, intent_path: str, path: str):
+        if not re.fullmatch(r"/sys/fs/cgroup/pdj_e2_[0-9a-f]{12}", path):
+            raise ValueError("bad cgroup path")
+        self.path = path
         self.intent_path = intent_path
         self.owned = False
         self.enabled_io = False
@@ -339,11 +356,11 @@ class Watcher:
 
 
 class Orchestrator:
-    def __init__(self, work: str, intent_path: str):
+    def __init__(self, work: str, intent_path: str, cg_path: str):
         self.work = work
         self.hb = os.path.join(work, "heartbeat")
         open(self.hb, "w").close()
-        self.cg = TestCgroup(intent_path)
+        self.cg = TestCgroup(intent_path, cg_path)
         self.watch: Optional[Watcher] = None
         self.load_deadline: Optional[float] = None
         self.mem0: dict = {}
@@ -809,24 +826,24 @@ def run(args) -> dict:
     except OSError:
         os.close(lock_fd)
         return {"verdict": "NOT_RUN", "reason": "another_e2_run_holds_the_lock"}
-    priv = None
+    janitor = None
     try:                                               # nothing on the host is changed before the janitor runs
-        priv = tempfile.mkdtemp(prefix="pdj_e2_", dir="/tmp")   # private 0700 control dir: work dir + intent
-        os.chmod(priv, 0o700)
-        work = os.path.join(priv, "work")
-        os.mkdir(work, 0o700)
-        intent = os.path.join(priv, "intent.json")     # outside the work dir: survives its removal
-        o = Orchestrator(work, intent)
-        janitor = subprocess.Popen([sys.executable, "-I", "-c", JANITOR, intent, work, priv, o.cg.path],
-                                   stdin=subprocess.PIPE,
-                                   pass_fds=(lock_fd,), start_new_session=True,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        janitor = subprocess.Popen([sys.executable, "-I", "-c", JANITOR], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, pass_fds=(lock_fd,), start_new_session=True,
+                                   stderr=subprocess.DEVNULL)
+        ctl = json.loads(janitor.stdout.readline().decode() or "null")
+        priv, work, intent = ctl["priv"], ctl["work"], ctl["intent"]
+        o = Orchestrator(work, intent, ctl["cgroup"])
     except Exception as exc:                           # noqa: BLE001
-        if priv is not None:
-            shutil.rmtree(priv, ignore_errors=True)
+        rc = None
+        if janitor is not None:
+            try:                                       # EOF: the janitor removes the control dir it made
+                janitor.communicate(b"", timeout=60)
+            except Exception:                          # noqa: BLE001
+                janitor.kill()
+            rc = janitor.returncode
         os.close(lock_fd)
-        return {"verdict": "NOT_RUN", "reason": "init_failed:%s: %s" % (type(exc).__name__, exc),
-                "control_dir_removed": priv is None or not os.path.exists(priv)}
+        return {"verdict": "NOT_RUN", "reason": "init_failed:%s: %s" % (type(exc).__name__, exc), "janitor_rc": rc}
     try:
         man = os.path.join(work, "MANIFEST.sha256")
         shutil.copyfile(args.manifest, man)            # the private copy is what gets hashed and read
@@ -925,6 +942,7 @@ def run(args) -> dict:
         final = host_clean()
         final["intent_removed"] = not os.path.exists(intent)
         final["control_dir_removed"] = not os.path.exists(priv)
+        td["control_dir"] = priv
         td["final"] = final
         if not all(final.values()):
             if report.get("verdict") == "E2_PASS":
