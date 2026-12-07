@@ -359,3 +359,43 @@ def test_copy_target_created_exclusively(tmp_path):
     env.copy_db_once = copy
     status = ex.Exporter(env, "train", T0, str(tmp_path / "arch"), TAKEOVER).run()
     assert status == {"status": "archived"} and seen == [0, 0]
+
+
+
+# ── round-4 regressions (Codex review 3a-2 round 3) ──────────────────────────────────────────────────────
+def test_duplicate_manifest_path_refused(tmp_path):
+    h, root, _s = export(tmp_path, kind="final")
+    h.t += ex.period_end(T0) - h.wall0
+    man = os.path.join(root, "manifest.sha256")
+    lines = open(man).read().splitlines()
+    meta_line = next(l for l in lines if l.endswith("  meta.json"))
+    with open(man, "w") as fh:
+        fh.write("\n".join(["0" * 64 + "  meta.json"] + lines) + "\n")
+    assert ex.finalize(h.env(), root, T0)["reason"] == "manifest_duplicate_path:meta.json"
+    assert meta_line
+
+
+def test_concurrent_finalize_is_deterministic(tmp_path):
+    h, root, _s = export(tmp_path, kind="final")
+    h.t += ex.period_end(T0) - h.wall0
+    open(os.path.abspath(root) + ".finalize.lock", "w").close()          # another finalize is running
+    assert ex.finalize(h.env(), root, T0) == {"status": "refused", "reason": "finalize_in_progress"}
+
+
+def test_failed_seal_removes_sidecars(tmp_path):
+    h, root, _s = export(tmp_path, kind="final")
+    h.t += ex.period_end(T0) - h.wall0
+    env = h.env()
+
+    def backup(dst):
+        shutil.copyfile(h.paths["journal"], dst)
+        open(dst + "-wal", "wb").close()                # left behind -> seal fails
+    env.backup_journal = backup
+    real = ex.seal_db
+    ex.seal_db = lambda p: (_ for _ in ()).throw(ex.Insufficient("archive_db_sidecar_left"))
+    try:
+        assert ex.finalize(env, root, T0)["reason"] == "journal_copy_failed"
+    finally:
+        ex.seal_db = real
+    assert not any(n.startswith("decision_journal") for n in os.listdir(root))
+    assert not os.path.exists(os.path.abspath(root) + ".finalize.lock")

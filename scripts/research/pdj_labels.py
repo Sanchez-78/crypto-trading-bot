@@ -177,7 +177,7 @@ def check(journal_db: str) -> Dict[Tuple[int, str], dict]:
             wall, entry_ts = a.get("entry_wall"), o.get("entry_ts")
             anchor_ok = (type(m0) is int and type(m1) is int and 0 <= m1 - m0 <= ANCHOR_MAX_NS
                          and type(wall) in (int, float) and type(entry_ts) in (int, float)
-                         and math.isfinite(wall) and wall == entry_ts)
+                         and (type(wall) is int or math.isfinite(wall)) and wall == entry_ts)
             if not (anchor_ok and sign and type(px) in (int, float) and math.isfinite(px) and px > 0):
                 out[key] = {"label": None, "status": "conflict"}       # a known label needs a confirmed anchor
                 continue

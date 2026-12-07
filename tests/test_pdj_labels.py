@@ -57,9 +57,11 @@ def build(tmp, cases):
         parts = pdj._pack_raw_parts(raw)
         conn.execute("INSERT INTO events(run_id, kind, trade_id, payload) VALUES (1,'attempt',?,?)",
                      (tid, json.dumps({"status": "opened", "trade_id": tid,
-                                       "anchor": {"m0": M0, "m1": tweak.get("m1", M1), "entry_wall": WALL}})))
+                                       "anchor": {"m0": M0, "m1": tweak.get("m1", M1),
+                                                  "entry_wall": tweak.get("wall", WALL)}})))
         conn.execute("INSERT INTO events(run_id, kind, trade_id, payload) VALUES (1,'open',?,?)",
-                     (tid, json.dumps({"trade_id": tid, "side": "BUY", "entry_price": PX, "entry_ts": WALL})))
+                     (tid, json.dumps({"trade_id": tid, "side": "BUY", "entry_price": PX,
+                                       "entry_ts": tweak.get("entry_ts", tweak.get("wall", WALL))})))
         row = {"label": label, "unknown": why, "digest": None if tweak.get("no_digest") else lab.digest.hexdigest()}
         if tweak.get("label") is not None:
             row["label"] = tweak["label"]
@@ -214,6 +216,9 @@ def test_band_touch_with_coverage_gap_is_conflict_when_truncated(tmp_path):
     assert pl.check(path2)[(1, "x")] == {"label": None, "status": "conflict"}
 
 
-def test_integer_entry_wall_accepted():
-    import sqlite3 as sq
-    assert pl.recompute([], 0, 1, 1, 100.0)[1] == "coverage"
+def test_integer_entry_wall_accepted(tmp_path):
+    path = build(tmp_path, [("x", series(down_at=30), {"wall": 1_800_000_000}),
+                            ("big", series(down_at=30), {"wall": 10 ** 400})])
+    out = pl.check(path)
+    assert out[(1, "x")] == {"label": 1, "status": "ok"}
+    assert out[(1, "big")] == {"label": 1, "status": "ok"}           # no OverflowError on huge ints

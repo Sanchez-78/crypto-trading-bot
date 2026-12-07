@@ -200,6 +200,7 @@ def verify_manifest(root: str, required=()) -> None:
         for line in fh:
             if line.strip():
                 digest, rel = line.rstrip("\n").split("  ", 1)
+                need(rel not in listed, "manifest_duplicate_path:" + rel)
                 listed[rel] = digest
     need(set(listed) == archive_files(root), "manifest_file_set_mismatch")
     need(all(r in listed for r in required), "manifest_missing_required_file")
@@ -260,6 +261,13 @@ def seal_db(path: str) -> None:
     for side in ("-wal", "-shm", "-journal"):
         if os.path.exists(path + side):
             raise Insufficient("archive_db_sidecar_left:" + os.path.basename(path) + side)
+
+
+def remove_copy(path: str) -> None:
+    """Remove an own DB copy together with any sidecar SQLite may have left beside it."""
+    for p in (path, path + "-wal", path + "-shm", path + "-journal"):
+        if os.path.lexists(p):
+            os.remove(p)
 
 
 def write_bytes(path: str, data: bytes) -> None:
@@ -408,7 +416,20 @@ class Exporter:
 
 def finalize(env: Env, root: str, T0: float) -> dict:
     """Final export only: verify the sealed archive, then add the decision-journal copy after period_end
-    (taken from the archive's own T0) when the journal run of the export boot has an end_kind, and reseal."""
+    (taken from the archive's own T0) when the journal run of the export boot has an end_kind, and reseal.
+    A sibling lock taken exclusively first makes concurrent finalizations deterministic."""
+    lock = os.path.abspath(root) + ".finalize.lock"
+    try:
+        os.close(_open_excl(lock))
+    except FileExistsError:
+        return {"status": "refused", "reason": "finalize_in_progress"}
+    try:
+        return _finalize(env, root, T0)
+    finally:
+        os.remove(lock)
+
+
+def _finalize(env: Env, root: str, T0: float) -> dict:
     try:
         verify_manifest(root, FINAL_PENDING)
     except Insufficient as exc:
@@ -432,10 +453,10 @@ def finalize(env: Env, root: str, T0: float) -> dict:
         env.backup_journal(dst)
         seal_db(dst)
     except Exception:
-        os.remove(dst)
+        remove_copy(dst)
         return {"status": INSUFFICIENT, "reason": "journal_copy_failed"}
     if not quick_check(dst):
-        os.remove(dst)
+        remove_copy(dst)
         return {"status": INSUFFICIENT, "reason": "journal_copy_quick_check"}
     boot = meta.get("reads", {}).get("R1", {}).get("boot_id")
     from pathlib import Path
@@ -447,10 +468,10 @@ def finalize(env: Env, root: str, T0: float) -> dict:
         finally:
             conn.close()
     except sqlite3.Error:
-        os.remove(dst)
+        remove_copy(dst)
         return {"status": INSUFFICIENT, "reason": "journal_copy_schema"}
     if row is None or not row[0]:
-        os.remove(dst)
+        remove_copy(dst)
         return {"status": INSUFFICIENT, "reason": "journal_end_kind_missing"}
     meta["status"] = {"status": "archived"}
     meta["journal_copy"] = {"wall": env.wall(), "mono": env.mono_ns(), "end_kind": row[0]}
