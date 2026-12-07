@@ -1,55 +1,82 @@
 """Writer watch over the live DBs (design rev. 16 §B Dohled rev. 14/15; Codex phase-3 plan 3b). Linux, root.
 
 Writes research_archive/dbwatch.log (JSONL, append + fsync), the format pdj_export.dbwatch_verdict reads:
-  {"type":"start","instance_nonce","mono","wall","boot_id"}         once per process start
+  {"type":"start","instance_nonce","mono","wall","boot_id","db_ident":{path:[dev,ino]},"service":[pid,start]}
   {"type":"heartbeat","instance_nonce","mono"}                      every 60 s
   {"type":"finding","kind",...,"mono"}                              foreign_db_write | overflow | db_replaced |
                                                                     nlink_changed | gap | mainpid_change
   {"type":"drained","instance_nonce","drain_start_mono","drain_end_mono"}   after every pass (<= 5 s)
 
-Rule: every FAN_MODIFY / FAN_CLOSE_WRITE on either DB inode comes from the current MainPID of the bot
-service; on a mismatch MainPID is re-read once (match = mainpid_change, else foreign_db_write).
-A pass reads the fanotify queue to EAGAIN first, then writes and fsyncs the pass's findings and only then
-the drained record, so every write queued before drain_start_mono is in the log before that record.
+- Both DBs are opened O_NOFOLLOW, checked with fstat against the live path, and marked through the held
+  descriptor (fanotify inode marks). Only when every mark succeeded is the start record published; any
+  failure ends the watcher (no start, no drained -> the exporter never accepts its log).
+- The service identity is (MainPID, ExecMainStartTimestampMonotonic). A pass with events re-reads it once:
+  a change is recorded as mainpid_change; MainPID 0 or any event from another PID is foreign_db_write.
+- A pass reads the fanotify queue to EAGAIN, then writes and fsyncs the findings (whole buffer), and only
+  after that succeeded the drained record. Identity of both DB paths is checked on every pass.
 
   python pdj_dbwatch.py watch --log <dbwatch.log> --db <path> --db <path>
-  python pdj_dbwatch.py scan-takeover --db <path> --db <path> --root / [--root ...]
+  python pdj_dbwatch.py scan-takeover --db <path> --db <path> [--root <mount> ...]   (default: local mounts)
+  python pdj_dbwatch.py check-ready --log <dbwatch.log>
 """
 from __future__ import annotations
 
-import ctypes
-import errno
-import json
 import os
-import stat
-import struct
-import time
-from typing import Callable, Dict, List, Optional, Tuple
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))     # works under python3 -I
+
+import ctypes        # noqa: E402
+import errno         # noqa: E402
+import json          # noqa: E402
+import stat          # noqa: E402
+import struct        # noqa: E402
+import time          # noqa: E402
+from typing import Callable, Dict, List, Optional, Tuple   # noqa: E402
 
 FAN_CLASS_NOTIF = 0x00000000
 FAN_CLOEXEC, FAN_NONBLOCK = 0x00000001, 0x00000002
 FAN_MARK_ADD = 0x00000001
 FAN_MODIFY, FAN_CLOSE_WRITE, FAN_Q_OVERFLOW = 0x00000002, 0x00000008, 0x00004000
-AT_FDCWD = -100
 META = struct.Struct("IBBHQii")                 # event_len, vers, reserved, metadata_len, mask, fd, pid
 HOT_MAGIC = bytes.fromhex("d9d505f920a163d7")
-PASS_S, HEARTBEAT_S, IDENTITY_S = 5.0, 60.0, 10.0
+PASS_S, HEARTBEAT_S = 5.0, 60.0
 NS = 1_000_000_000
+LOCAL_FS = "ext4,xfs,btrfs,tmpfs"
+
+
+class WatchError(Exception):
+    pass
 
 
 class Log:
+    """Append-only log held open relative to its verified directory; every write is checked and complete."""
+
     def __init__(self, path: str):
-        self.path = path
+        ap = os.path.abspath(path)
+        d, self.name = os.path.split(ap)
+        if os.path.realpath(d) != d:
+            raise WatchError("log_dir_not_canonical")
+        self.path = ap
+        self.dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.fd = os.open(self.name, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=self.dfd)
+        self._check()
+
+    def _check(self) -> None:
+        a = os.fstat(self.fd)
+        b = os.stat(self.name, dir_fd=self.dfd, follow_symlinks=False)
+        if not stat.S_ISREG(a.st_mode) or a.st_nlink != 1 or (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
+            raise WatchError("log_file_swapped")
 
     def write(self, records: List[dict]) -> None:
         if not records:
             return
-        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            os.write(fd, "".join(json.dumps(r, sort_keys=True) + "\n" for r in records).encode("utf-8"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        self._check()
+        view = memoryview("".join(json.dumps(r, sort_keys=True) + "\n" for r in records).encode("utf-8"))
+        while view:
+            n = os.write(self.fd, view)
+            view = view[n:]
+        os.fsync(self.fd)
 
 
 def comm_of(pid: int) -> Optional[str]:
@@ -67,11 +94,12 @@ class Fanotify:
         self.lib.fanotify_mark.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p]
         self.fd = self.lib.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK, os.O_RDONLY)
         if self.fd < 0:
-            raise OSError(ctypes.get_errno(), "fanotify_init")
+            raise WatchError("fanotify_init:%s" % errno.errorcode.get(ctypes.get_errno(), "?"))
 
-    def mark(self, path: str) -> bool:
-        return self.lib.fanotify_mark(self.fd, FAN_MARK_ADD, FAN_MODIFY | FAN_CLOSE_WRITE, AT_FDCWD,
-                                      path.encode()) == 0
+    def mark_fd(self, fd: int) -> None:
+        """Inode mark on the object of a held descriptor (pathname NULL -> dirfd is the object)."""
+        if self.lib.fanotify_mark(self.fd, FAN_MARK_ADD, FAN_MODIFY | FAN_CLOSE_WRITE, fd, None) != 0:
+            raise WatchError("fanotify_mark:%s" % errno.errorcode.get(ctypes.get_errno(), "?"))
 
     def drain(self) -> List[Tuple[int, int]]:
         """(mask, pid) of every queued event until EAGAIN; event fds are closed."""
@@ -93,28 +121,33 @@ class Fanotify:
 
 
 class Watcher:
-    """One watcher process. Every host access is injectable for tests."""
+    """One watcher process. Every host access is injectable for tests. service() -> (MainPID, start_mono_us)."""
 
-    def __init__(self, log: Log, dbs: List[str], main_pid: Callable[[], int],
+    def __init__(self, log: Log, dbs: List[str], service: Callable[[], Tuple[int, int]],
                  mono: Callable[[], int] = time.monotonic_ns, wall: Callable[[], float] = time.time,
-                 fan: Optional[Fanotify] = None, boot_id: Optional[str] = None):
-        self.log, self.dbs, self.main_pid_fn, self.mono, self.wall = log, dbs, main_pid, mono, wall
-        self.fan = fan or Fanotify()
+                 fan=None, boot_id: Optional[str] = None):
+        self.log, self.dbs, self.service_fn, self.mono, self.wall = log, dbs, service, mono, wall
+        self.fan = fan if fan is not None else Fanotify()
         self.nonce = os.urandom(16).hex()
-        self.main_pid = main_pid()
+        self.service = service()
         self.ident: Dict[str, Tuple[int, int]] = {}
-        self.last_beat = self.last_ident = None
-        recs = [{"type": "start", "instance_nonce": self.nonce, "mono": self.mono(), "wall": self.wall(),
-                 "boot_id": boot_id}]
+        self.last_beat = None
+        findings = []
         for p in dbs:
-            st = os.stat(p)
-            self.ident[p] = (st.st_dev, st.st_ino)
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                recs.append(self._finding("nlink_changed", path=p, nlink=st.st_nlink))
-            if not self.fan.mark(p):
-                recs.append(self._finding("gap", reason="fanotify_mark_failed", path=p,
-                                          errno=errno.errorcode.get(ctypes.get_errno(), None)))
-        self.log.write(recs)
+            fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                st, live = os.fstat(fd), os.stat(p)
+                if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (live.st_dev, live.st_ino):
+                    raise WatchError("db_identity_at_start:" + p)
+                self.fan.mark_fd(fd)                  # failure raises: no start record is ever written
+                self.ident[p] = (st.st_dev, st.st_ino)
+                if st.st_nlink != 1:
+                    findings.append(self._finding("nlink_changed", path=p, nlink=st.st_nlink, at="start"))
+            finally:
+                os.close(fd)
+        self.log.write([{"type": "start", "instance_nonce": self.nonce, "mono": self.mono(), "wall": self.wall(),
+                         "boot_id": boot_id, "db_ident": {p: list(v) for p, v in self.ident.items()},
+                         "service": list(self.service)}] + findings)
 
     def _finding(self, kind: str, **kw) -> dict:
         rec = {"type": "finding", "kind": kind, "mono": self.mono()}
@@ -125,37 +158,35 @@ class Watcher:
         drain_start = self.mono()
         events = self.fan.drain()
         recs = []
-        for mask, pid in events:
-            if mask & FAN_Q_OVERFLOW:
-                recs.append(self._finding("overflow"))
+        writes = [(m, pid) for m, pid in events if not m & FAN_Q_OVERFLOW]
+        if len(writes) != len(events):
+            recs.append(self._finding("overflow"))
+        if writes:
+            fresh = self.service_fn()
+            if tuple(fresh) != tuple(self.service):
+                recs.append(self._finding("mainpid_change", old=list(self.service), new=list(fresh)))
+                self.service = tuple(fresh)
+            main_pid = self.service[0]
+            for _m, pid in writes:
+                if main_pid <= 0 or pid != main_pid:
+                    recs.append(self._finding("foreign_db_write", pid=pid, comm=comm_of(pid)))
+        for p, ident in self.ident.items():
+            try:
+                st = os.stat(p)
+            except OSError:
+                recs.append(self._finding("db_replaced", path=p, reason="missing"))
                 continue
-            if pid == self.main_pid:
-                continue
-            fresh = self.main_pid_fn()
-            if pid == fresh:
-                recs.append(self._finding("mainpid_change", old=self.main_pid, new=fresh))
-                self.main_pid = fresh
-            else:
-                recs.append(self._finding("foreign_db_write", pid=pid, comm=comm_of(pid)))
+            if (st.st_dev, st.st_ino) != ident:
+                recs.append(self._finding("db_replaced", path=p))
+            if st.st_nlink != 1:
+                recs.append(self._finding("nlink_changed", path=p, nlink=st.st_nlink))
         now = self.mono()
-        if self.last_ident is None or now - self.last_ident >= IDENTITY_S * NS:
-            self.last_ident = now
-            for p, ident in self.ident.items():
-                try:
-                    st = os.stat(p)
-                except OSError:
-                    recs.append(self._finding("db_replaced", path=p, reason="missing"))
-                    continue
-                if (st.st_dev, st.st_ino) != ident:
-                    recs.append(self._finding("db_replaced", path=p))
-                if st.st_nlink != 1:
-                    recs.append(self._finding("nlink_changed", path=p, nlink=st.st_nlink))
         if self.last_beat is None or now - self.last_beat >= HEARTBEAT_S * NS:
             self.last_beat = now
             recs.append({"type": "heartbeat", "instance_nonce": self.nonce, "mono": now})
-        self.log.write(recs)                          # findings first, fsynced ...
+        self.log.write(recs)                          # findings complete and fsynced (raises otherwise) ...
         self.log.write([{"type": "drained", "instance_nonce": self.nonce, "drain_start_mono": drain_start,
-                         "drain_end_mono": self.mono()}])   # ... then the drained record
+                         "drain_end_mono": self.mono()}])   # ... only then the drained record
 
     def run(self, stop: Callable[[], bool] = lambda: False, sleep: Callable[[float], None] = time.sleep) -> None:
         while not stop():
@@ -163,18 +194,46 @@ class Watcher:
             sleep(PASS_S)
 
 
+def takeover_ready(records: List[dict]) -> Tuple[bool, str]:
+    """Takeover may be confirmed only with one running instance whose log has no finding at all."""
+    starts = [i for i, r in enumerate(records) if r.get("type") == "start"]
+    if not starts:
+        return False, "no_start"
+    tail = records[starts[-1]:]
+    if [r for r in tail if r.get("type") == "finding"]:
+        return False, "finding_since_start"
+    if not [r for r in tail if r.get("type") == "drained"]:
+        return False, "no_drained_yet"
+    return True, "ready"
+
+
 # ── takeover baseline: hot journals (design §B "výchozí stav při převzetí") ──────────────────────────────
+def local_mounts() -> List[str]:
+    import subprocess
+    out = subprocess.run(["findmnt", "-rn", "-o", "TARGET", "-t", LOCAL_FS], capture_output=True, text=True,
+                         timeout=30, check=True).stdout
+    return [line.replace("\\x20", " ") for line in out.splitlines() if line.strip()]
+
+
 def scan_hot_journals(roots: List[str], dbs: List[str]) -> List[dict]:
     """Every *-journal with size > 0 and the hot header whose base name is gone or resolves to one of the DB
-    inodes under a non-canonical name. Walks each root without crossing file systems (-xdev)."""
+    inodes under a non-canonical name. Each root is walked without crossing file systems; any walk or read
+    error raises (a scan with holes must not look clean). Only a journal vanishing meanwhile is tolerated."""
     db_ident = {}
     for p in dbs:
         st = os.stat(p)
         db_ident[(st.st_dev, st.st_ino)] = os.path.abspath(p)
+    db_devs = {k[0] for k in db_ident}
+    covered = {os.lstat(r).st_dev for r in roots}
+    if not db_devs <= covered:
+        raise WatchError("scan_roots_miss_db_filesystem")
+
+    def boom(err):
+        raise err
     found = []
     for root in roots:
         root_dev = os.lstat(root).st_dev
-        for dirpath, dirs, files in os.walk(root, followlinks=False):
+        for dirpath, dirs, files in os.walk(root, followlinks=False, onerror=boom):
             dirs[:] = [d for d in dirs if os.lstat(os.path.join(dirpath, d)).st_dev == root_dev]
             for name in files:
                 if not name.endswith("-journal"):
@@ -187,7 +246,7 @@ def scan_hot_journals(roots: List[str], dbs: List[str]) -> List[dict]:
                     with open(full, "rb") as fh:
                         if fh.read(8) != HOT_MAGIC:
                             continue
-                except OSError:
+                except FileNotFoundError:
                     continue
                 base = full[:-len("-journal")]
                 try:
@@ -201,6 +260,14 @@ def scan_hot_journals(roots: List[str], dbs: List[str]) -> List[dict]:
     return found
 
 
+def systemd_service(unit: str) -> Tuple[int, int]:
+    import subprocess
+    out = subprocess.run(["systemctl", "show", "-p", "MainPID,ExecMainStartTimestampMonotonic", unit],
+                         capture_output=True, text=True, timeout=10, check=True).stdout
+    vals = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    return int(vals["MainPID"]), int(vals["ExecMainStartTimestampMonotonic"])
+
+
 def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description="decision-journal DB writer watch")
@@ -211,21 +278,27 @@ def main(argv=None) -> int:
     w.add_argument("--unit", default="cryptomaster")
     s = sub.add_parser("scan-takeover")
     s.add_argument("--db", action="append", required=True)
-    s.add_argument("--root", action="append", required=True)
+    s.add_argument("--root", action="append")
+    c = sub.add_parser("check-ready")
+    c.add_argument("--log", required=True)
     args = ap.parse_args(argv)
     if args.cmd == "scan-takeover":
-        found = scan_hot_journals(args.root, args.db)
+        try:
+            found = scan_hot_journals(args.root or local_mounts(), args.db)
+        except (OSError, WatchError) as exc:
+            print(json.dumps({"scan_error": str(exc)}))
+            return 2
         print(json.dumps({"hot_journals": found}, sort_keys=True))
         return 1 if found else 0
-    import subprocess
-
-    def main_pid() -> int:
-        out = subprocess.run(["systemctl", "show", "-p", "MainPID", args.unit], capture_output=True, text=True,
-                             timeout=10, check=True).stdout
-        return int(out.strip().split("=", 1)[1])
+    if args.cmd == "check-ready":
+        with open(args.log, encoding="utf-8") as fh:
+            recs = [json.loads(line) for line in fh if line.strip()]
+        ok, why = takeover_ready(recs)
+        print(json.dumps({"ready": ok, "reason": why}))
+        return 0 if ok else 1
     with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as fh:
         boot = fh.read().strip()
-    Watcher(Log(args.log), args.db, main_pid, boot_id=boot).run()
+    Watcher(Log(args.log), args.db, lambda: systemd_service(args.unit), boot_id=boot).run()
     return 0
 
 

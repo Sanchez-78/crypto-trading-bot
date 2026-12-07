@@ -21,7 +21,6 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 ReadWritePaths=/opt/cryptomaster/research_archive
-# SQLite needs the WAL index of the research DB writable even for a read-only backup reader; nothing else
-ReadWritePaths=-/opt/cryptomaster/local_learning_storage/paper_decision_journal.sqlite-shm
-ReadWritePaths=-/opt/cryptomaster/local_learning_storage/paper_decision_journal.sqlite-wal
+# The research DB stays read-only (ProtectSystem=strict): the backup reader opens it mode=ro; when SQLite
+# cannot read the WAL that way the export refuses (INSUFFICIENT_DATA) instead of gaining write access.
 TimeoutStartSec=45min

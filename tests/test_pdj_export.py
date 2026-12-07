@@ -59,15 +59,15 @@ class Host:
     def sleep(self, s):
         self.t += s
 
-    def copy(self, src, dst):
+    def copy(self, src, fd):
         self.copies += 1
         if self.copies <= self.fail_copies:
             return ex.CopyResult(False, "inotify_event")
-        shutil.copyfile(src, dst)
+        with open(src, "rb") as fh:
+            os.write(fd, fh.read())
         if self.copies <= self.fail_copies + self.corrupt_copies:
-            with open(dst, "r+b") as fh:
-                fh.seek(100)
-                fh.write(b"\xff" * 200)
+            os.lseek(fd, 100, 0)
+            os.write(fd, b"\xff" * 200)
         return ex.CopyResult(True)
 
     def now(self):
@@ -352,9 +352,9 @@ def test_copy_target_created_exclusively(tmp_path):
     h = Host(tmp_path)
     seen = []
 
-    def copy(src, dst):
-        seen.append(os.path.getsize(dst))               # the exporter created it empty before the copy
-        return h.copy(src, dst)
+    def copy(src, fd):
+        seen.append(os.fstat(fd).st_size)               # the exporter created it empty and holds it
+        return h.copy(src, fd)
     env = h.env()
     env.copy_db_once = copy
     status = ex.Exporter(env, "train", T0, str(tmp_path / "arch"), TAKEOVER).run()

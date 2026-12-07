@@ -72,13 +72,14 @@ class Env:
     sleep: Callable[[float], None]
     systemctl: Callable[[], dict]                         # {"MainPID": int, "ExecMainStartTimestampMonotonic": int}
     read_json_once: Callable[[str], bytes]                # one open + read of the atomically replaced JSON
-    copy_db_once: Callable[[str, str], CopyResult]       # one watched copy attempt (steps 0-5) into dst, which
-                                                          # the exporter created empty and exclusively; the
-                                                          # copier opens it O_WRONLY|O_NOFOLLOW, never O_CREAT
+    copy_db_once: Callable[[str, int], CopyResult]       # one watched copy attempt (steps 0-5) into the open
+                                                          # descriptor of the target the exporter created
+                                                          # exclusively and keeps holding
     free_bytes: Callable[[str], int]
     size_of: Callable[[str], int]
     read_dbwatch_log: Callable[[], bytes]
-    backup_journal: Callable[[str], None]                 # SQLite backup API into dst (created empty, exclusive)
+    backup_journal: Callable[[str], None]                 # SQLite backup API into dst (created empty, exclusive;
+                                                          # identity re-checked against the held fd afterwards)
     paths: Dict[str, str] = field(default_factory=dict)   # json, closes, cache, journal (canonical live paths)
 
 
@@ -263,6 +264,24 @@ def seal_db(path: str) -> None:
             raise Insufficient("archive_db_sidecar_left:" + os.path.basename(path) + side)
 
 
+def _same_file(fd: int, path: str) -> None:
+    """The path still names the held descriptor's single-link regular file (no swap, no hard link)."""
+    import stat as st_
+    a, b = os.fstat(fd), os.lstat(path)
+    need(st_.S_ISREG(b.st_mode) and (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) and a.st_nlink == 1,
+         "archive_target_swapped")
+
+
+def _backup_into(env: "Env", dst: str) -> None:
+    """Backup into an exclusively created target whose identity is re-checked against the held fd."""
+    fd = _open_excl(dst)
+    try:
+        env.backup_journal(dst)
+        _same_file(fd, dst)
+    finally:
+        os.close(fd)
+
+
 def remove_copy(path: str) -> None:
     """Remove an own DB copy together with any sidecar SQLite may have left beside it."""
     for p in (path, path + "-wal", path + "-shm", path + "-journal"):
@@ -322,8 +341,13 @@ class Exporter:
         def go():
             dst = os.path.join(self.root, sub, name)
             for attempt in range(1, COPY_ATTEMPTS + 1):
-                os.close(_open_excl(dst))              # exclusive empty target; fails if anything is there
-                res = e.copy_db_once(e.paths[key], dst)
+                out = _open_excl(dst)                  # exclusive empty target, held through the whole copy
+                try:
+                    res = e.copy_db_once(e.paths[key], out)
+                    if res.ok:
+                        _same_file(out, dst)
+                finally:
+                    os.close(out)
                 if res.ok and quick_check(dst):
                     read.setdefault("copy_attempts", {})[name] = attempt
                     return
@@ -392,8 +416,7 @@ class Exporter:
             jb: dict = {}
 
             def backup():
-                os.close(_open_excl(dst))
-                self.env.backup_journal(dst)
+                _backup_into(self.env, dst)
                 seal_db(dst)
             self._step(jb, "journal_backup", backup)
             self.meta["journal_copy"] = jb
@@ -466,13 +489,13 @@ def _finalize(env: Env, root: str, T0: float) -> dict:
     dst = os.path.join(root, "decision_journal.sqlite")
     if env.free_bytes(root) < 6 * GIB + 3 * env.size_of(env.paths["journal"]):
         return {"status": INSUFFICIENT, "reason": "archive_space"}
-    try:
-        os.close(_open_excl(dst))                      # a concurrent finalize fails here
-    except FileExistsError:
+    if os.path.lexists(dst):
         return {"status": "refused", "reason": "journal_copy_exists"}
     try:
-        env.backup_journal(dst)
+        _backup_into(env, dst)
         seal_db(dst)
+    except FileExistsError:
+        return {"status": "refused", "reason": "journal_copy_exists"}
     except Exception:
         remove_copy(dst)
         return {"status": INSUFFICIENT, "reason": "journal_copy_failed"}
