@@ -27,6 +27,7 @@ SYMBOLS = ("BTCUSDT", "ETHUSDT", "ADAUSDT", "BNBUSDT", "DOTUSDT", "SOLUSDT", "XR
 ATTEMPTS_PER_DAY = 20000                              # design rev. 16 §E2 estimate: <= 20 000 attempts/day
 PATHS_PER_DAY = 300                                   # and 300 paths/day
 MAX_LATE_NS = 1_000_000_000
+OVERLOAD_MIN_TICKS = 2 * 20_000                      # 2 x TICK_CAP of the journal
 HOLD_S = 300                                          # capture-time hold of a synthetic position
 CLOSE_MARGIN_S = 120                                  # completion margin after the close (holdback 30 s + slack)
 
@@ -232,10 +233,9 @@ def run_ticks(ms, ticks, speed, hb, on_tick):
         now = time.monotonic_ns()
         if due > now:
             time.sleep((due - now) / 1e9)
-        else:
-            max_late = max(max_late, now - due)
         if sent % 200 == 0:
             hb_ok(hb)
+        max_late = max(max_late, time.monotonic_ns() - due)   # lateness right before the dispatch
         s = time.perf_counter_ns()
         ms._dispatch(sym, b, a, B, A, src="binance_ws", qty_present=True)
         durs.append(time.perf_counter_ns() - s)
@@ -252,6 +252,7 @@ def synthetic(ms, seed_ticks, seconds, hb, on_tick):
     rnd = random.Random(7)
     durs, sent, t0 = [], 0, time.monotonic()
     end = t0 + seconds
+    per_s = [0] * (int(seconds) + 1)
     while time.monotonic() < end:
         sym = SYMBOLS[sent % len(SYMBOLS)]
         b, a = base[sym]
@@ -262,8 +263,9 @@ def synthetic(ms, seed_ticks, seconds, hb, on_tick):
         ms._dispatch(sym, b * k, a * k, 1.0, 1.0, src="binance_ws", qty_present=True)
         durs.append(time.perf_counter_ns() - s)
         sent += 1
+        per_s[min(int(time.monotonic() - t0), int(seconds))] += 1
         on_tick(sym, b * k, a * k)
-    return durs, sent, 0, time.monotonic() - t0
+    return durs, sent, per_s[:int(seconds)], time.monotonic() - t0
 
 
 def replay(mode, speed, seconds, capture, hb, posts, prefix):
@@ -302,16 +304,23 @@ def replay(mode, speed, seconds, capture, hb, posts, prefix):
 
     def upd(sym, b, a):
         mids[sym] = (b + a) / 2
+    overload_input = None
     if mode == "overload":
-        durs, sent, max_late, elapsed = synthetic(ms, ticks, seconds, hb, upd)
-        rate_ok = abs(elapsed - seconds) <= 2
+        durs, sent, per_s, elapsed = synthetic(ms, ticks, seconds, hb, upd)
+        max_late = 0
+        med = sorted(per_s)[len(per_s) // 2] if per_s else 0
+        # sustained flood: every second busy, no second below half the median, well above the tick cap
+        overload_input = {"per_second_min": min(per_s) if per_s else 0, "per_second_median": med,
+                          "total": sent, "min_total": OVERLOAD_MIN_TICKS}
+        rate_ok = abs(elapsed - seconds) <= 2 and bool(per_s) and min(per_s) >= 0.5 * med > 0
     else:
         durs, sent, max_late, elapsed = run_ticks(ms, ticks, speed, hb, upd)
         intended = ticks[-1][0] / speed / 1e9
         rate_ok = (abs(elapsed - intended) <= 0.02 * intended + 1 and elapsed >= 0.95 * seconds
                    and max_late <= MAX_LATE_NS)          # no tick more than 1 s behind its schedule
     out = {"mode": mode, "speed": speed, "seconds": seconds, "ticks": sent, "prefix_expected": expected,
-           "input_ok": mode == "overload" or sent == expected, "elapsed_s": elapsed, "rate_ok": rate_ok,
+           "input_ok": (sent >= OVERLOAD_MIN_TICKS) if mode == "overload" else sent == expected,
+           "overload_input": overload_input, "elapsed_s": elapsed, "rate_ok": rate_ok,
            "rate_per_s": sent / elapsed if elapsed else None, "max_late_ms": max_late / 1e6,
            "dispatch_ns": {"p50": nearest(durs, 0.5), "p99": nearest(durs, 0.99), "max": max(durs) if durs else None},
            "origin_ok": o_ms[0] and o_pdj[0], "origin": {"market_stream": o_ms[1:], "journal": o_pdj[1:]}}

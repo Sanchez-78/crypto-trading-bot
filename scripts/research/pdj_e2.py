@@ -113,41 +113,54 @@ def root_controllers() -> List[str]:
 JANITOR = r"""
 import json, os, shutil, sys, time
 intent_path, work, priv, expected_cg = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-data = sys.stdin.buffer.read()             # EOF without b"done" = the orchestrator died
+data = sys.stdin.buffer.read()             # EOF without b"done" = the orchestrator died or asked for cleanup
 if data.strip() == b"done":
     sys.exit(0)
+ROOT = "/sys/fs/cgroup/cgroup.subtree_control"
 try:
     intent = json.load(open(intent_path))
+except FileNotFoundError:
+    intent = None                          # nothing was changed on the host yet
 except Exception:
-    intent = {}
-cg = intent.get("cgroup")
-if cg == expected_cg and os.path.isdir(cg):
-    try:
-        open(os.path.join(cg, "cgroup.kill"), "w").write("1")
-    except OSError:
-        pass
-    for _ in range(200):
+    sys.exit(4)                            # unreadable record: keep everything for a manual check
+ok = True
+if intent is not None:
+    if intent.get("cgroup") != expected_cg:
+        sys.exit(5)                        # mismatch: touch nothing, keep the record
+    cg = expected_cg
+    if os.path.isdir(cg):
         try:
-            if not open(os.path.join(cg, "cgroup.procs")).read().strip():
-                break
+            open(os.path.join(cg, "cgroup.kill"), "w").write("1")
         except OSError:
-            break
-        time.sleep(0.1)
-    try:
-        os.rmdir(cg)
-    except OSError:
-        pass
-if intent.get("io_before") is False:
-    try:
-        open("/sys/fs/cgroup/cgroup.subtree_control", "w").write("-io")
-    except OSError:
-        pass
+            pass
+        for _ in range(200):
+            try:
+                if not open(os.path.join(cg, "cgroup.procs")).read().strip():
+                    break
+            except OSError:
+                break
+            time.sleep(0.1)
+        try:
+            os.rmdir(cg)
+        except OSError:
+            pass
+    ok = ok and not os.path.exists(cg)
+    if intent.get("io_before") is False:
+        try:
+            open(ROOT, "w").write("-io")
+        except OSError:
+            pass
+        ok = ok and "io" not in open(ROOT).read().split()
 shutil.rmtree(work, ignore_errors=True)
-try:
-    os.remove(intent_path)
-    os.rmdir(priv)
-except OSError:
-    pass
+ok = ok and not os.path.exists(work)
+if not ok:
+    sys.exit(6)                            # cleanup not verified: the intent record stays
+for p in (intent_path + ".tmp", intent_path):
+    try:
+        os.remove(p)
+    except FileNotFoundError:
+        pass
+os.rmdir(priv)
 """
 
 
@@ -572,10 +585,6 @@ import json, os, signal, sqlite3, sys, time
 closes, cache, js, hb, interval, status = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5]), sys.argv[6]
 state = {"done": 0, "failed": 0, "times": [], "stop": False}
 orig = open(js, "rb").read()
-try:
-    doc = json.loads(orig)
-except ValueError:
-    doc = None
 signal.signal(signal.SIGTERM, lambda *a: state.update(stop=True))
 def publish(final=False):
     tmp = status + ".tmp"
@@ -604,13 +613,8 @@ while not state["stop"]:
             c.execute("UPDATE paper_close_journal SET stage='done', cache_done=1, updated_at=? WHERE trade_id=?", (time.time(), tid))
         c.close()
         tmp = js + ".tmp"
-        if isinstance(doc, dict):                  # same structure and size, one marker key updated
-            doc["_e2_writer_n"] = i
-            data = json.dumps(doc).encode()
-        else:
-            data = orig
-        with open(tmp, "wb") as fh:
-            fh.write(data)
+        with open(tmp, "wb") as fh:                # the original bytes: same structure, size and formatting
+            fh.write(orig)
         os.replace(tmp, js)
         state["done"] += 1
         state["times"].append(time.monotonic())
@@ -805,16 +809,24 @@ def run(args) -> dict:
     except OSError:
         os.close(lock_fd)
         return {"verdict": "NOT_RUN", "reason": "another_e2_run_holds_the_lock"}
-    priv = tempfile.mkdtemp(prefix="pdj_e2_", dir="/tmp")   # private 0700 control dir: work dir + intent
-    os.chmod(priv, 0o700)
-    work = os.path.join(priv, "work")
-    os.mkdir(work, 0o700)
-    intent = os.path.join(priv, "intent.json")         # outside the work dir: survives its removal
-    o = Orchestrator(work, intent)
-    janitor = subprocess.Popen([sys.executable, "-I", "-c", JANITOR, intent, work, priv, o.cg.path],
-                               stdin=subprocess.PIPE,
-                               pass_fds=(lock_fd,), start_new_session=True,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    priv = None
+    try:                                               # nothing on the host is changed before the janitor runs
+        priv = tempfile.mkdtemp(prefix="pdj_e2_", dir="/tmp")   # private 0700 control dir: work dir + intent
+        os.chmod(priv, 0o700)
+        work = os.path.join(priv, "work")
+        os.mkdir(work, 0o700)
+        intent = os.path.join(priv, "intent.json")     # outside the work dir: survives its removal
+        o = Orchestrator(work, intent)
+        janitor = subprocess.Popen([sys.executable, "-I", "-c", JANITOR, intent, work, priv, o.cg.path],
+                                   stdin=subprocess.PIPE,
+                                   pass_fds=(lock_fd,), start_new_session=True,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:                           # noqa: BLE001
+        if priv is not None:
+            shutil.rmtree(priv, ignore_errors=True)
+        os.close(lock_fd)
+        return {"verdict": "NOT_RUN", "reason": "init_failed:%s: %s" % (type(exc).__name__, exc),
+                "control_dir_removed": priv is None or not os.path.exists(priv)}
     try:
         man = os.path.join(work, "MANIFEST.sha256")
         shutil.copyfile(args.manifest, man)            # the private copy is what gets hashed and read
@@ -891,10 +903,11 @@ def run(args) -> dict:
         first = host_clean()
         td["own_cleanup"] = first
         if all(first.values()):                            # confirmed: drop the intent, release the janitor
-            try:
-                os.remove(intent)
-            except FileNotFoundError:
-                pass
+            for pth in (intent + ".tmp", intent):
+                try:
+                    os.remove(pth)
+                except FileNotFoundError:
+                    pass
             try:
                 os.rmdir(priv)
             except OSError:
