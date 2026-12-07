@@ -31,7 +31,8 @@ EXPECTED = {
     "test_dbwatch_foreign_write", "test_dbwatch_real_mainpid_change", "test_dbwatch_writer_crash_under_alias",
     "test_dbwatch_replace_and_hardlink", "test_dbwatch_overflow_recorded", "test_dbwatch_delayed_drain_verdict",
     "test_dbwatch_restart_is_refused_by_export", "test_dbwatch_takeover_ready", "test_hot_journal_scan",
-    "test_wal_backup_read_only_with_concurrent_writer",
+    "test_wal_backup_read_only_with_concurrent_writer", "test_dbwatch_rw_close_is_not_a_write",
+    "test_e4_ordered_queue_confirms_cycle",
 }
 
 
@@ -568,6 +569,55 @@ def test_wal_backup_read_only_with_concurrent_writer():
     else:
         assert outcome.startswith("refused:journal_backup_refused"), outcome
     RESULTS["wal_backup_outcome"] = outcome
+
+
+@case
+def test_dbwatch_rw_close_is_not_a_write():
+    """Codex rule (b): a foreign rw open + close without write() is foreign_rw_close, never blocking."""
+    d, db = fresh("watch9")
+    w, log = watcher(d, db)
+    takeover = time.monotonic_ns()
+    py("import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);c.execute('select count(*) from t').fetchone();c.close()",
+       db)
+    t_last = time.monotonic_ns()
+    time.sleep(0.01)
+    w.one_pass()
+    kinds = [f["kind"] for f in findings(log)]
+    assert kinds == ["foreign_rw_close"], kinds
+    assert ex.dbwatch_verdict(ex.parse_dbwatch(open(log, "rb").read()), takeover, t_last,
+                              time.monotonic_ns()) is not None
+    assert dw.takeover_ready(read_log(log), takeover, "b")[1] in ("ready", "no_fresh_drained")
+    py(COMMIT, db)                                    # a real foreign write still blocks
+    t2 = time.monotonic_ns()
+    time.sleep(0.01)
+    w.one_pass()
+    try:
+        ex.dbwatch_verdict(ex.parse_dbwatch(open(log, "rb").read()), takeover, t2, time.monotonic_ns())
+        raise AssertionError("foreign write accepted")
+    except ex.Insufficient as exc:
+        assert str(exc) == "dbwatch_foreign_db_write", str(exc)
+
+
+@case
+def test_e4_ordered_queue_confirms_cycle():
+    """E4.4b queue: the kernel merges same-name events of one PID, so a commit arrives as one journal event with
+    CREATE and DELETE (plus MODIFY) and a DB MODIFY, all from the writer's PID."""
+    import pdj_e4 as e4
+    d, db = fresh("ordered")
+    fan = e4.OrderedFan([d])
+    try:
+        py(COMMIT, db)
+        events = fan.drain()
+    finally:
+        os.close(fan.fd)
+    journal = [(m, pid) for m, pid, dd, n in events if dd == d and n == "db.sqlite-journal"]
+    dbw = [(m, pid) for m, pid, dd, n in events if dd == d and n == "db.sqlite" and m & dw.FAN_MODIFY]
+    assert journal and dbw, events
+    created = any(m & e4.FAN_CREATE for m, _p in journal)
+    deleted = any(m & e4.FAN_DELETE for m, _p in journal)
+    pids = {p for _m, p in journal} | {p for _m, p in dbw}
+    assert created and deleted and len(pids) == 1 and os.getpid() not in pids, (journal, dbw)
+    RESULTS["e4_queue_sample"] = [(hex(m), n) for m, _pid, dd, n in events if dd == d]
 
 
 if __name__ == "__main__":

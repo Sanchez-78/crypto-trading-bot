@@ -206,8 +206,16 @@ def thread_linkage(tree: ast.AST) -> Tuple[bool, str]:
     if len(direct) != 1 or len(sched_calls) != 1:
         return False, "expected one run_live_tick(...) and one _run_neural_scheduler(...) call in _loop"
     sc = sched_calls[0]
-    if any(kw.arg == "run_tick" for kw in sc.keywords) or len(sc.args) > 2:
-        return False, "scheduler call overrides run_tick"
+    if any(kw.arg in ("run_tick", None) for kw in sc.keywords) or len(sc.args) > 2 \
+            or any(isinstance(a, ast.Starred) for a in sc.args):
+        return False, "scheduler call overrides run_tick (keyword, **kwargs or *args)"
+    ifs = [st for st in loops[0].body if isinstance(st, ast.If)]
+    whiles = [st for st in loops[0].body if isinstance(st, ast.While)]
+    in_if = any(sc in list(ast.walk(i)) for i in ifs)
+    in_while = any(direct[0] in list(ast.walk(w)) for w in whiles)
+    in_both = any(direct[0] in list(ast.walk(i)) for i in ifs) or any(sc in list(ast.walk(w)) for w in whiles)
+    if not (in_if and in_while) or in_both:
+        return False, "the two calls are not in their own branches (scheduler in the if, tick loop in the while)"
     sched = next((n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_run_neural_scheduler"),
                  None)
     if sched is None:
@@ -304,6 +312,31 @@ def touches_db(value: str) -> bool:
 ANY_DIR = "<dir>/"                                    # a directory the static view cannot fix; the file name is
 
 
+def module_bindings(tree: ast.AST) -> Dict[str, list]:
+    """name -> [(kind, value node)] for every module-scope binding, also inside if/for/while/try/with blocks
+    (never inside functions or classes). A for-loop variable is bound to its iterable ('for')."""
+    out: Dict[str, list] = {}
+
+    def walk(stmts):
+        for n in stmts:
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(n, ast.Assign):
+                for t in n.targets:
+                    if isinstance(t, ast.Name):
+                        out.setdefault(t.id, []).append(("assign", n.value))
+            elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.value is not None:
+                out.setdefault(n.target.id, []).append(("assign", n.value))
+            elif isinstance(n, (ast.For, ast.AsyncFor)) and isinstance(n.target, ast.Name):
+                out.setdefault(n.target.id, []).append(("for", n.iter))
+            for field in ("body", "orelse", "finalbody"):
+                walk(getattr(n, field, []) or [])
+            for h in getattr(n, "handlers", []) or []:
+                walk(h.body)
+    walk(getattr(tree, "body", []))
+    return out
+
+
 class Resolver:
     """Candidate path strings of an expression in the loaded tree (bounded): literals, module constants,
     f-strings, Path()/str()/os.path.join, '/', 'a or b', os.getenv/os.environ.get with the bot process's real
@@ -312,9 +345,9 @@ class Resolver:
 
     def __init__(self, trees: Dict[str, ast.AST], environ: Dict[str, str]):
         self.trees, self.environ = trees, environ
-        self.env = {rel: module_strings(t) for rel, t in trees.items()}
-        self.assigns = {rel: {tg.id: n.value for n in getattr(t, "body", []) if isinstance(n, ast.Assign)
-                              for tg in n.targets if isinstance(tg, ast.Name)} for rel, t in trees.items()}
+        self.env = {rel: {} for rel in trees}         # names are resolved through every binding (below)
+        self.local: Dict[str, set] = {}               # function-local bindings while resolving a return
+        self.assigns = {rel: module_bindings(t) for rel, t in trees.items()}
         self.funcs = {(rel, n.name): n for rel, t in trees.items() for n in getattr(t, "body", [])
                       if isinstance(n, ast.FunctionDef)}
         self.classes = {n.name: (rel, n) for rel, t in trees.items() for n in getattr(t, "body", [])
@@ -327,13 +360,35 @@ class Resolver:
         if isinstance(node, ast.Constant):
             return {node.value} if isinstance(node.value, str) else (set() if node.value is None else None)
         if isinstance(node, ast.Name):
+            if node.id in self.local:
+                return self.local[node.id]
             if node.id in env:
                 return {env[node.id]}
             if fn is not None and node.id in [a.arg for a in fn.args.args + fn.args.kwonlyargs]:
                 return self.param_values(node.id, rel, fn, depth)
             if node.id in self.assigns.get(rel, {}):
-                return self.values(self.assigns[rel][node.id], rel, None, depth + 1)
+                out = set()
+                for kind, val in self.assigns[rel][node.id]:
+                    got = self.values(val, rel, None, depth + 1)
+                    if got is None:
+                        return None
+                    if kind == "for":                 # loop variable: each element of the iterable
+                        out |= got
+                    else:
+                        out |= got
+                return out
             return None
+        if isinstance(node, ast.IfExp):
+            a, b = self.values(node.body, rel, fn, depth + 1), self.values(node.orelse, rel, fn, depth + 1)
+            return None if a is None or b is None else a | b
+        if isinstance(node, (ast.List, ast.Tuple)):
+            out = set()
+            for el in node.elts:
+                got = self.values(el, rel, fn, depth + 1)
+                if got is None:
+                    return None
+                out |= got
+            return out
         if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
             out = set()
             for v in node.values:
@@ -386,31 +441,35 @@ class Resolver:
         out = set()
         for n in ast.walk(fn):
             if isinstance(n, ast.Return):
-                got = self.values(n.value, rel, fn, depth + 1)
+                got = self.local_assign(fn, n.value, rel, depth)      # locals bound first, then the expression
                 if got is None:
-                    local = self.local_assign(fn, n.value, rel, depth)
-                    if local is None:
-                        return None
-                    got = local
+                    return None
                 out |= got
         return out
 
     def local_assign(self, fn, node, rel, depth) -> Optional[set]:
-        """Return expression with local variables bound to their single resolvable assigned value."""
-        names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
-        env2 = dict(self.env[rel])
-        for n in ast.walk(fn):
-            if isinstance(n, ast.Assign):
-                for t in n.targets:
-                    if isinstance(t, ast.Name) and t.id in names:
-                        got = self.values(n.value, rel, fn, depth + 1)
-                        if got and len(got) == 1:
-                            env2[t.id] = next(iter(got))
-        saved, self.env[rel] = self.env[rel], env2
+        """Return expression with the function's local variables bound to the union of all their resolvable
+        assigned values (a variable with an unresolvable assignment stays unbound)."""
+        assigns = [(t.id, n.value) for n in ast.walk(fn) if isinstance(n, ast.Assign)
+                   for t in n.targets if isinstance(t, ast.Name)]
+        saved = self.local
+        local: Dict[str, set] = {}
         try:
+            for _ in range(3):                        # transitive: a local built from other locals
+                self.local = {**saved, **local}
+                nxt: Dict[str, set] = {}
+                bad = set()
+                for name, value in assigns:
+                    got = self.values(value, rel, None, depth + 1)
+                    if got is None or any(v.startswith("<dir>") for v in got):
+                        bad.add(name)
+                    else:
+                        nxt.setdefault(name, set()).update(got)
+                local = {k: v for k, v in nxt.items() if k not in bad}
+            self.local = {**saved, **local}
             return self.values(node, rel, None, depth + 1)
         finally:
-            self.env[rel] = saved
+            self.local = saved
 
     def param_values(self, name: str, rel: str, fn: ast.FunctionDef, depth: int) -> Optional[set]:
         args = fn.args.args + fn.args.kwonlyargs
@@ -508,11 +567,11 @@ def check_connects_static(rep: Report, root: str, environ: Optional[Dict[str, st
                 if touches_db(c):
                     conflicts.append((rel, node.lineno, c, toks))
                     continue
-                if c.startswith(ANY_DIR) or c.startswith("<dir>"):
-                    hits = name_on_disk(cwd, os.path.basename(c))
-                else:
-                    full = c if os.path.isabs(c) else os.path.join(cwd, c)
-                    hits = [full] if os.path.lexists(full) else []
+                if c.startswith("<dir>"):
+                    unresolved.append((rel, node.lineno, "directory not determined: " + c))
+                    continue
+                full = c if os.path.isabs(c) else os.path.join(cwd, c)
+                hits = [full] if os.path.lexists(full) else []
                 for h in hits:
                     st = os.lstat(h)
                     if stat.S_ISLNK(st.st_mode) or (st.st_dev, st.st_ino) in db_idents:
@@ -534,128 +593,179 @@ def name_on_disk(cwd: str, base: str) -> List[str]:
     return out
 
 
-def drain_ino(fan) -> List[Tuple[int, int, Optional[int]]]:
-    """(mask, pid, inode of the event's file) until EAGAIN; the event descriptors are closed."""
-    out = []
-    while True:
-        try:
-            buf = os.read(fan.fd, 65536)
-        except BlockingIOError:
-            return out
-        if not buf:
-            return out
-        off = 0
-        while off + dw.META.size <= len(buf):
-            ln, _v, _r, _ml, mask, fd, pid = dw.META.unpack_from(buf, off)
-            ino = None
-            if fd >= 0:
-                try:
-                    ino = os.fstat(fd).st_ino
-                finally:
+FAN_REPORT_DIR_FID, FAN_REPORT_NAME = 0x00000400, 0x00000800
+FAN_CREATE, FAN_DELETE, FAN_EVENT_ON_CHILD = 0x00000100, 0x00000200, 0x08000000
+FAN_EVENT_INFO_TYPE_DFID_NAME = 2
+INFO_HDR = __import__("struct").Struct("BBH")
+
+
+class OrderedFan:
+    """One fanotify queue in FAN_REPORT_DFID_NAME mode on both DB directories: journal create, DB modify and
+    journal delete arrive in one queue, in order, each with the writer's PID and the entry name."""
+
+    def __init__(self, dirs: List[str]):
+        import ctypes
+        self.lib = ctypes.CDLL(None, use_errno=True)
+        self.lib.fanotify_init.argtypes = [ctypes.c_uint, ctypes.c_uint]
+        self.lib.fanotify_mark.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p]
+        flags = dw.FAN_CLASS_NOTIF | dw.FAN_CLOEXEC | dw.FAN_NONBLOCK | FAN_REPORT_DIR_FID | FAN_REPORT_NAME
+        self.fd = self.lib.fanotify_init(flags, os.O_RDONLY)
+        if self.fd < 0:
+            raise OSError(ctypes.get_errno(), "fanotify_init(DFID_NAME)")
+        self.handles = {}
+        mask = FAN_CREATE | FAN_DELETE | dw.FAN_MODIFY | FAN_EVENT_ON_CHILD
+        for d in dirs:
+            if self.lib.fanotify_mark(self.fd, dw.FAN_MARK_ADD, mask, -100, d.encode()) != 0:
+                raise OSError(ctypes.get_errno(), "fanotify_mark " + d)
+            self.handles[self._handle(d)] = d
+
+    def _handle(self, path: str) -> bytes:
+        import ctypes
+        buf = ctypes.create_string_buffer(8 + 128)
+        ctypes.c_uint32.from_buffer(buf, 0).value = 128
+        mount_id = ctypes.c_int()
+        f = self.lib.name_to_handle_at
+        f.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        if f(-100, path.encode(), buf, ctypes.byref(mount_id), 0) != 0:
+            raise OSError(ctypes.get_errno(), "name_to_handle_at " + path)
+        n = ctypes.c_uint32.from_buffer(buf, 0).value
+        return bytes(buf.raw[4:8 + n])              # handle_type + f_handle bytes
+
+    def drain(self) -> List[Tuple[int, int, Optional[str], Optional[str]]]:
+        """(mask, pid, directory, entry name) in queue order until EAGAIN."""
+        out = []
+        while True:
+            try:
+                buf = os.read(self.fd, 65536)
+            except BlockingIOError:
+                return out
+            if not buf:
+                return out
+            off = 0
+            while off + dw.META.size <= len(buf):
+                ln, _v, _r, mlen, mask, fd, pid = dw.META.unpack_from(buf, off)
+                if fd >= 0:
                     os.close(fd)
-            out.append((mask, pid, ino))
-            off += ln if ln else dw.META.size
+                d = name = None
+                p = off + mlen
+                while p + INFO_HDR.size <= off + ln:
+                    itype, _pad, ilen = INFO_HDR.unpack_from(buf, p)
+                    if ilen == 0:
+                        break
+                    if itype == FAN_EVENT_INFO_TYPE_DFID_NAME:
+                        q = p + INFO_HDR.size + 8                     # skip fsid
+                        hbytes = int.from_bytes(buf[q:q + 4], "little")
+                        handle = bytes(buf[q + 4:q + 8 + hbytes])
+                        d = self.handles.get(handle)
+                        raw = buf[q + 8 + hbytes:p + ilen]
+                        name = raw.split(b"\0", 1)[0].decode("utf-8", "replace")
+                    p += ilen
+                out.append((mask, pid, d, name))
+                off += ln if ln else dw.META.size
 
 
 def check_connects_dynamic(rep: Report, main_pid: int, paths: Dict[str, str], window_s: int) -> None:
-    """Effective settings of every connection of the running bot over the whole window:
-    - /proc/<MainPID>/maps sampled every second: never a mapping of either DB (mmap_size 0 everywhere);
-    - never a -wal / -shm beside either DB;
-    - per DB, ordered '<db>-journal' create -> delete cycles (DELETE mode; PERSIST would leave the file,
-      TRUNCATE would only shrink it), each with at least one fanotify FAN_MODIFY of the DB inside the cycle;
-    - every FAN_MODIFY / FAN_CLOSE_WRITE on either DB in the window comes from MainPID."""
+    """Effective settings of every connection of the running bot over the whole window, from ONE fanotify
+    queue (FAN_REPORT_DFID_NAME). The kernel merges queued events of the same name and PID into one event at
+    the position of the first (measured: a commit arrives as journal 0x302 = CREATE|MODIFY|DELETE, then DB
+    0x2), so the order inside a cycle is not observable. What is observable and proves DELETE mode:
+    - per DB, journal events by MainPID that carry the DELETE bit (PERSIST never deletes the journal, TRUNCATE
+      only shrinks it, WAL uses -wal), each matched by a MainPID FAN_MODIFY of that DB in the same batch or
+      while the journal was open; a journal deletion without such a write is ambiguous (NOT_VERIFIED);
+      a deletion without a creation, or a journal still present at the end, FAILs;
+    - every FAN_MODIFY of either DB comes from MainPID (Codex rule (b)); a bare FAN_CLOSE_WRITE is not
+      watched here (no write);
+    - /proc/<MainPID>/maps sampled every second: never a mapping of either DB; never a -wal / -shm."""
+    import select
     import time
     problems, ev = [], {"window_s": window_s}
-    lib = lc._libc()
-    ifd = lib.inotify_init1(lc.IN_NONBLOCK | lc.IN_CLOEXEC)
-    if ifd < 0:
-        rep.add("E4.4b_settings_effective", "NOT_VERIFIED", reason="inotify_init")
-        return
+    names = {}
+    for key in ("closes", "cache"):
+        d, name = os.path.split(paths[key])
+        names[(d, name)] = key
     try:
-        fan = dw.Fanotify()
-    except Exception as exc:                          # noqa: BLE001
-        os.close(ifd)
-        rep.add("E4.4b_settings_effective", "NOT_VERIFIED", reason="fanotify:%s" % exc)
+        fan = OrderedFan(sorted({d for d, _n in names}))
+    except OSError as exc:
+        rep.add("E4.4b_settings_effective", "NOT_VERIFIED", reason="fanotify DFID_NAME: %s" % exc)
         return
-    wds, state = {}, {}
+    state = {k: {"open": False, "write": False, "confirmed": 0, "ambiguous": 0, "out_of_order": 0,
+                 "journal_by_other_pid": 0} for k in ("closes", "cache")}
+    writers, foreign, samples = {}, [], 0
+    last_sample = 0.0
+    deadline = time.monotonic() + window_s
     try:
-        for key in ("closes", "cache"):
-            d, name = os.path.split(paths[key])
-            wd = lib.inotify_add_watch(ifd, d.encode(), lc.IN_CREATE | lc.IN_DELETE)
-            wds.setdefault(wd, []).append((key, name))
-            fd = os.open(paths[key], os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                fan.mark_fd(fd)
-            finally:
-                os.close(fd)
-            state[key] = {"open": False, "modify_in_cycle": 0, "cycles": 0, "cycles_with_write": 0,
-                          "out_of_order": 0}
-        writers, samples, foreign_info = {}, 0, []
-        deadline = time.monotonic() + window_s
-        dev_ino = {os.stat(paths[k]).st_ino: k for k in ("closes", "cache")}
-        while time.monotonic() < deadline:            # the whole window: write origin needs the full period
-            # journal events first, then the fanotify queue: a write is queued synchronously at write(), so every
-            # write of a cycle seen now is already in the fanotify queue drained right after
-            done = {k: 0 for k in state}
-            for wd, mask, ev_name in lc.read_events(ifd):
-                for key, name in wds.get(wd, []):
-                    st = state[key]
-                    if ev_name == name + "-journal":
-                        if mask & lc.IN_CREATE:
-                            if st["open"]:
-                                st["out_of_order"] += 1
-                            st["open"] = True
-                        if mask & lc.IN_DELETE:
-                            if not st["open"]:
-                                st["out_of_order"] += 1
-                            else:
-                                st["cycles"] += 1
-                                done[key] += 1
-                                st["open"] = False
-                    if ev_name in (name + "-wal", name + "-shm"):
-                        problems.append("%s_wal_activity" % key)
-            main_writes = {k: 0 for k in state}
-            for mask, pid, ino in drain_ino(fan):
+        while time.monotonic() < deadline:
+            select.select([fan.fd], [], [], 0.2)
+            batch = fan.drain()
+            main_db_writes = {k: 0 for k in state}
+            for mask, pid, d, name in batch:              # writes of this batch first (merged order is lost)
+                if d is None or name is None or mask & dw.FAN_Q_OVERFLOW:
+                    continue
+                key = names.get((d, name))
+                if key is not None and mask & dw.FAN_MODIFY:
+                    writers[pid] = writers.get(pid, 0) + 1
+                    if pid != main_pid:
+                        foreign.append({"pid": pid, "db": key, "mask": hex(mask), "comm": dw.comm_of(pid)})
+                    else:
+                        main_db_writes[key] += 1
+            for mask, pid, d, name in batch:
                 if mask & dw.FAN_Q_OVERFLOW:
                     problems.append("fanotify_overflow")
                     continue
-                writers[pid] = writers.get(pid, 0) + 1
-                key = dev_ino.get(ino)
+                if d is None or name is None:
+                    continue
+                if name.endswith("-wal") or name.endswith("-shm"):
+                    if names.get((d, name[:-4])):
+                        problems.append("%s_wal_activity" % names[(d, name[:-4])])
+                    continue
+                jkey = names.get((d, name[:-len("-journal")])) if name.endswith("-journal") else None
+                if jkey is None:
+                    continue
+                st = state[jkey]
                 if pid != main_pid:
-                    foreign_info.append({"pid": pid, "db": key, "mask": hex(mask), "comm": dw.comm_of(pid)})
-                elif key is not None:
-                    main_writes[key] += 1
+                    st["journal_by_other_pid"] += 1
+                if mask & FAN_CREATE:
+                    if st["open"] and not mask & FAN_DELETE:
+                        st["out_of_order"] += 1
+                    st["open"] = True
+                    st["write"] = st["write"] or bool(main_db_writes[jkey])
+                if mask & FAN_DELETE:
+                    if not st["open"]:
+                        st["out_of_order"] += 1
+                    else:
+                        wrote = st["write"] or bool(main_db_writes[jkey])
+                        st["confirmed" if (wrote and pid == main_pid) else "ambiguous"] += 1
+                        st["open"], st["write"] = False, False
             for key in state:
-                if done[key] and main_writes[key]:
-                    state[key]["cycles_with_write"] += done[key]
-            with open("/proc/%d/maps" % main_pid, encoding="utf-8", errors="replace") as fh:
-                maps = fh.read()
-            samples += 1
-            for key in ("closes", "cache"):
-                if paths[key] in maps:
-                    problems.append("%s_mapped" % key)
-                for side in ("-wal", "-shm"):
-                    if os.path.exists(paths[key] + side):
-                        problems.append("%s%s_present" % (key, side))
-            time.sleep(1.0)
-        foreign = {pid: n for pid, n in writers.items() if pid != main_pid}
-        if foreign:
-            problems.append("foreign_writers:%s" % sorted(foreign))
-        for key, st in state.items():
-            if st["out_of_order"]:
-                problems.append("%s_journal_out_of_order" % key)
-        ev.update(journal=state, writers=writers, maps_samples=samples, db_inodes=dev_ino,
-                  foreign_writes=foreign_info[:50])
-        missing = [k for k, v in state.items() if not v["cycles_with_write"]]
+                if state[key]["open"] and main_db_writes[key]:
+                    state[key]["write"] = True
+            now = time.monotonic()
+            if now - last_sample >= 1.0:
+                last_sample = now
+                with open("/proc/%d/maps" % main_pid, encoding="utf-8", errors="replace") as fh:
+                    maps = fh.read()
+                samples += 1
+                for key in ("closes", "cache"):
+                    if paths[key] in maps:
+                        problems.append("%s_mapped" % key)
+                    for side in ("-wal", "-shm"):
+                        if os.path.exists(paths[key] + side):
+                            problems.append("%s%s_present" % (key, side))
     finally:
-        os.close(ifd)
         os.close(fan.fd)
+    if foreign:
+        problems.append("foreign_modify:%s" % sorted({f["pid"] for f in foreign}))
+    for key, st in state.items():
+        if st["out_of_order"]:
+            problems.append("%s_journal_out_of_order" % key)
+        if st["open"] and os.path.exists(paths[key] + "-journal"):
+            problems.append("%s_journal_left_open" % key)
+    ev.update(journal=state, modify_writers=writers, foreign_modify=foreign[:50], maps_samples=samples)
     problems = sorted(set(problems))
     if problems:
         rep.add("E4.4b_settings_effective", "FAIL", problems=problems, **ev)
-    elif missing:
-        rep.add("E4.4b_settings_effective", "NOT_VERIFIED", reason="no ordered journal cycle with a write",
-                missing=missing, **ev)
+    elif any(st["ambiguous"] or not st["confirmed"] for st in state.values()):
+        rep.add("E4.4b_settings_effective", "NOT_VERIFIED", reason="ambiguous or no confirmed cycle", **ev)
     else:
         rep.add("E4.4b_settings_effective", "PASS", **ev)
 

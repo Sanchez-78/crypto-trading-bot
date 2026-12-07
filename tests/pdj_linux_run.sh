@@ -23,7 +23,7 @@ HOST_MNTNS=$(readlink /proc/self/ns/mnt)
 D=$(mktemp -d /tmp/pdj_test_XXXX)
 chmod 700 "$D"
 case "$D" in /tmp/pdj_test_*) ;; *) echo "refusing: $D"; exit 2;; esac
-for f in pdj_export.py pdj_linux_copy.py pdj_dbwatch.py pdj_linux_selftest.py; do cp "$SRC/$f" "$D/"; done
+for f in pdj_export.py pdj_linux_copy.py pdj_dbwatch.py pdj_e4.py pdj_linux_selftest.py; do cp "$SRC/$f" "$D/"; done
 rc=0
 PDJ_HOST_PIDNS="$HOST_PIDNS" PDJ_HOST_MNTNS="$HOST_MNTNS" unshare --pid --fork --mount --mount-proc --propagation private -- sh -c "
   mount -t tmpfs -o size=1m,mode=000 tmpfs /opt &&

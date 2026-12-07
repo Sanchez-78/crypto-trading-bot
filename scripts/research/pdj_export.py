@@ -85,7 +85,7 @@ class Env:
 
 # ── dbwatch log rules (§B Dohled rev. 14/15) ─────────────────────────────────────────────────────────────
 RECORD_TYPES = ("start", "heartbeat", "finding", "drained")
-KNOWN_FINDINGS = HOT_KINDS + ("mainpid_change",)
+KNOWN_FINDINGS = HOT_KINDS + ("mainpid_change", "foreign_rw_close")   # recorded only (Codex rule (b))
 
 
 def parse_dbwatch(raw: bytes) -> List[dict]:

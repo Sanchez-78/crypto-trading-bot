@@ -4,7 +4,8 @@ Writes research_archive/dbwatch.log (JSONL, append + fsync), the format pdj_expo
   {"type":"start","instance_nonce","mono","wall","boot_id","db_ident":{path:[dev,ino]},"service":[pid,start]}
   {"type":"heartbeat","instance_nonce","mono"}                      every 60 s
   {"type":"finding","kind",...,"mono"}                              foreign_db_write | overflow | db_replaced |
-                                                                    nlink_changed | gap | mainpid_change
+                                                                    nlink_changed | gap | mainpid_change |
+                                                                    ambiguous_writer | foreign_rw_close
   {"type":"drained","instance_nonce","drain_start_mono","drain_end_mono"}   after every pass (<= 5 s)
 
 - Both DBs are opened O_NOFOLLOW, checked with fstat against the live path, and marked through the held
@@ -161,9 +162,13 @@ class Watcher:
         drain_start = self.mono()
         events = self.fan.drain()
         recs = []
-        writes = [(m, pid) for m, pid in events if not m & FAN_Q_OVERFLOW]
-        if len(writes) != len(events):
+        if any(m & FAN_Q_OVERFLOW for m, _pid in events):
             recs.append(self._finding("overflow"))
+        # Codex rule (b): only FAN_MODIFY is a write (an uncommitted page needs write()); a merged event keeps the
+        # modify bit (e.g. 0xa). A bare FAN_CLOSE_WRITE (0x8) from another PID is an rw open without a write:
+        # recorded as foreign_rw_close, never blocking.
+        writes = [(m, pid) for m, pid in events if not m & FAN_Q_OVERFLOW and m & FAN_MODIFY]
+        rw_closes = [(m, pid) for m, pid in events if not m & FAN_Q_OVERFLOW and not m & FAN_MODIFY]
         if writes:
             fresh = self.service_fn()
             if tuple(fresh) != tuple(self.service):
@@ -171,10 +176,13 @@ class Watcher:
                 # writes queued in this batch cannot be attributed to the old or the new run: block the export
                 recs.append(self._finding("ambiguous_writer", events=len(writes)))
                 self.service = tuple(fresh)
-            main_pid = self.service[0]
-            for _m, pid in writes:
-                if main_pid <= 0 or pid != main_pid:
-                    recs.append(self._finding("foreign_db_write", pid=pid, comm=comm_of(pid)))
+        main_pid = self.service[0]
+        for m, pid in writes:
+            if main_pid <= 0 or pid != main_pid:
+                recs.append(self._finding("foreign_db_write", pid=pid, mask=m, comm=comm_of(pid)))
+        for m, pid in rw_closes:
+            if main_pid <= 0 or pid != main_pid:
+                recs.append(self._finding("foreign_rw_close", pid=pid, mask=m, comm=comm_of(pid)))
         for p, ident in self.ident.items():
             try:
                 st = os.stat(p)
@@ -209,8 +217,8 @@ def takeover_ready(records: List[dict], since_mono: int, boot_id: str) -> Tuple[
     if start.get("boot_id") != boot_id:
         return False, "start_of_other_boot"
     tail = records[starts[-1]:]
-    if [r for r in tail if r.get("type") == "finding"]:
-        return False, "finding_since_start"
+    if [r for r in tail if r.get("type") == "finding" and r.get("kind") != "foreign_rw_close"]:
+        return False, "finding_since_start"                  # an rw open without a write never blocks (rule b)
     nonce = start.get("instance_nonce")
     if not (isinstance(nonce, str) and nonce):
         return False, "start_without_nonce"
