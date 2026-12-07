@@ -50,7 +50,8 @@ IO_DEV = "8:0"
 IO_BPS = 10 * 1024 * 1024
 WORK_CAP = 4 * 1024 ** 3
 GIB = 1024 ** 3
-LOAD_LIMIT_S = 2 * 3600
+LOAD_LIMIT_S = 2 * 3600                               # counted from replay entry (Codex time-budget decision)
+FREE_RESERVE = 6 * GIB + 4 * GIB + 256 * 1024 ** 2    # checked before start and on every watcher tick
 BASELINE_MIN = 100
 CAPTURE_S = 2400
 MAX_CAPTURE_GAP_S = 5.0
@@ -411,6 +412,8 @@ class Orchestrator:
                 raise Fail("memory_limit_event:%s" % k)
         if self.load_deadline is not None and time.monotonic() > self.load_deadline:
             raise Fail("load_over_2h")
+        if shutil.disk_usage("/tmp").free < FREE_RESERVE:
+            raise Fail("free_space_below_reserve")
         if full or time.monotonic() - self.last_size_check > 5:
             self.last_size_check = time.monotonic()
             used = 0
@@ -896,7 +899,7 @@ def run(args) -> dict:
             raise NotRun(str(exc))
         for f in ("pdj_e2.py", "pdj_e2_replay.py", "pdj_linux_copy.py", "pdj_export.py"):
             shutil.copyfile(os.path.join(HERE, f), os.path.join(work, f))
-        if shutil.disk_usage("/tmp").free < 6 * GIB + 4 * GIB + 256 * 1024 ** 2:
+        if shutil.disk_usage("/tmp").free < FREE_RESERVE:
             raise NotRun("free_space_below_reserve")
         report["cgroup"] = o.cg.setup()
         try:
@@ -905,7 +908,6 @@ def run(args) -> dict:
             raise NotRun("memory_events_unreadable:%s" % exc)
         o.watch = Watcher(args.unit)
         report["baseline"] = o.watch.baseline(args.baseline_timeout)
-        o.load_deadline = time.monotonic() + LOAD_LIMIT_S
         report["peak"] = o.step("peak", [args.unit], 1800)
         pk = report["peak"]
         if not pk.get("ok") or not pk.get("covers_30d") or not pk.get("peak_per_3600s"):
@@ -924,6 +926,7 @@ def run(args) -> dict:
         capture = os.path.join(work, "capture.jsonl")
         prefix = json.dumps(cap["prefix_lines"])
         report["replay"] = {}
+        o.load_deadline = time.monotonic() + LOAD_LIMIT_S  # Codex time-budget decision: 2 h from replay entry
         for mode, speed, seconds in REPLAY_RUNS:
             report["replay"]["%s_x%d" % (mode, speed)] = o.step(
                 "replay", [mode, str(speed), str(seconds), code, capture, man, prefix], seconds + 1800)
