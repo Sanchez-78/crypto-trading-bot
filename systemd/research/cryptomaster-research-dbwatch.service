@@ -1,0 +1,26 @@
+# Decision journal research (design rev. 16 §B Dohled): writer watch over the two live DBs.
+# Root, read-only on the DBs; the bot never waits for it. Installed and started BEFORE takeover;
+# every later start after takeover is a gap (pdj_export.dbwatch_verdict), so no automatic restart.
+[Unit]
+Description=CryptoMaster research: fanotify writer watch over the PAPER DBs
+After=local-fs.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/cryptomaster
+ExecStart=/usr/bin/python3 -I /opt/cryptomaster/scripts/research/pdj_dbwatch.py watch \
+  --log /opt/cryptomaster/research_archive/dbwatch.log \
+  --db /opt/cryptomaster/data/paper_open_positions.closes.sqlite \
+  --db /opt/cryptomaster/local_learning_storage/cache.sqlite
+Restart=no
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/cryptomaster/research_archive
+
+[Install]
+WantedBy=multi-user.target

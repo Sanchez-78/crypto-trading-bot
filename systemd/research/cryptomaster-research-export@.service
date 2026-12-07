@@ -1,0 +1,27 @@
+# Decision journal research (design rev. 16 §B Okno exportu): one export run, instance = train | final | finalize.
+# Started only by its timer (first automatic attempt counts); /opt/cryptomaster/research_archive/takeover.env
+# is written once at takeover and holds PDJ_T0 and PDJ_TAKEOVER_MONO.
+[Unit]
+Description=CryptoMaster research export (%i)
+After=cryptomaster-research-dbwatch.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/cryptomaster/research_archive
+EnvironmentFile=/opt/cryptomaster/research_archive/takeover.env
+ExecStart=/usr/bin/python3 -I /opt/cryptomaster/scripts/research/pdj_linux_copy.py %i \
+  --T0 ${PDJ_T0} --takeover-mono ${PDJ_TAKEOVER_MONO} \
+  --archive-root /opt/cryptomaster/research_archive \
+  --dbwatch-log /opt/cryptomaster/research_archive/dbwatch.log
+Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/cryptomaster/research_archive
+# SQLite needs the WAL index of the research DB writable even for a read-only backup reader; nothing else
+ReadWritePaths=-/opt/cryptomaster/local_learning_storage/paper_decision_journal.sqlite-shm
+ReadWritePaths=-/opt/cryptomaster/local_learning_storage/paper_decision_journal.sqlite-wal
+TimeoutStartSec=45min

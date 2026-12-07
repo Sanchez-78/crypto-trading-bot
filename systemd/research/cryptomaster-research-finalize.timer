@@ -1,0 +1,14 @@
+# Decision journal research: journal copy after period_end = T_end + 3 h (UTC), plus 10 min.
+# The calendar is rendered once at takeover by scripts/research/pdj_render_units.py; Persistent=no, so a
+# missed window is never caught up (only the first automatic attempt in the window counts).
+[Unit]
+Description=CryptoMaster research timer (finalize)
+
+[Timer]
+OnCalendar=@FINALIZE_CALENDAR@
+Persistent=no
+AccuracySec=1s
+Unit=cryptomaster-research-export@finalize.service
+
+[Install]
+WantedBy=timers.target

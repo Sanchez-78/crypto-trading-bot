@@ -1,0 +1,14 @@
+# Decision journal research: final export at T_end + 2 h + 5 min (UTC).
+# The calendar is rendered once at takeover by scripts/research/pdj_render_units.py; Persistent=no, so a
+# missed window is never caught up (only the first automatic attempt in the window counts).
+[Unit]
+Description=CryptoMaster research timer (final)
+
+[Timer]
+OnCalendar=@FINAL_CALENDAR@
+Persistent=no
+AccuracySec=1s
+Unit=cryptomaster-research-export@final.service
+
+[Install]
+WantedBy=timers.target

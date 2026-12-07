@@ -1,0 +1,14 @@
+# Decision journal research: TRAIN snapshot export at T0+21 d + 1 h (UTC).
+# The calendar is rendered once at takeover by scripts/research/pdj_render_units.py; Persistent=no, so a
+# missed window is never caught up (only the first automatic attempt in the window counts).
+[Unit]
+Description=CryptoMaster research timer (train)
+
+[Timer]
+OnCalendar=@TRAIN_CALENDAR@
+Persistent=no
+AccuracySec=1s
+Unit=cryptomaster-research-export@train.service
+
+[Install]
+WantedBy=timers.target
