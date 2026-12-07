@@ -57,15 +57,18 @@ class Log:
         d, self.name = os.path.split(ap)
         if os.path.realpath(d) != d:
             raise WatchError("log_dir_not_canonical")
-        self.path = ap
+        self.path, self.dir = ap, d
         self.dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         self.fd = os.open(self.name, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=self.dfd)
         self._check()
 
     def _check(self) -> None:
+        """The held file is still the single-link regular file at the live path, in the held directory."""
         a = os.fstat(self.fd)
         b = os.stat(self.name, dir_fd=self.dfd, follow_symlinks=False)
-        if not stat.S_ISREG(a.st_mode) or a.st_nlink != 1 or (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
+        hd, ld = os.fstat(self.dfd), os.stat(self.dir, follow_symlinks=False)
+        if not stat.S_ISREG(a.st_mode) or a.st_nlink != 1 or (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino) \
+                or (hd.st_dev, hd.st_ino) != (ld.st_dev, ld.st_ino):
             raise WatchError("log_file_swapped")
 
     def write(self, records: List[dict]) -> None:
@@ -165,6 +168,8 @@ class Watcher:
             fresh = self.service_fn()
             if tuple(fresh) != tuple(self.service):
                 recs.append(self._finding("mainpid_change", old=list(self.service), new=list(fresh)))
+                # writes queued in this batch cannot be attributed to the old or the new run: block the export
+                recs.append(self._finding("ambiguous_writer", events=len(writes)))
                 self.service = tuple(fresh)
             main_pid = self.service[0]
             for _m, pid in writes:
@@ -194,17 +199,35 @@ class Watcher:
             sleep(PASS_S)
 
 
-def takeover_ready(records: List[dict]) -> Tuple[bool, str]:
-    """Takeover may be confirmed only with one running instance whose log has no finding at all."""
+def takeover_ready(records: List[dict], since_mono: int, boot_id: str) -> Tuple[bool, str]:
+    """Takeover may be confirmed only with a live instance of this boot whose log has no finding at all and
+    which wrote a drained record that started after the check began (a dead watcher cannot pass)."""
     starts = [i for i, r in enumerate(records) if r.get("type") == "start"]
     if not starts:
         return False, "no_start"
+    start = records[starts[-1]]
+    if start.get("boot_id") != boot_id:
+        return False, "start_of_other_boot"
     tail = records[starts[-1]:]
     if [r for r in tail if r.get("type") == "finding"]:
         return False, "finding_since_start"
-    if not [r for r in tail if r.get("type") == "drained"]:
-        return False, "no_drained_yet"
+    nonce = start.get("instance_nonce")
+    if not [r for r in tail if r.get("type") == "drained" and r.get("instance_nonce") == nonce
+            and type(r.get("drain_start_mono")) is int and r["drain_start_mono"] > since_mono]:
+        return False, "no_fresh_drained"
     return True, "ready"
+
+
+def mount_point(path: str) -> str:
+    """Root of the file system that holds path (walk up while the device stays the same)."""
+    p = os.path.realpath(path)
+    dev = os.lstat(p).st_dev
+    while p != os.sep:
+        parent = os.path.dirname(p)
+        if os.lstat(parent).st_dev != dev:
+            break
+        p = parent
+    return p
 
 
 # ── takeover baseline: hot journals (design §B "výchozí stav při převzetí") ──────────────────────────────
@@ -223,10 +246,13 @@ def scan_hot_journals(roots: List[str], dbs: List[str]) -> List[dict]:
     for p in dbs:
         st = os.stat(p)
         db_ident[(st.st_dev, st.st_ino)] = os.path.abspath(p)
-    db_devs = {k[0] for k in db_ident}
-    covered = {os.lstat(r).st_dev for r in roots}
-    if not db_devs <= covered:
-        raise WatchError("scan_roots_miss_db_filesystem")
+    roots = [os.path.realpath(r) for r in roots]
+    for r in roots:
+        if mount_point(r) != r:
+            raise WatchError("scan_root_not_a_mount_point:" + r)        # a subdirectory would leave holes
+    for p in dbs:
+        if mount_point(p) not in roots:
+            raise WatchError("scan_roots_miss_db_filesystem:" + p)
 
     def boom(err):
         raise err
@@ -285,15 +311,24 @@ def main(argv=None) -> int:
     if args.cmd == "scan-takeover":
         try:
             found = scan_hot_journals(args.root or local_mounts(), args.db)
-        except (OSError, WatchError) as exc:
-            print(json.dumps({"scan_error": str(exc)}))
+        except Exception as exc:                      # findmnt failure/timeout included
+            print(json.dumps({"scan_error": "%s: %s" % (type(exc).__name__, exc)}))
             return 2
         print(json.dumps({"hot_journals": found}, sort_keys=True))
         return 1 if found else 0
     if args.cmd == "check-ready":
-        with open(args.log, encoding="utf-8") as fh:
-            recs = [json.loads(line) for line in fh if line.strip()]
-        ok, why = takeover_ready(recs)
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as fh:
+            boot = fh.read().strip()
+        since = time.monotonic_ns()
+        ok, why = False, "no_fresh_drained"
+        deadline = since + 3 * int(PASS_S * NS)
+        while time.monotonic_ns() < deadline:
+            with open(args.log, encoding="utf-8") as fh:
+                recs = [json.loads(line) for line in fh if line.strip()]
+            ok, why = takeover_ready(recs, since, boot)
+            if ok or why != "no_fresh_drained":
+                break
+            time.sleep(1.0)
         print(json.dumps({"ready": ok, "reason": why}))
         return 0 if ok else 1
     with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as fh:

@@ -34,5 +34,6 @@ after=$(host_state) || { echo "HOST STATE UNREADABLE AFTER"; rc=4; after=unreada
 case "$D" in /tmp/pdj_test_*) rm -rf -- "$D";; esac
 echo "HOST before: $before"
 echo "HOST after:  $after"
+[ "$after" = "unreadable" ] && exit 4
 [ "$before" = "$after" ] || { echo "HOST CHANGED"; exit 3; }
 exit $rc

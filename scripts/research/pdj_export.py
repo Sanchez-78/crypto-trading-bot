@@ -31,7 +31,7 @@ GIB = 1 << 30
 INSUFFICIENT = "INSUFFICIENT_DATA"
 COPY_ATTEMPTS = 30
 DRAIN_WAIT_NS = 5 * MIN_NS
-HOT_KINDS = ("foreign_db_write", "overflow", "db_replaced", "nlink_changed", "gap")
+HOT_KINDS = ("foreign_db_write", "overflow", "db_replaced", "nlink_changed", "gap", "ambiguous_writer")
 
 
 class Insufficient(Exception):
@@ -273,13 +273,19 @@ def _same_file(fd: int, path: str) -> None:
 
 
 def _backup_into(env: "Env", dst: str) -> None:
-    """Backup into an exclusively created target whose identity is re-checked against the held fd."""
-    fd = _open_excl(dst)
+    """SQLite reopens its target by name, so the backup goes into a fresh private 0700 directory created
+    here; the sealed result is published with os.link (never replaces anything) and the directory removed."""
+    import shutil
+    import tempfile
+    tmpd = tempfile.mkdtemp(prefix=".backup.", dir=os.path.dirname(os.path.abspath(dst)))
     try:
-        env.backup_journal(dst)
-        _same_file(fd, dst)
+        work = os.path.join(tmpd, "backup.sqlite")
+        os.close(_open_excl(work))
+        env.backup_journal(work)
+        seal_db(work)
+        os.link(work, dst)                             # FileExistsError if anything took the name
     finally:
-        os.close(fd)
+        shutil.rmtree(tmpd, ignore_errors=True)
 
 
 def remove_copy(path: str) -> None:
@@ -417,7 +423,6 @@ class Exporter:
 
             def backup():
                 _backup_into(self.env, dst)
-                seal_db(dst)
             self._step(jb, "journal_backup", backup)
             self.meta["journal_copy"] = jb
             lo, hi = window(self.kind, self.T0)
@@ -493,7 +498,6 @@ def _finalize(env: Env, root: str, T0: float) -> dict:
         return {"status": "refused", "reason": "journal_copy_exists"}
     try:
         _backup_into(env, dst)
-        seal_db(dst)
     except FileExistsError:
         return {"status": "refused", "reason": "journal_copy_exists"}
     except Exception:

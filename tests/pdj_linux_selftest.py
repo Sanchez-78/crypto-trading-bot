@@ -447,29 +447,47 @@ def test_dbwatch_restart_is_refused_by_export():
 def test_dbwatch_takeover_ready():
     d, db = fresh("watch8")
     w, log = watcher(d, db)
+    since = time.monotonic_ns()
+    assert dw.takeover_ready(read_log(log), since, "b") == (False, "no_fresh_drained")   # dead/old drained
     w.one_pass()
-    assert dw.takeover_ready(read_log(log)) == (True, "ready")
+    assert dw.takeover_ready(read_log(log), since, "b") == (True, "ready")
+    assert dw.takeover_ready(read_log(log), since, "other") == (False, "start_of_other_boot")
     os.link(db, os.path.join(d, "hard.sqlite"))
     d2 = os.path.join(os.getcwd(), "watch8b")
     os.mkdir(d2)
     w2, log2 = watcher(d2, db)                         # start sees nlink 2 -> finding at start
     w2.one_pass()
-    assert dw.takeover_ready(read_log(log2))[0] is False
+    assert dw.takeover_ready(read_log(log2), since, "b") == (False, "finding_since_start")
 
 
 @case
 def test_hot_journal_scan():
     d, db = fresh("scan")
-    open(os.path.join(d, "gone.sqlite-journal"), "wb").write(dw.HOT_MAGIC + b"x" * 100)
-    alias = os.path.join(d, "alias.sqlite")
-    os.link(db, alias)
-    open(alias + "-journal", "wb").write(dw.HOT_MAGIC + b"y" * 100)
-    open(os.path.join(d, "empty.sqlite-journal"), "wb").close()
-    make_db(os.path.join(d, "zero.sqlite"), rows=1)
-    open(os.path.join(d, "zero.sqlite-journal"), "wb").write(b"\0" * 512)
-    found = dw.scan_hot_journals([d], [db])
-    reasons = sorted((os.path.basename(f["journal"]), f["reason"]) for f in found)
-    assert reasons == [("alias.sqlite-journal", "db_alias"), ("gone.sqlite-journal", "base_missing")], reasons
+    try:
+        dw.scan_hot_journals([d], [db])                # a subdirectory is not a whole file system
+        raise AssertionError("subdirectory root accepted")
+    except dw.WatchError as exc:
+        assert str(exc).startswith("scan_root_not_a_mount_point"), str(exc)
+    mnt = os.path.join(os.getcwd(), "scanfs")
+    os.mkdir(mnt)
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "size=64m", "tmpfs", mnt], check=True)
+    try:
+        sub = os.path.join(mnt, "a", "b")
+        os.makedirs(sub)
+        db2 = os.path.join(sub, "db.sqlite")
+        make_db(db2, rows=10)
+        open(os.path.join(mnt, "gone.sqlite-journal"), "wb").write(dw.HOT_MAGIC + b"x" * 100)   # sibling dir
+        alias = os.path.join(mnt, "alias.sqlite")
+        os.link(db2, alias)
+        open(alias + "-journal", "wb").write(dw.HOT_MAGIC + b"y" * 100)
+        open(os.path.join(sub, "empty.sqlite-journal"), "wb").close()
+        make_db(os.path.join(sub, "zero.sqlite"), rows=1)
+        open(os.path.join(sub, "zero.sqlite-journal"), "wb").write(b"\0" * 512)
+        found = dw.scan_hot_journals([mnt], [db2])
+        reasons = sorted((os.path.basename(f["journal"]), f["reason"]) for f in found)
+        assert reasons == [("alias.sqlite-journal", "db_alias"), ("gone.sqlite-journal", "base_missing")], reasons
+    finally:
+        subprocess.run(["umount", mnt], check=True)
     blocked = os.path.join(d, "blocked")
     os.mkdir(blocked)
     os.chmod(blocked, 0)
@@ -495,7 +513,8 @@ def test_wal_backup_read_only_with_concurrent_writer():
     subprocess.run(["mount", "--bind", d, view], check=True)
     subprocess.run(["mount", "-o", "remount,bind,ro", view], check=True)
     writer = subprocess.Popen([sys.executable, "-c", "import sqlite3,sys,time;c=sqlite3.connect(sys.argv[1]);"
-                               "c.execute('PRAGMA journal_mode=WAL');sys.stdout.write('ready\\n');sys.stdout.flush();"
+                               "c.execute('PRAGMA journal_mode=WAL');c.execute(\"insert into t(v) values('w')\");"
+                               "c.commit();sys.stdout.write('ready\\n');sys.stdout.flush();"
                                "[ (c.execute(\"insert into t(v) values('w')\"), c.commit(), time.sleep(0.01)) "
                                "for _ in range(300)]", db], stdout=subprocess.PIPE, text=True)
     assert writer.stdout.readline().strip() == "ready"
@@ -507,11 +526,17 @@ def test_wal_backup_read_only_with_concurrent_writer():
     except ex.Insufficient as exc:
         outcome = "refused:" + str(exc)
     finally:
-        writer.wait(timeout=120)
+        rc = writer.wait(timeout=120)
         subprocess.run(["umount", view], check=True)
+    assert rc == 0, "writer failed"
     if outcome == "copied":
         ex.seal_db(dst)
         assert ex.quick_check(dst), "backup copy not ok"
+        c = sqlite3.connect(dst)
+        n_x = c.execute("select count(*) from t where v=?", ("x" * 200,)).fetchone()[0]
+        n_w = c.execute("select count(*) from t where v='w'").fetchone()[0]
+        c.close()
+        assert n_x == 500 and n_w >= 1, (n_x, n_w)    # the commit confirmed before the backup is in it
     else:
         assert outcome.startswith("refused:journal_backup_refused"), outcome
     RESULTS["wal_backup_outcome"] = outcome
