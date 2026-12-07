@@ -425,3 +425,18 @@ def test_failed_seal_removes_sidecars(tmp_path):
     finally:
         ex.seal_db = real
     assert not any(n.startswith("decision_journal") for n in os.listdir(root))
+
+
+
+def test_meta_write_failure_keeps_old_meta_and_drops_copy(tmp_path):
+    h, root, _s = export(tmp_path, kind="final")
+    h.t += ex.period_end(T0) - h.wall0
+    real = ex.write_json_replace
+    ex.write_json_replace = lambda p, o: (_ for _ in ()).throw(OSError(28, "No space left"))
+    try:
+        assert ex.finalize(h.env(), root, T0)["reason"] == "finalize_write_failed"
+    finally:
+        ex.write_json_replace = real
+    assert not os.path.exists(os.path.join(root, "decision_journal.sqlite"))
+    ex.verify_manifest(root, ex.FINAL_PENDING)
+    assert ex.finalize(h.env(), root, T0) == {"status": "archived"}

@@ -420,8 +420,12 @@ def finalize(env: Env, root: str, T0: float) -> dict:
     A sibling lock file held with a kernel lock (flock / msvcrt) makes concurrent finalizations deterministic;
     the kernel drops the lock when the holder dies, so a killed finalize never blocks the next one."""
     lock_path = os.path.abspath(root) + ".finalize.lock"
-    fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                 0o600)                                # non-blocking open: a FIFO in its place never waits
     try:
+        import stat
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return {"status": "refused", "reason": "finalize_lock_not_a_regular_file"}
         if not _try_lock(fd):
             return {"status": "refused", "reason": "finalize_in_progress"}
         return _finalize(env, root, T0)
@@ -447,8 +451,9 @@ def _finalize(env: Env, root: str, T0: float) -> dict:
         verify_manifest(root, FINAL_PENDING)
     except Insufficient as exc:
         return {"status": INSUFFICIENT, "reason": str(exc)}
-    with open(os.path.join(root, "meta.json"), encoding="utf-8") as fh:
-        meta = json.load(fh)
+    with open(os.path.join(root, "meta.json"), "rb") as fh:
+        old_meta = fh.read()                           # kept for a rollback, read before any copy exists
+    meta = json.loads(old_meta.decode("utf-8"))
     if meta.get("kind") != "final" or meta.get("status", {}).get("status") != "archived_pending_journal":
         return {"status": "refused", "reason": "export_not_archived"}
     if meta.get("T0") != T0:
@@ -487,22 +492,27 @@ def _finalize(env: Env, root: str, T0: float) -> dict:
         remove_copy(dst)
         return {"status": INSUFFICIENT, "reason": "journal_end_kind_missing"}
     meta_path = os.path.join(root, "meta.json")
-    with open(meta_path, "rb") as fh:
-        old_meta = fh.read()
     meta["status"] = {"status": "archived"}
     meta["journal_copy"] = {"wall": env.wall(), "mono": env.mono_ns(), "end_kind": row[0]}
+    meta_written = False
     try:
-        write_json_replace(meta_path, meta)
-        write_manifest(root)
+        write_json_replace(meta_path, meta)            # replaces only at its very end
+        meta_written = True
+        write_manifest(root)                           # likewise: the old manifest stays until the last step
     except Exception:
-        # roll back to the consistent pending archive: old metadata, old manifest (unchanged), no copy
-        import tempfile
-        fd, tmp = tempfile.mkstemp(prefix=".tmp.", dir=root)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(old_meta)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, meta_path)
+        # back to the consistent pending archive: first drop the copy (old manifest matches again), then,
+        # only if the new metadata already landed, put the old bytes back
         remove_copy(dst)
+        if meta_written:
+            try:
+                import tempfile
+                fd, tmp = tempfile.mkstemp(prefix=".tmp.", dir=root)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(old_meta)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, meta_path)
+            except Exception:
+                return {"status": INSUFFICIENT, "reason": "finalize_rollback_incomplete"}
         return {"status": INSUFFICIENT, "reason": "finalize_write_failed"}
     return meta["status"]
