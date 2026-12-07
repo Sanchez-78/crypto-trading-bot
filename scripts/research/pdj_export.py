@@ -420,8 +420,11 @@ def finalize(env: Env, root: str, T0: float) -> dict:
     A sibling lock file held with a kernel lock (flock / msvcrt) makes concurrent finalizations deterministic;
     the kernel drops the lock when the holder dies, so a killed finalize never blocks the next one."""
     lock_path = os.path.abspath(root) + ".finalize.lock"
-    fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
-                 0o600)                                # non-blocking open: a FIFO in its place never waits
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0), 0o600)    # non-blocking open: a FIFO never waits
+    except OSError:
+        return {"status": "refused", "reason": "finalize_lock_unusable"}
     try:
         import stat
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -502,7 +505,11 @@ def _finalize(env: Env, root: str, T0: float) -> dict:
     except Exception:
         # back to the consistent pending archive: first drop the copy (old manifest matches again), then,
         # only if the new metadata already landed, put the old bytes back
-        remove_copy(dst)
+        copy_removed = True
+        try:
+            remove_copy(dst)
+        except Exception:
+            copy_removed = False
         if meta_written:
             try:
                 import tempfile
@@ -514,5 +521,7 @@ def _finalize(env: Env, root: str, T0: float) -> dict:
                 os.replace(tmp, meta_path)
             except Exception:
                 return {"status": INSUFFICIENT, "reason": "finalize_rollback_incomplete"}
+        if not copy_removed:
+            return {"status": INSUFFICIENT, "reason": "finalize_rollback_incomplete"}
         return {"status": INSUFFICIENT, "reason": "finalize_write_failed"}
     return meta["status"]

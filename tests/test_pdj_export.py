@@ -431,12 +431,32 @@ def test_failed_seal_removes_sidecars(tmp_path):
 def test_meta_write_failure_keeps_old_meta_and_drops_copy(tmp_path):
     h, root, _s = export(tmp_path, kind="final")
     h.t += ex.period_end(T0) - h.wall0
-    real = ex.write_json_replace
-    ex.write_json_replace = lambda p, o: (_ for _ in ()).throw(OSError(28, "No space left"))
+    import tempfile
+    real, real_mkstemp = ex.write_json_replace, tempfile.mkstemp
+
+    def no_space(*a, **k):
+        raise OSError(28, "No space left")
+    ex.write_json_replace = no_space
+    tempfile.mkstemp = no_space                          # ENOSPC persists: any further write must not be needed
     try:
         assert ex.finalize(h.env(), root, T0)["reason"] == "finalize_write_failed"
     finally:
-        ex.write_json_replace = real
+        ex.write_json_replace, tempfile.mkstemp = real, real_mkstemp
     assert not os.path.exists(os.path.join(root, "decision_journal.sqlite"))
     ex.verify_manifest(root, ex.FINAL_PENDING)
     assert ex.finalize(h.env(), root, T0) == {"status": "archived"}
+
+
+
+def test_rollback_reports_when_copy_cannot_be_removed(tmp_path):
+    h, root, _s = export(tmp_path, kind="final")
+    h.t += ex.period_end(T0) - h.wall0
+    real_m, real_r = ex.write_manifest, ex.remove_copy
+    ex.write_manifest = lambda r: (_ for _ in ()).throw(OSError("disk"))
+    ex.remove_copy = lambda p: (_ for _ in ()).throw(OSError("busy"))
+    try:
+        assert ex.finalize(h.env(), root, T0)["reason"] == "finalize_rollback_incomplete"
+    finally:
+        ex.write_manifest, ex.remove_copy = real_m, real_r
+    meta = json.load(open(os.path.join(root, "meta.json")))
+    assert meta["status"]["status"] == "archived_pending_journal"          # old metadata restored anyway
