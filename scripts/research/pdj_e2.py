@@ -979,6 +979,7 @@ def run(args) -> dict:
                     janitor.communicate(b"done", timeout=30)
                 except Exception:                          # noqa: BLE001
                     janitor.kill()
+                    janitor.wait()
                 released = True
         if not released:                                   # not confirmed: the janitor cleans up (intent or not)
             try:
