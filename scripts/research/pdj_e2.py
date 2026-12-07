@@ -63,7 +63,7 @@ DISPATCH_MARGIN_NS = 5_000_000
 REPLAY_RUNS = (("off", 1, 600), ("on", 1, 600), ("off", 3, 600), ("on", 3, 600),
                ("fault_worker", 3, 120), ("fault_writer", 3, 120), ("overload", 1, 60), ("checkpoint", 1, 0))
 EXPECTED_STOP = {"fault_worker": ("worker_stale", "worker_lag"), "fault_writer": ("writer_stale",)}
-LOCK = "/tmp/pdj_e2.lock"
+LOCK = "/tmp"          # an existing, stable directory: flock on it creates nothing on the host
 TICK_RE = re.compile(r"\[P0_8_PLUS_LIVE\] tick complete")
 ERROR_RE = re.compile(r"\[P0_8_PLUS_LIVE\] (tick failed|evaluate_symbol failed|open_paper_position failed)|"
                       r"paper_state_save_failed|CloseDeliveryUncertain|Traceback")
@@ -114,27 +114,31 @@ JANITOR = r"""
 import json, os, shutil, sys, tempfile, time
 # The janitor creates the private control dir itself, so no orchestrator death can leave it behind unowned.
 priv = tempfile.mkdtemp(prefix="pdj_e2_", dir="/tmp")
-os.chmod(priv, 0o700)
-work = os.path.join(priv, "work")
-os.mkdir(work, 0o700)
-intent_path = os.path.join(priv, "intent.json")
-expected_cg = "/sys/fs/cgroup/pdj_e2_" + os.urandom(6).hex()
-sys.stdout.write(json.dumps({"priv": priv, "work": work, "intent": intent_path, "cgroup": expected_cg}) + "\n")
-sys.stdout.flush()
+try:
+    os.chmod(priv, 0o700)
+    work = os.path.join(priv, "work")
+    os.mkdir(work, 0o700)
+    intent_path = os.path.join(priv, "intent.json")
+    expected_cg = "/sys/fs/cgroup/pdj_e2_" + os.urandom(6).hex()
+    sys.stdout.write(json.dumps({"priv": priv, "work": work, "intent": intent_path, "cgroup": expected_cg}) + "\n")
+    sys.stdout.flush()
+except BaseException:                      # nothing else exists yet: remove the control dir and stop
+    shutil.rmtree(priv, ignore_errors=True)
+    sys.exit(7 if os.path.exists(priv) else 3)
 data = sys.stdin.buffer.read()             # EOF without b"done" = the orchestrator died or asked for cleanup
 if data.strip() == b"done":
     sys.exit(0)
 ROOT = "/sys/fs/cgroup/cgroup.subtree_control"
-if os.path.lexists(intent_path):
-    try:
-        intent = json.load(open(intent_path))
-    except Exception:
-        sys.exit(4)                        # unreadable record: keep everything for a manual check
-    if (not isinstance(intent, dict) or not isinstance(intent.get("cgroup"), str)
-            or not isinstance(intent.get("io_before"), bool)):
-        sys.exit(4)                        # invalid record: keep it, touch nothing
-else:
-    intent = None                          # nothing was changed on the host yet
+try:
+    with open(intent_path, encoding="utf-8") as fh:
+        intent = json.load(fh)
+except FileNotFoundError:
+    intent = None                          # only a missing record means nothing was changed on the host
+except Exception:
+    sys.exit(4)                            # unreadable record: keep everything for a manual check
+if intent is not None and (not isinstance(intent, dict) or not isinstance(intent.get("cgroup"), str)
+                           or not isinstance(intent.get("io_before"), bool)):
+    sys.exit(4)                            # invalid record: keep it, touch nothing
 ok = True
 if intent is not None:
     if intent["cgroup"] != expected_cg:
@@ -820,13 +824,16 @@ def verdict(r: dict) -> List[str]:
 def run(args) -> dict:
     import fcntl
     report: dict = {"started_wall": time.time()}
-    lock_fd = os.open(LOCK, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        lock_fd = os.open(LOCK, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        return {"verdict": "NOT_RUN", "reason": "lock_unavailable:%s" % exc}
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         os.close(lock_fd)
         return {"verdict": "NOT_RUN", "reason": "another_e2_run_holds_the_lock"}
-    janitor = None
+    janitor, ctl = None, {}
     try:                                               # nothing on the host is changed before the janitor runs
         janitor = subprocess.Popen([sys.executable, "-I", "-c", JANITOR], stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, pass_fds=(lock_fd,), start_new_session=True,
@@ -838,12 +845,17 @@ def run(args) -> dict:
         rc = None
         if janitor is not None:
             try:                                       # EOF: the janitor removes the control dir it made
-                janitor.communicate(b"", timeout=60)
-            except Exception:                          # noqa: BLE001
-                janitor.kill()
-            rc = janitor.returncode
+                janitor.stdin.close()
+            except OSError:
+                pass
+            try:
+                rc = janitor.wait(timeout=300)
+            except subprocess.TimeoutExpired:
+                rc = "still_running_pid_%d" % janitor.pid
         os.close(lock_fd)
-        return {"verdict": "NOT_RUN", "reason": "init_failed:%s: %s" % (type(exc).__name__, exc), "janitor_rc": rc}
+        priv = ctl.get("priv") if isinstance(ctl, dict) else None
+        return {"verdict": "NOT_RUN", "reason": "init_failed:%s: %s" % (type(exc).__name__, exc), "janitor_rc": rc,
+                "control_dir": priv, "control_dir_removed": None if priv is None else not os.path.exists(priv)}
     try:
         man = os.path.join(work, "MANIFEST.sha256")
         shutil.copyfile(args.manifest, man)            # the private copy is what gets hashed and read
@@ -935,9 +947,13 @@ def run(args) -> dict:
                 janitor.kill()
         else:                                              # not confirmed: the janitor cleans up from the intent
             try:
-                janitor.communicate(b"", timeout=120)
-            except Exception:                              # noqa: BLE001
-                janitor.kill()
+                janitor.stdin.close()
+            except OSError:
+                pass
+            try:
+                janitor.wait(timeout=300)
+            except subprocess.TimeoutExpired:
+                td["janitor_still_running_pid"] = janitor.pid
             td["janitor_rc"] = janitor.returncode
         final = host_clean()
         final["intent_removed"] = not os.path.exists(intent)
