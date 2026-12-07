@@ -104,6 +104,17 @@ def tail(path: str, n: int = 600) -> str:
         return ""
 
 
+def gone(path: str) -> bool:
+    """Absence confirmed only by FileNotFoundError; any other lstat error = not confirmed."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def root_controllers() -> List[str]:
     with open(CG_ROOT + "/cgroup.subtree_control", encoding="ascii") as fh:
         return fh.read().split()
@@ -112,6 +123,19 @@ def root_controllers() -> List[str]:
 # ── janitor: started before the first mutation; holds the run lock until cleanup is confirmed ───────────
 JANITOR = r"""
 import json, os, shutil, sys, tempfile, time
+
+
+def gone(p):
+    # absence confirmed only by FileNotFoundError; any other error = not confirmed
+    try:
+        os.lstat(p)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 # The janitor creates the private control dir itself, so no orchestrator death can leave it behind unowned.
 priv = tempfile.mkdtemp(prefix="pdj_e2_", dir="/tmp")
 try:
@@ -124,10 +148,10 @@ try:
     sys.stdout.flush()
 except BaseException:                      # nothing else exists yet: remove the control dir and stop
     shutil.rmtree(priv, ignore_errors=True)
-    sys.exit(7 if os.path.exists(priv) else 3)
+    os._exit(3 if gone(priv) else 7)       # os._exit: no second flush of a broken stdout
 data = sys.stdin.buffer.read()             # EOF without b"done" = the orchestrator died or asked for cleanup
 if data.strip() == b"done":
-    sys.exit(0)
+    os._exit(0)
 ROOT = "/sys/fs/cgroup/cgroup.subtree_control"
 try:
     with open(intent_path, encoding="utf-8") as fh:
@@ -135,14 +159,15 @@ try:
 except FileNotFoundError:
     intent = None                          # only a missing record means nothing was changed on the host
 except Exception:
-    sys.exit(4)                            # unreadable record: keep everything for a manual check
-if intent is not None and (not isinstance(intent, dict) or not isinstance(intent.get("cgroup"), str)
-                           or not isinstance(intent.get("io_before"), bool)):
-    sys.exit(4)                            # invalid record: keep it, touch nothing
+    os._exit(4)                            # unreadable record: keep everything for a manual check
+else:                                      # whatever was read (null included) must be a complete record
+    if (not isinstance(intent, dict) or not isinstance(intent.get("cgroup"), str)
+            or not isinstance(intent.get("io_before"), bool)):
+        os._exit(4)                        # invalid record: keep it, touch nothing
 ok = True
 if intent is not None:
     if intent["cgroup"] != expected_cg:
-        sys.exit(5)                        # mismatch: touch nothing, keep the record
+        os._exit(5)                        # mismatch: touch nothing, keep the record
     cg = expected_cg
     if os.path.isdir(cg):
         try:
@@ -160,7 +185,7 @@ if intent is not None:
             os.rmdir(cg)
         except OSError:
             pass
-    ok = ok and not os.path.exists(cg)
+    ok = ok and gone(cg)
     if intent["io_before"] is False:
         try:
             open(ROOT, "w").write("-io")
@@ -169,17 +194,21 @@ if intent is not None:
         try:
             ok = ok and "io" not in open(ROOT).read().split()
         except OSError:
-            sys.exit(6)
+            os._exit(6)
 shutil.rmtree(work, ignore_errors=True)
-ok = ok and not os.path.exists(work)
+ok = ok and gone(work)
 if not ok:
-    sys.exit(6)                            # cleanup not verified: the intent record stays
+    os._exit(6)                            # cleanup not verified: the intent record stays
 for p in (intent_path + ".tmp", intent_path):
     try:
         os.remove(p)
     except FileNotFoundError:
         pass
-os.rmdir(priv)
+try:
+    os.rmdir(priv)
+except OSError:
+    pass
+os._exit(0 if gone(priv) else 7)
 """
 
 
@@ -271,7 +300,7 @@ class TestCgroup:
                 os.rmdir(self.path)
             except OSError:
                 pass
-            out["cgroup_removed"] = not os.path.exists(self.path)
+            out["cgroup_removed"] = gone(self.path)
         if self.enabled_io:
             try:
                 with open(CG_ROOT + "/cgroup.subtree_control", "w", encoding="ascii") as fh:
@@ -855,7 +884,7 @@ def run(args) -> dict:
         os.close(lock_fd)
         priv = ctl.get("priv") if isinstance(ctl, dict) else None
         return {"verdict": "NOT_RUN", "reason": "init_failed:%s: %s" % (type(exc).__name__, exc), "janitor_rc": rc,
-                "control_dir": priv, "control_dir_removed": None if priv is None else not os.path.exists(priv)}
+                "control_dir": priv, "control_dir_removed": None if priv is None else gone(priv)}
     try:
         man = os.path.join(work, "MANIFEST.sha256")
         shutil.copyfile(args.manifest, man)            # the private copy is what gets hashed and read
@@ -923,7 +952,7 @@ def run(args) -> dict:
         shutil.rmtree(work, ignore_errors=True)
 
         def host_clean() -> dict:
-            st = {"cgroup_removed": not os.path.exists(o.cg.path), "work_removed": not os.path.exists(work)}
+            st = {"cgroup_removed": gone(o.cg.path), "work_removed": gone(work)}
             if o.cg.before is not None:
                 st["controllers_restored"] = sorted(root_controllers()) == sorted(o.cg.before)
             else:
@@ -956,8 +985,8 @@ def run(args) -> dict:
                 td["janitor_still_running_pid"] = janitor.pid
             td["janitor_rc"] = janitor.returncode
         final = host_clean()
-        final["intent_removed"] = not os.path.exists(intent)
-        final["control_dir_removed"] = not os.path.exists(priv)
+        final["intent_removed"] = gone(intent)
+        final["control_dir_removed"] = gone(priv)
         td["control_dir"] = priv
         td["final"] = final
         if not all(final.values()):
