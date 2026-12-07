@@ -1,22 +1,26 @@
 """E2 load measurements on the production host (design rev. 16 §E2; Codex phase-3c protocol, inputs and E2
 design decisions of 2026-12-07; the user approved a temporary cgroup `+io` on 2026-12-07). Linux, root.
 
-The orchestrator (`run`) never does load work itself. It holds an exclusive run lock, owns a uniquely named
-test cgroup, starts a janitor that tears everything down if the orchestrator dies, watches the bot, and runs
-every step as a separate process placed in the test cgroup by a shell wrapper before exec:
+The orchestrator (`run`) never does load work itself. Order:
+  lock /tmp/pdj_e2.lock -> private work dir -> janitor (own session, inherits the lock fd, cleans up if the
+  orchestrator dies before it says `done`) -> pinned manifest (private copy hashed, then read) -> intent record
+  -> `+io` (only if absent) -> uniquely named test cgroup with verified limits -> watcher + baseline -> steps.
+Every step is a separate process placed into the test cgroup by a shell wrapper before exec.
 
-  preconditions (failure = NOT_RUN): free space, pinned manifest with the exact artifact file set, cgroup
-    limits verified by reading back (cpu.max 50000/100000, memory.max 512 MiB, io.max 8:0 10 MiB/s r+w),
-    baseline of >= 100 consecutive complete `tick complete` intervals under one active service identity,
-    close-journal coverage of the last 30 days and a non-zero peak, a contiguous 40-min capture of all 7 symbols
-  load (failure = E2_FAIL): paired off/on replay x1/x3 of the same capture, protection runs, checkpoint growth,
-    export stress at 3x the peak close rate
-  stop rules, checked every 0.5 s by the watcher and per mark by the journal reader: a gap > 2 x p99 since the
-    last mark, a new error line, a service identity/activity change, watcher loss, memory.max events, the 4 GiB
-    work-dir cap, the 2 h load limit. A stop kills the cgroup (cgroup.kill) at once.
-  verdict: E2_PASS only when every required measurement exists and meets its threshold.
+  preconditions (failure = NOT_RUN): free space, pinned manifest with the exact artifact file set, cgroup limits
+    read back (cpu.max 50000/100000, memory.max 512 MiB, io.max 8:0 10 MiB/s r+w) and readable memory.events,
+    >= 100 consecutive complete `tick complete` intervals under one active service identity, close-journal
+    coverage of 30 days and a non-zero peak, a contiguous 2400 s capture of all 7 symbols (a capture outage
+    without a stop rule is NOT_RUN too)
+  load (failure = E2_FAIL): paired off/on replay x1/x3 of the same capture prefix, protection runs (worker
+    stall, writer stall, synthetic overload), checkpoint growth, export stress at 3x the peak close rate
+  stop rules (watcher every 0.5 s, and before/after every step): a gap > 2 x p99 (judged per mark and against
+    the last mark), a new error line, a service identity/activity change, watcher loss, memory.events
+    max/oom/oom_kill growth or unreadable, 4 GiB work dir, 2 h load. A stop kills the cgroup at once.
+  verdict after teardown: E2_PASS only when every measurement exists and meets its threshold AND the cgroup is
+    gone, the root controllers equal the state before and the work dir is removed.
 
-  python3 -I pdj_e2.py run --artifact <services dir> --manifest <MANIFEST.sha256> --manifest-sha256 <hex>
+  python3 -I pdj_e2.py run --artifact <artifact>/src/services --manifest <MANIFEST.sha256> --manifest-sha256 <hex>
 """
 from __future__ import annotations
 
@@ -28,6 +32,7 @@ sys.path.insert(0, HERE)                              # works under python3 -I
 
 import hashlib       # noqa: E402
 import json          # noqa: E402
+import math          # noqa: E402
 import re            # noqa: E402
 import shutil        # noqa: E402
 import signal        # noqa: E402
@@ -48,9 +53,16 @@ GIB = 1024 ** 3
 LOAD_LIMIT_S = 2 * 3600
 BASELINE_MIN = 100
 CAPTURE_S = 2400
+MAX_CAPTURE_GAP_S = 5.0
 SYMBOLS = ("BTCUSDT", "ETHUSDT", "ADAUSDT", "BNBUSDT", "DOTUSDT", "SOLUSDT", "XRPUSDT")
 ARTIFACT_FILES = ("market_stream.py", "p0_8_plus_live_pipeline.py", "paper_trade_executor.py",
                   "p0_8_plus_shadow_evaluator.py", "paper_source_learning.py", "paper_decision_journal_v1.py")
+MEM_KEYS = ("max", "oom", "oom_kill")
+DISPATCH_MARGIN_NS = 5_000_000
+# (mode, speed, seconds of real time); x1 = first 600 s of the capture, x3 = first 1800 s in 600 s
+REPLAY_RUNS = (("off", 1, 600), ("on", 1, 600), ("off", 3, 600), ("on", 3, 600),
+               ("fault_worker", 3, 120), ("fault_writer", 3, 120), ("overload", 1, 60), ("checkpoint", 1, 0))
+EXPECTED_STOP = {"fault_worker": ("worker_stale", "worker_lag"), "fault_writer": ("writer_stale",)}
 LOCK = "/tmp/pdj_e2.lock"
 TICK_RE = re.compile(r"\[P0_8_PLUS_LIVE\] tick complete")
 ERROR_RE = re.compile(r"\[P0_8_PLUS_LIVE\] (tick failed|evaluate_symbol failed|open_paper_position failed)|"
@@ -65,35 +77,56 @@ class Fail(Exception):
     pass
 
 
+class StepFailed(Fail):
+    pass
+
+
 def nearest_rank(vals: List[float], q: float):
-    import math
     s = sorted(vals)
     return s[max(1, math.ceil(q * len(s))) - 1] if s else None
 
 
 def sha256(path: str) -> str:
+    h = hashlib.sha256()
     with open(path, "rb") as fh:
-        return hashlib.sha256(fh.read()).hexdigest()
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
 
 
-# ── cgroup with ownership, janitor for a crashed orchestrator ───────────────────────────────────────────
-JANITOR = r"""
-import os, sys, time
-orch, cg, enabled_io, done = int(sys.argv[1]), sys.argv[2], sys.argv[3] == "1", sys.argv[4]
-while True:
+def tail(path: str, n: int = 600) -> str:
     try:
-        os.kill(orch, 0)
-    except ProcessLookupError:
-        break
-    if os.path.exists(done):
-        sys.exit(0)
-    time.sleep(1)
-if os.path.isdir(cg):
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - n))
+            return fh.read(n).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def root_controllers() -> List[str]:
+    with open(CG_ROOT + "/cgroup.subtree_control", encoding="ascii") as fh:
+        return fh.read().split()
+
+
+# ── janitor: started before the first mutation; holds the run lock until cleanup is confirmed ───────────
+JANITOR = r"""
+import json, os, shutil, sys, time
+intent_path, work = sys.argv[1], sys.argv[2]
+data = sys.stdin.buffer.read()             # EOF without b"done" = the orchestrator died
+if data.strip() == b"done":
+    sys.exit(0)
+try:
+    intent = json.load(open(intent_path))
+except Exception:
+    intent = {}
+cg = intent.get("cgroup")
+if cg and cg.startswith("/sys/fs/cgroup/pdj_e2_") and os.path.isdir(cg):
     try:
         open(os.path.join(cg, "cgroup.kill"), "w").write("1")
     except OSError:
         pass
-    for _ in range(100):
+    for _ in range(200):
         try:
             if not open(os.path.join(cg, "cgroup.procs")).read().strip():
                 break
@@ -104,59 +137,73 @@ if os.path.isdir(cg):
         os.rmdir(cg)
     except OSError:
         pass
-if enabled_io:
+if intent.get("io_before") is False:
     try:
         open("/sys/fs/cgroup/cgroup.subtree_control", "w").write("-io")
     except OSError:
         pass
+shutil.rmtree(work, ignore_errors=True)
+try:
+    os.remove(intent_path)
+except OSError:
+    pass
 """
 
 
 class TestCgroup:
-    def __init__(self, work: str):
+    def __init__(self, intent_path: str):
         self.path = "%s/pdj_e2_%s" % (CG_ROOT, os.urandom(6).hex())
+        self.intent_path = intent_path
         self.owned = False
         self.enabled_io = False
-        self.done_flag = os.path.join(work, "janitor.done")
-        self.janitor: Optional[subprocess.Popen] = None
+        self.before: Optional[List[str]] = None
+
+    def _intent(self) -> None:
+        tmp = self.intent_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"cgroup": self.path, "io_before": "io" in (self.before or [])}, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self.intent_path)
 
     def setup(self) -> dict:
-        with open(CG_ROOT + "/cgroup.subtree_control", encoding="ascii") as fh:
-            before = fh.read().split()
-        if "io" not in before:
+        self.before = root_controllers()
+        self._intent()                                 # the janitor knows what to undo before anything changes
+        if "io" not in self.before:
             with open(CG_ROOT + "/cgroup.subtree_control", "w", encoding="ascii") as fh:
                 fh.write("+io")
             self.enabled_io = True
         os.mkdir(self.path)                            # unique name: never someone else's group
         self.owned = True
-        self.janitor = subprocess.Popen([sys.executable, "-I", "-c", JANITOR, str(os.getpid()), self.path,
-                                         "1" if self.enabled_io else "0", self.done_flag],
-                                        start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for name, value in (("cpu.max", CPU_MAX), ("memory.max", str(MEM_MAX)),
                             ("io.max", "%s rbps=%d wbps=%d" % (IO_DEV, IO_BPS, IO_BPS))):
             with open(os.path.join(self.path, name), "w", encoding="ascii") as fh:
                 fh.write(value)
-        got = {n: open(os.path.join(self.path, n), encoding="ascii").read().strip()
-               for n in ("cpu.max", "memory.max", "io.max")}
+        got = {}
+        for n in ("cpu.max", "memory.max", "io.max"):
+            with open(os.path.join(self.path, n), encoding="ascii") as fh:
+                got[n] = fh.read().strip()
         ok = (got["cpu.max"] == CPU_MAX and got["memory.max"] == str(MEM_MAX) and got["io.max"].startswith(IO_DEV)
               and "rbps=%d" % IO_BPS in got["io.max"] and "wbps=%d" % IO_BPS in got["io.max"])
         if not ok:
             raise NotRun("cgroup_limits_not_verified:%s" % got)
-        return {"cgroup": self.path, "root_subtree_before": before, "enabled_io": self.enabled_io, "limits": got}
+        return {"cgroup": self.path, "root_subtree_before": self.before, "enabled_io": self.enabled_io, "limits": got}
 
     def memory_events(self) -> dict:
-        try:
-            with open(os.path.join(self.path, "memory.events"), encoding="ascii") as fh:
-                return {k: int(v) for k, v in (line.split() for line in fh if line.strip())}
-        except OSError:
-            return {}
+        """All three counters or an exception: an unreadable file is never read as zero."""
+        with open(os.path.join(self.path, "memory.events"), encoding="ascii") as fh:
+            ev = {k: int(v) for k, v in (line.split() for line in fh if line.strip())}
+        missing = [k for k in MEM_KEYS if k not in ev]
+        if missing:
+            raise OSError("memory.events missing %s" % missing)
+        return ev
 
     def stats(self) -> dict:
-        out = {"memory.events": self.memory_events()}
-        for name in ("cpu.stat", "io.stat", "memory.peak"):
+        out = {}
+        for name in ("memory.events", "cpu.stat", "io.stat", "memory.peak"):
             try:
                 with open(os.path.join(self.path, name), encoding="ascii") as fh:
-                    out[name] = fh.read().strip()[:600]
+                    out[name] = fh.read(2000).strip()
             except OSError:
                 pass
         return out
@@ -171,10 +218,10 @@ class TestCgroup:
             pass
 
     def teardown(self) -> dict:
-        out = {"cgroup_removed": None, "io_reverted": None}
+        out = {"cgroup_removed": True, "controllers_restored": True}
         if self.owned:
             self.kill()
-            for _ in range(100):
+            for _ in range(200):
                 try:
                     with open(os.path.join(self.path, "cgroup.procs"), encoding="ascii") as fh:
                         if not fh.read().strip():
@@ -193,22 +240,22 @@ class TestCgroup:
                     fh.write("-io")
             except OSError:
                 pass
-            with open(CG_ROOT + "/cgroup.subtree_control", encoding="ascii") as fh:
-                out["io_reverted"] = "io" not in fh.read().split()
-        open(self.done_flag, "w").close()              # the janitor ends; nothing left for it
+        if self.before is not None:
+            out["controllers_after"] = root_controllers()
+            out["controllers_restored"] = sorted(out["controllers_after"]) == sorted(self.before)
         return out
 
     def spawn(self, cmd: List[str], cwd: str, stdout_path: str) -> subprocess.Popen:
         """The shell writes its own PID into the group, then execs: no Python code runs between fork and exec."""
         wrapper = 'echo $$ > "%s/cgroup.procs" && exec nice -n 19 ionice -c3 "$@"' % self.path
-        out = open(stdout_path, "w")
-        return subprocess.Popen(["sh", "-c", wrapper, "sh"] + cmd, cwd=cwd, stdout=out, stderr=subprocess.STDOUT)
+        with open(stdout_path, "w") as out:
+            return subprocess.Popen(["sh", "-c", wrapper, "sh"] + cmd, cwd=cwd, stdout=out, stderr=subprocess.STDOUT)
 
 
 # ── watcher ──────────────────────────────────────────────────────────────────────────────────────────────
 class Watcher:
-    """Journal reader thread + checks. A gap is judged when each mark arrives (so a later mark can never hide
-    an exceeded gap) and continuously against the last mark."""
+    """Journal reader thread + checks. A gap is judged when each mark arrives (a later mark can never hide an
+    exceeded gap) and continuously against the last mark."""
 
     def __init__(self, unit: str):
         self.unit = unit
@@ -275,37 +322,44 @@ class Watcher:
 
 
 class Orchestrator:
-    def __init__(self, args, work: str):
-        self.args, self.work = args, work
+    def __init__(self, work: str, intent_path: str):
+        self.work = work
         self.hb = os.path.join(work, "heartbeat")
         open(self.hb, "w").close()
-        self.cg = TestCgroup(work)
+        self.cg = TestCgroup(intent_path)
         self.watch: Optional[Watcher] = None
         self.load_deadline: Optional[float] = None
         self.mem0: dict = {}
         self.last_size_check = 0.0
 
-    def tick(self) -> None:
+    def tick(self, full: bool = False) -> None:
         os.utime(self.hb, None)
         self.watch.check()
-        ev = self.cg.memory_events()
-        for k in ("max", "oom", "oom_kill"):
-            if ev.get(k, 0) > self.mem0.get(k, 0):
+        try:
+            ev = self.cg.memory_events()
+        except (OSError, ValueError) as exc:
+            raise Fail("memory_events_unreadable:%s" % exc)
+        for k in MEM_KEYS:
+            if ev[k] > self.mem0[k]:
                 raise Fail("memory_limit_event:%s" % k)
         if self.load_deadline is not None and time.monotonic() > self.load_deadline:
             raise Fail("load_over_2h")
-        if time.monotonic() - self.last_size_check > 5:
+        if full or time.monotonic() - self.last_size_check > 5:
             self.last_size_check = time.monotonic()
             used = sum(os.lstat(os.path.join(dp, f)).st_size for dp, _d, fs in os.walk(self.work) for f in fs)
             if used > WORK_CAP:
                 raise Fail("work_dir_over_4GiB")
 
-    def step(self, name: str, argv: List[str], limit_s: float, cwd: Optional[str] = None) -> dict:
-        """Run one step process in the cgroup; the watcher keeps checking every 0.5 s while it runs."""
+    def step(self, name: str, argv: List[str], limit_s: float) -> dict:
+        """Run one step process in the cgroup; full checks before and after, the watcher every 0.5 s."""
         out = os.path.join(self.work, "step_%s.json" % name)
         log = os.path.join(self.work, "step_%s.log" % name)
+        for p in (out, log):
+            if os.path.lexists(p):
+                os.remove(p)
+        self.tick(full=True)
         proc = self.cg.spawn([sys.executable, "-I", os.path.join(self.work, "pdj_e2.py"), "step", name, out, self.hb]
-                             + argv, cwd=cwd or self.work, stdout_path=log)
+                             + argv, cwd=self.work, stdout_path=log)
         deadline = time.monotonic() + limit_s
         try:
             while proc.poll() is None:
@@ -313,12 +367,12 @@ class Orchestrator:
                 if time.monotonic() > deadline:
                     raise Fail("%s_over_time_limit" % name)
                 time.sleep(0.5)
+            self.tick(full=True)
         except BaseException:
             self.cg.kill()
             raise
         if proc.returncode != 0 or not os.path.exists(out):
-            tail = open(log, encoding="utf-8", errors="replace").read()[-600:] if os.path.exists(log) else ""
-            raise Fail("%s_failed_rc_%s:%s" % (name, proc.returncode, tail))
+            raise StepFailed("%s_failed_rc_%s:%s" % (name, proc.returncode, tail(log)))
         with open(out, encoding="utf-8") as fh:
             return json.load(fh)
 
@@ -379,27 +433,63 @@ def s_peak(out: str, hb: str, unit: str) -> dict:
             "covers_30d": bool(first is not None and first <= now - 30 * 86400)}
 
 
+def valid_quote(d: dict) -> bool:
+    try:
+        b, a, bq, aq = float(d["b"]), float(d["a"]), float(d["B"]), float(d["A"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return d.get("s") in SYMBOLS and all(math.isfinite(x) for x in (b, a, bq, aq)) and 0 < b <= a and bq >= 0 <= aq
+
+
 def s_capture(out: str, hb: str, seconds: str) -> dict:
+    """Contiguous capture: any invalid message, reconnect need or gap > 5 s ends the step with rc != 0."""
     import websocket
     path = os.path.join(os.path.dirname(out), "capture.jsonl")
     url = "wss://stream.binance.com:9443/stream?streams=" + "/".join(s.lower() + "@bookTicker" for s in SYMBOLS)
-    ws = websocket.create_connection(url, timeout=10)
-    seq, end, per, last, max_gap = 0, time.monotonic() + float(seconds), {}, None, 0
+    ws = websocket.create_connection(url, timeout=MAX_CAPTURE_GAP_S)
+    seq, per, first, last, max_gap = 0, {}, None, None, 0
+    marks = {60: None, 360: None, 600: None, 1800: None}   # overload seed, x3 faults, x1, x3
+    end = time.monotonic() + float(seconds)
     with open(path, "w", encoding="utf-8") as fh:
         while time.monotonic() < end:
             hb_ok(hb)
-            d = json.loads(ws.recv()).get("data") or {}
+            d = json.loads(ws.recv()).get("data") or {}  # a timeout (gap > 5 s) raises: rc != 0
             now = time.monotonic_ns()
-            seq += 1
+            if not valid_quote(d):
+                raise SystemExit("capture_invalid_message")
+            first = now if first is None else first
             if last is not None:
                 max_gap = max(max_gap, now - last)
             last = now
-            per[d.get("s")] = per.get(d.get("s"), 0) + 1
-            fh.write(json.dumps({"seq": seq, "mono_ns": now, "sym": d.get("s"), "b": d.get("b"), "a": d.get("a"),
-                                 "B": d.get("B"), "A": d.get("A")}) + "\n")
+            seq += 1
+            per[d["s"]] = per.get(d["s"], 0) + 1
+            for span in marks:                        # count of lines within each replay prefix
+                if now - first <= span * 1_000_000_000:
+                    marks[span] = seq
+            fh.write(json.dumps({"seq": seq, "mono_ns": now, "sym": d["s"], "b": d["b"], "a": d["a"],
+                                 "B": d["B"], "A": d["A"]}) + "\n")
     ws.close()
-    return {"lines": seq, "per_symbol": per, "max_gap_s": max_gap / 1e9, "seconds": float(seconds),
-            "bytes": os.path.getsize(path), "sha256": sha256(path)}
+    return {"lines": seq, "per_symbol": per, "max_gap_s": max_gap / 1e9, "span_s": (last - first) / 1e9,
+            "prefix_lines": {str(k): v for k, v in marks.items()}, "bytes": os.path.getsize(path),
+            "sha256": sha256(path)}
+
+
+def read_manifest(manifest: str) -> dict:
+    posts = {}
+    with open(manifest, encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.split()
+            if not parts:
+                continue
+            name = parts[0]
+            if name != os.path.basename(name) or name in (".", "..") or name in posts:
+                raise SystemExit("manifest_bad_name:" + name)
+            if not parts[-1].startswith("post="):
+                raise SystemExit("manifest_no_post:" + name)
+            posts[name] = parts[-1].split("=", 1)[1]
+    if tuple(sorted(posts)) != tuple(sorted(ARTIFACT_FILES)):
+        raise SystemExit("manifest_file_set:%s" % sorted(posts))
+    return posts
 
 
 def s_code(out: str, hb: str, root: str, artifact: str, manifest: str) -> dict:
@@ -427,39 +517,42 @@ def s_code(out: str, hb: str, root: str, artifact: str, manifest: str) -> dict:
         if os.path.islink(target):
             raise SystemExit("artifact_target_is_link:" + name)
         shutil.copyfile(src, target)
+        if sha256(target) != digest:
+            raise SystemExit("artifact_copy_mismatch:" + name)
     return {"code_files": n, "artifact": posts}
 
 
-def read_manifest(manifest: str) -> dict:
-    posts = {}
-    with open(manifest, encoding="utf-8") as fh:
-        for line in fh:
-            parts = line.split()
-            if not parts:
-                continue
-            name = parts[0]
-            if name != os.path.basename(name) or name in (".", ".."):
-                raise SystemExit("manifest_bad_name:" + name)
-            posts[name] = parts[-1].split("=", 1)[1]
-    if tuple(sorted(posts)) != tuple(sorted(ARTIFACT_FILES)):
-        raise SystemExit("manifest_file_set:%s" % sorted(posts))
-    return posts
+ISOLATE = r"""
+set -e
+D="$1"; shift
+mount -t tmpfs -o size=1m,mode=000 tmpfs /opt
+mount -t tmpfs -o size=1m,mode=000 tmpfs /run/systemd
+mount --bind "$D" "$D"
+for m in $(awk '{print $5}' /proc/self/mountinfo | sort -r -u); do
+  [ "$m" = "$D" ] || mount -o remount,bind,ro "$m" 2>/dev/null || true
+done
+cd "$D"
+exec "$@"
+"""
 
 
-def s_replay(out: str, hb: str, mode: str, speed: str, seconds: str, code: str, capture: str, manifest: str) -> dict:
-    """One replay run in the 3b isolation + --net: everything read-only except the run's own directory."""
+def s_replay(out: str, hb: str, mode: str, speed: str, seconds: str, code: str, capture: str, manifest: str,
+             prefix_lines: str) -> dict:
+    """One replay run in the 3b isolation + --net. Every mount is remounted read-only except the run's own
+    directory; the driver verifies that from mountinfo before importing any bot code."""
     run_dir = os.path.join(os.path.dirname(out), "run_%s_x%s" % (mode, speed))
     shutil.copytree(code, run_dir)
     inner_out = os.path.join(run_dir, "result.json")
-    inner = ("mount --bind '{d}' '{d}' && mount -o remount,bind,ro / && "
-             "mount -t tmpfs -o size=1m,mode=000 tmpfs /opt && mount -t tmpfs -o size=1m,mode=000 tmpfs /run/systemd && "
-             "cd '{d}' && exec timeout -s KILL {t} python3 -I '{drv}' {m} {s} {sec} '{cap}' '{o}' '{hb}' '{man}'").format(
-        d=run_dir, t=int(seconds) + 900, drv=os.path.join(os.path.dirname(out), "pdj_e2_replay.py"), m=mode, s=speed,
-        sec=seconds, cap=capture, o=inner_out, hb=hb, man=manifest)
-    rc = subprocess.run(["unshare", "--pid", "--fork", "--mount", "--mount-proc", "--net", "--propagation", "private",
-                         "--", "sh", "-c", inner]).returncode
-    res = json.load(open(inner_out)) if os.path.exists(inner_out) else {"error": "no_result"}
-    res["rc"] = rc
+    drv = os.path.join(os.path.dirname(out), "pdj_e2_replay.py")
+    cmd = ["unshare", "--pid", "--fork", "--mount", "--mount-proc", "--net", "--propagation", "private", "--",
+           "sh", "-c", ISOLATE, "sh", run_dir,
+           "timeout", "-s", "KILL", str(int(seconds) + 900),
+           "python3", "-I", drv, mode, speed, seconds, capture, inner_out, hb, manifest, prefix_lines]
+    rc = subprocess.run(cmd).returncode
+    if rc != 0 or not os.path.exists(inner_out):
+        raise SystemExit("replay_%s_x%s_rc_%s_result_%s" % (mode, speed, rc, os.path.exists(inner_out)))
+    with open(inner_out, encoding="utf-8") as fh:
+        res = json.load(fh)
     shutil.rmtree(run_dir, ignore_errors=True)
     return res
 
@@ -467,17 +560,17 @@ def s_replay(out: str, hb: str, mode: str, speed: str, seconds: str, code: str, 
 WRITER = r"""
 import json, os, signal, sqlite3, sys, time
 closes, cache, js, hb, interval, status = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5]), sys.argv[6]
-state = {"done": 0, "failed": 0, "started": time.time(), "stop": False}
+state = {"done": 0, "failed": 0, "times": [], "stop": False}
 signal.signal(signal.SIGTERM, lambda *a: state.update(stop=True))
-def publish():
+def publish(final=False):
     tmp = status + ".tmp"
     with open(tmp, "w") as fh:
-        json.dump({k: v for k, v in state.items() if k != "stop"} | {"t": time.time()}, fh)
+        json.dump({"done": state["done"], "failed": state["failed"], "times": state["times"], "final": final}, fh)
     os.replace(tmp, status)
-i = 0
+start, i = time.monotonic(), 0
 while not state["stop"]:
     if time.time() - os.stat(hb).st_mtime > 5:
-        break
+        sys.exit(3)
     i += 1
     tid = "e2_stress_%d" % i
     try:
@@ -500,14 +593,16 @@ while not state["stop"]:
             json.dump({"n": i}, fh)
         os.replace(tmp, js)
         state["done"] += 1
+        state["times"].append(time.monotonic())
+        publish()
     except Exception as exc:
         state["failed"] += 1
         sys.stderr.write("FAILED %r\n" % exc)
-    publish()
-    end = time.monotonic() + interval
-    while time.monotonic() < end and not state["stop"]:
+        publish()
+    nxt = start + i * interval                 # absolute schedule: no drift
+    while time.monotonic() < nxt and not state["stop"]:
         time.sleep(0.1)
-publish()
+publish(final=True)
 """
 
 
@@ -521,7 +616,7 @@ def s_stress(out: str, hb: str, unit: str, peak: str, exports: str) -> dict:
          "json": os.path.join(sd, "positions.json")}
     for key in ("closes", "cache"):
         if not watched_copy(paths[key], f[key], svc["MainPID"], 30, hb)["ok"]:
-            return {"ok": False, "reason": "copy_failed:" + key}
+            raise SystemExit("stress_copy_failed:" + key)
     with open(f["json"], "wb") as fh:
         fh.write(lc.read_json_once(paths["json"]))
     for key, table in (("closes", "paper_close_journal"), ("cache", "closed_trades")):     # doubled test copies
@@ -539,24 +634,36 @@ def s_stress(out: str, hb: str, unit: str, peak: str, exports: str) -> dict:
     script = os.path.join(sd, "writer.py")
     with open(script, "w", encoding="utf-8") as fh:
         fh.write(WRITER)
-    err = open(os.path.join(sd, "writer.err"), "w")
-    writer = subprocess.Popen([sys.executable, "-I", script, f["closes"], f["cache"], f["json"], hb, str(interval),
-                               status], stderr=err)
+    err_path = os.path.join(sd, "writer.err")
+    with open(err_path, "w") as err:
+        writer = subprocess.Popen([sys.executable, "-I", script, f["closes"], f["cache"], f["json"], hb,
+                                   str(interval), status], stderr=err)
     t_wait = time.monotonic() + 60
-    while not os.path.exists(status):                 # readiness: the first confirmed close
+
+    def wstat():
+        with open(status, encoding="utf-8") as fh:
+            return json.load(fh)
+    while True:                                       # readiness: the first confirmed close, no failure
         hb_ok(hb)
+        if os.path.exists(status):
+            st0 = wstat()
+            if st0["failed"]:
+                writer.kill()
+                raise SystemExit("writer_failed_before_exports")
+            if st0["done"] >= 1:
+                break
         if writer.poll() is not None or time.monotonic() > t_wait:
-            return {"ok": False, "reason": "writer_not_ready"}
+            writer.kill()
+            raise SystemExit("writer_not_ready")
         time.sleep(0.2)
-    first = json.load(open(status))
     results = []
     t0 = time.monotonic()
     for n in range(int(exports)):
         hb_ok(hb)
         if writer.poll() is not None:
-            return {"ok": False, "reason": "writer_died_during_exports", "exports_done": n}
+            raise SystemExit("writer_died_during_exports_at_%d" % n)
         rec, ok = [], False
-        for attempt in range(1, 6):                    # five attempts for the whole export, JSON included
+        for _attempt in range(5):                      # five attempts for the whole export, JSON included
             item = {}
             try:
                 item["json"] = len(lc.read_json_once(f["json"]))
@@ -583,18 +690,24 @@ def s_stress(out: str, hb: str, unit: str, peak: str, exports: str) -> dict:
                 break
             time.sleep(1.0)
         results.append({"n": n, "ok": ok, "attempts": rec})
-    elapsed = time.monotonic() - t0
+    t1 = time.monotonic()
     writer.send_signal(signal.SIGTERM)
-    writer.wait(timeout=60)
-    err.close()
-    final = json.load(open(status))
-    closes_during = final["done"] - first["done"]
-    return {"ok": True, "sizes_doubled": sizes, "target_closes_per_h": target_per_h,
-            "achieved_closes_per_h": closes_during * 3600.0 / elapsed if elapsed else None,
-            "closes_during_exports": closes_during, "writer_failed": final["failed"],
-            "writer_failed_lines": open(os.path.join(sd, "writer.err")).read().count("FAILED"),
-            "exports": len(results), "succeeded_within_5": sum(1 for r in results if r["ok"]),
-            "elapsed_s": elapsed, "per_export": results}
+    try:
+        rc = writer.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        writer.kill()
+        rc = "timeout"
+    final = wstat()
+    in_window = [t for t in final["times"] if t0 <= t <= t1]
+    window = t1 - t0
+    required = max(1, int(window // interval) - 1)
+    with open(err_path, encoding="utf-8", errors="replace") as fh:
+        failed_lines = fh.read().count("FAILED")
+    return {"sizes_doubled": sizes, "target_closes_per_h": target_per_h, "interval_s": interval,
+            "window_s": window, "closes_in_window": len(in_window), "closes_required": required,
+            "writer_rc": rc, "writer_final": final["final"], "writer_failed": final["failed"],
+            "writer_failed_lines": failed_lines, "exports": len(results),
+            "succeeded_within_5": sum(1 for r in results if r["ok"]), "per_export": results}
 
 
 STEPS = {"peak": s_peak, "capture": s_capture, "code": s_code, "replay": s_replay, "stress": s_stress}
@@ -605,90 +718,123 @@ def verdict(r: dict) -> List[str]:
     """Every required measurement present and within its threshold; returns the failed checks."""
     bad = []
     rp = r.get("replay", {})
-    for x in ("1", "3"):
+    prefix = r.get("capture", {}).get("prefix_lines", {})
+    for x, span in (("1", "600"), ("3", "1800")):
         off, on = rp.get("off_x" + x, {}), rp.get("on_x" + x, {})
-        if "error" in off or "error" in on or not off.get("dispatch_ns") or not on.get("dispatch_ns"):
+        if not off.get("dispatch_ns") or not on.get("dispatch_ns"):
             bad.append("replay_x%s_missing" % x)
             continue
-        if off.get("ticks") != on.get("ticks") or on.get("ticks") != on.get("expected_ticks"):
-            bad.append("replay_x%s_inputs_differ" % x)
-        if on["dispatch_ns"]["p99"] > off["dispatch_ns"]["p99"] + 5_000_000:
+        if not (off.get("ticks") == on.get("ticks") == prefix.get(span)) or not off.get("input_ok") \
+                or not on.get("input_ok"):
+            bad.append("replay_x%s_input_not_the_capture_prefix" % x)
+        if on["dispatch_ns"]["p99"] > off["dispatch_ns"]["p99"] + DISPATCH_MARGIN_NS:
             bad.append("replay_x%s_p99_over_base_plus_5ms" % x)
         if not on.get("rate_ok") or not off.get("rate_ok"):
-            bad.append("replay_x%s_rate_not_reached" % x)
+            bad.append("replay_x%s_rate" % x)
         j = on.get("journal", {})
-        if j.get("stopped_before_end") or j.get("drops"):
+        if j.get("stopped_reason") or j.get("drops") or j.get("faults"):
             bad.append("replay_x%s_journal_not_clean" % x)
-        if not on.get("origin_ok"):
+        if not on.get("origin_ok") or not off.get("origin_ok"):
             bad.append("replay_x%s_dispatch_origin" % x)
-    for mode in ("fault_worker_x3", "fault_writer_x3", "overload_x20"):
-        res = rp.get(mode, {})
-        if "error" in res or not res.get("protection_triggered") or not res.get("dispatch_bounded"):
-            bad.append(mode + "_protection")
+    base3 = (rp.get("off_x3", {}).get("dispatch_ns") or {}).get("p99")
+    for key, mode in (("fault_worker_x3", "fault_worker"), ("fault_writer_x3", "fault_writer"),
+                      ("overload_x1", "overload")):
+        res = rp.get(key, {})
+        j = res.get("journal", {})
+        if mode in EXPECTED_STOP:
+            reacted = j.get("stopped_reason") in EXPECTED_STOP[mode]
+        else:
+            reacted = bool(j.get("drops")) and j.get("stopped_reason") in (None, "worker_lag")
+        if not reacted:
+            bad.append(mode + "_expected_reaction_missing")
+        p99 = (res.get("dispatch_ns") or {}).get("p99")
+        if base3 is None or p99 is None or p99 > base3 + DISPATCH_MARGIN_NS:
+            bad.append(mode + "_dispatch_not_bounded")
+        if not res.get("origin_ok"):
+            bad.append(mode + "_dispatch_origin")
     cp = rp.get("checkpoint_x1", {})
     for name in ("batch_2MiB", "scattered_500"):
         if not cp.get(name, {}).get("ok"):
             bad.append("checkpoint_" + name)
-    proj = rp.get("on_x1", {}).get("projection_60d_bytes")
+    on1 = rp.get("on_x1", {})
+    if not on1.get("paths_complete_ok"):
+        bad.append("projection_paths_not_complete")
+    proj = on1.get("projection_60d_bytes")
     if proj is None or proj > 3 * GIB:
         bad.append("projection_over_3GiB_or_missing")
     st = r.get("export_stress", {})
-    if not st.get("ok") or st.get("succeeded_within_5", 0) < 95 or st.get("exports") != 100:
+    if st.get("exports") != 100 or st.get("succeeded_within_5", 0) < 95:
         bad.append("exports_below_95_of_100")
-    if st.get("writer_failed") or st.get("writer_failed_lines") or not st.get("closes_during_exports"):
-        bad.append("writer_failed_or_idle")
-    if st.get("achieved_closes_per_h") is None or st["achieved_closes_per_h"] < 0.9 * st.get("target_closes_per_h", 1):
+    if st.get("writer_failed") != 0 or st.get("writer_failed_lines") != 0 or st.get("writer_rc") != 0 \
+            or not st.get("writer_final"):
+        bad.append("writer_failed_or_unclean_end")
+    if st.get("closes_in_window", 0) < st.get("closes_required", 1):
         bad.append("writer_rate_below_3x_peak")
     return bad
 
 
 def run(args) -> dict:
+    import fcntl
     report: dict = {"started_wall": time.time()}
     lock_fd = os.open(LOCK, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-    import fcntl
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        os.close(lock_fd)
         return {"verdict": "NOT_RUN", "reason": "another_e2_run_holds_the_lock"}
     work = tempfile.mkdtemp(prefix="pdj_e2_", dir="/tmp")
     os.chmod(work, 0o700)
-    o = Orchestrator(args, work)
+    intent = work + ".intent"                          # outside the work dir: survives its removal by the janitor
+    janitor = subprocess.Popen([sys.executable, "-I", "-c", JANITOR, intent, work], stdin=subprocess.PIPE,
+                               pass_fds=(lock_fd,), start_new_session=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    o = Orchestrator(work, intent)
     try:
-        if sha256(args.manifest) != args.manifest_sha256:
+        man = os.path.join(work, "MANIFEST.sha256")
+        shutil.copyfile(args.manifest, man)            # the private copy is what gets hashed and read
+        if sha256(man) != args.manifest_sha256:
             raise NotRun("manifest_not_pinned")
-        read_manifest(args.manifest)
+        try:
+            read_manifest(man)
+        except SystemExit as exc:
+            raise NotRun(str(exc))
         for f in ("pdj_e2.py", "pdj_e2_replay.py", "pdj_linux_copy.py", "pdj_export.py"):
             shutil.copyfile(os.path.join(HERE, f), os.path.join(work, f))
-        shutil.copyfile(args.manifest, os.path.join(work, "MANIFEST.sha256"))
         if shutil.disk_usage("/tmp").free < 6 * GIB + 4 * GIB + 256 * 1024 ** 2:
             raise NotRun("free_space_below_reserve")
         report["cgroup"] = o.cg.setup()
-        o.mem0 = o.cg.memory_events()
+        try:
+            o.mem0 = o.cg.memory_events()
+        except (OSError, ValueError) as exc:
+            raise NotRun("memory_events_unreadable:%s" % exc)
         o.watch = Watcher(args.unit)
         report["baseline"] = o.watch.baseline(args.baseline_timeout)
         o.load_deadline = time.monotonic() + LOAD_LIMIT_S
         report["peak"] = o.step("peak", [args.unit], 1800)
-        if not report["peak"].get("ok") or not report["peak"].get("covers_30d") or not report["peak"]["peak_per_3600s"]:
-            raise NotRun("peak_precondition:%s" % {k: report["peak"].get(k) for k in ("ok", "covers_30d", "peak_per_3600s")})
-        report["capture"] = o.step("capture", [str(CAPTURE_S)], CAPTURE_S + 300)
+        pk = report["peak"]
+        if not pk.get("ok") or not pk.get("covers_30d") or not pk.get("peak_per_3600s"):
+            raise NotRun("peak_precondition:%s" % {k: pk.get(k) for k in ("ok", "covers_30d", "peak_per_3600s")})
+        try:
+            report["capture"] = o.step("capture", [str(CAPTURE_S)], CAPTURE_S + 300)
+        except StepFailed as exc:
+            raise NotRun("capture_outage:%s" % exc)
         cap = report["capture"]
-        if set(cap["per_symbol"]) != set(SYMBOLS) or cap["max_gap_s"] > 5 or cap["lines"] == 0:
+        if (set(cap["per_symbol"]) != set(SYMBOLS) or cap["max_gap_s"] > MAX_CAPTURE_GAP_S
+                or cap["span_s"] < CAPTURE_S - 2 * MAX_CAPTURE_GAP_S
+                or not all(cap["prefix_lines"].get(k) for k in ("60", "360", "600", "1800"))):
             raise NotRun("capture_not_contiguous_or_incomplete")
-        report["code"] = o.step("code", [args.root, args.artifact, os.path.join(work, "MANIFEST.sha256")], 1200)
+        report["code"] = o.step("code", [args.root, args.artifact, man], 1200)
         code = os.path.join(work, "code")
         capture = os.path.join(work, "capture.jsonl")
+        prefix = json.dumps(cap["prefix_lines"])
         report["replay"] = {}
-        for mode, speed, seconds in (("off", 1, 600), ("on", 1, 600), ("off", 3, 600), ("on", 3, 600),
-                                     ("fault_worker", 3, 120), ("fault_writer", 3, 120), ("overload", 20, 60),
-                                     ("checkpoint", 1, 0)):
+        for mode, speed, seconds in REPLAY_RUNS:
             report["replay"]["%s_x%d" % (mode, speed)] = o.step(
-                "replay", [mode, str(speed), str(seconds), code, capture, os.path.join(work, "MANIFEST.sha256")],
-                seconds + 1800)
-        report["export_stress"] = o.step("stress", [args.unit, str(report["peak"]["peak_per_3600s"]), "100"], 3600)
+                "replay", [mode, str(speed), str(seconds), code, capture, man, prefix], seconds + 1800)
+        report["export_stress"] = o.step("stress", [args.unit, str(pk["peak_per_3600s"]), "100"], 3600)
         o.watch.check()
-        failed = verdict(report)
-        report["failed_checks"] = failed
-        report["verdict"] = "E2_PASS" if not failed else "E2_FAIL"
+        report["failed_checks"] = verdict(report)
+        report["verdict"] = "E2_PASS" if not report["failed_checks"] else "E2_FAIL"
     except NotRun as exc:
         report["verdict"], report["reason"] = "NOT_RUN", str(exc)
         o.cg.kill()
@@ -700,7 +846,7 @@ def run(args) -> dict:
         o.cg.kill()
     finally:
         report["cgroup_stats"] = o.cg.stats() if o.cg.owned else None
-        report["teardown"] = o.cg.teardown()
+        report["teardown"] = td = o.cg.teardown()
         if o.watch is not None:
             report["errors_seen"] = o.watch.errors[:10]
             try:
@@ -708,7 +854,20 @@ def run(args) -> dict:
             except OSError:
                 pass
         shutil.rmtree(work, ignore_errors=True)
-        report["work_removed"] = not os.path.exists(work)
+        td["work_removed"] = not os.path.exists(work)
+        try:
+            os.remove(intent)
+        except OSError:
+            pass
+        td["intent_removed"] = not os.path.exists(intent)
+        if not (td["cgroup_removed"] and td["controllers_restored"] and td["work_removed"]):
+            if report.get("verdict") == "E2_PASS":
+                report["verdict"] = "E2_FAIL"
+            report.setdefault("failed_checks", []).append("teardown_not_confirmed")
+        try:                                               # cleanup confirmed: release the janitor, then the lock
+            janitor.communicate(b"done", timeout=30)
+        except Exception:                                  # noqa: BLE001
+            pass
         report["ended_wall"] = time.time()
         os.close(lock_fd)
     return report

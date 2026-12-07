@@ -1,25 +1,37 @@
 """E2 replay driver, run by pdj_e2.py (step `replay`) inside the 3b isolation (own PID + mount namespace,
---net, root read-only except the run's own directory, /opt and /run/systemd hidden) with cwd = a private
-test copy of the bot code plus the approved artifact, inside the test cgroup.
+--net, every mount read-only except the run's own directory, /opt and /run/systemd hidden) with cwd = a
+private test copy of the bot code plus the approved artifact, inside the test cgroup.
 
-  python3 -I pdj_e2_replay.py <mode> <speed> <seconds> <capture.jsonl> <out.json> <heartbeat> <manifest>
+  python3 -I pdj_e2_replay.py <mode> <speed> <seconds> <capture.jsonl> <out.json> <heartbeat> <manifest> <prefix>
 
-modes: off | on (paired, same input) | fault_worker | fault_writer | overload | checkpoint
+modes: off | on (paired, same capture prefix) | fault_worker | fault_writer | overload (synthetic) | checkpoint
+Exit code 0 only with a written result; any problem -> rc != 0 (the step fails at once).
 """
 import hashlib
 import json
 import math
 import os
 import random
+import struct
 import sys
 import threading
 import time
 
-sys.path.insert(0, os.getcwd())                      # the test code copy (cwd), never the production tree
+RUN_DIR = os.path.realpath(os.getcwd())
+sys.path.insert(0, RUN_DIR)                           # the test code copy (cwd), never the production tree
 
 HB_MAX = 5.0
-GIB = 1024 ** 3
 MIB = 1024 ** 2
+NS = 1_000_000_000
+SYMBOLS = ("BTCUSDT", "ETHUSDT", "ADAUSDT", "BNBUSDT", "DOTUSDT", "SOLUSDT", "XRPUSDT")
+ATTEMPTS_PER_DAY = 20000                              # design rev. 16 §E2 estimate: <= 20 000 attempts/day
+PATHS_PER_DAY = 300                                   # and 300 paths/day
+HOLD_S = 300                                          # capture-time hold of a synthetic position
+CLOSE_MARGIN_S = 120                                  # completion margin after the close (holdback 30 s + slack)
+
+
+class Abort(Exception):
+    pass
 
 
 def hb_ok(hb):
@@ -30,6 +42,21 @@ def hb_ok(hb):
 def nearest(vals, q):
     s = sorted(vals)
     return s[max(1, math.ceil(q * len(s))) - 1] if s else None
+
+
+def isolation_ok():
+    """Every mount read-only except the bind mount of this run's directory; /opt an empty hidden tmpfs."""
+    rw = []
+    with open("/proc/self/mountinfo", encoding="utf-8") as fh:
+        for line in fh:
+            f = line.split()
+            mp, opts = f[4], f[5].split(",")
+            if "rw" in opts and mp != RUN_DIR:
+                rw.append(mp)
+    if rw:
+        raise Abort("isolation_rw_mounts:%s" % rw[:10])
+    if os.listdir("/opt"):
+        raise Abort("isolation_opt_visible")
 
 
 def manifest_posts(path):
@@ -47,26 +74,43 @@ def origin_ok(module, name, posts):
     path = os.path.realpath(module.__file__)
     with open(path, "rb") as fh:
         digest = hashlib.sha256(fh.read()).hexdigest()
-    return path.startswith(os.path.realpath(os.getcwd()) + os.sep) and digest == posts.get(name), path, digest
+    return path.startswith(RUN_DIR + os.sep) and digest == posts.get(name), path, digest
 
 
-def load_capture(path, span_ns):
-    out, first = [], None
+def valid(r):
+    try:
+        b, a, bq, aq = float(r["b"]), float(r["a"]), float(r["B"]), float(r["A"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if r.get("sym") not in SYMBOLS or not all(math.isfinite(x) for x in (b, a, bq, aq)) or not 0 < b <= a:
+        return None
+    return b, a, bq, aq
+
+
+def load_prefix(path, span_s, expected):
+    """The capture prefix [0, span_s]: contiguous seq from 1, every line valid, count = the capture's own count."""
+    out, first, seq = [], None, 0
     with open(path, encoding="utf-8") as fh:
         for line in fh:
             r = json.loads(line)
+            seq += 1
+            if r.get("seq") != seq:
+                raise Abort("capture_seq_gap_at_%d" % seq)
             first = r["mono_ns"] if first is None else first
-            if r["mono_ns"] - first > span_ns:
+            off = r["mono_ns"] - first
+            if off > span_s * NS:
                 break
-            try:
-                out.append((r["mono_ns"] - first, r["sym"], float(r["b"]), float(r["a"]), float(r["B"]), float(r["A"])))
-            except (TypeError, ValueError):
-                continue
+            v = valid(r)
+            if v is None:
+                raise Abort("capture_invalid_line_%d" % seq)
+            out.append((off, r["sym"]) + v)
+    if len(out) != expected:
+        raise Abort("capture_prefix_count_%d_expected_%s" % (len(out), expected))
     return out
 
 
 class TimedLock:
-    """Wraps the journal lock: records how long every acquire waited (producer and consumer side)."""
+    """Wraps the journal lock: records how long every acquire waited."""
 
     def __init__(self, inner, sink):
         self.inner, self.sink = inner, sink
@@ -92,12 +136,13 @@ def db_bytes(path):
     return sum(os.path.getsize(path + s) for s in ("", "-wal", "-shm") if os.path.exists(path + s))
 
 
-def side_activity(pdj, stop, speed, mids, counts):
-    """Pipeline-like marks: per symbol a boundary + attempt every 60 s; every 10th round an opened attempt with
-    an open copy (a path) on BTCUSDT, closed 300 s later (all scaled by speed)."""
-    seq, n, pending = 0, 0, []
+def side_activity(pdj, stop, speed, total_s, mids, counts):
+    """Pipeline-like marks: per symbol a boundary + attempt every 60 s (capture time); every 2nd round an opened
+    attempt with an open copy on BTCUSDT while a 300 s hold and its completion still fit in the run."""
+    seq, n, pending, t_start = 0, 0, [], time.monotonic()
     while not stop.is_set():
         n += 1
+        elapsed_capture = (time.monotonic() - t_start) * speed
         for sym in list(mids):
             seq += 1
             ref = {"run_id": 1, "attempt_seq": seq, "side_sign": 1, "reference_price": mids[sym],
@@ -105,7 +150,8 @@ def side_activity(pdj, stop, speed, mids, counts):
                    "regime": "BULL_TREND", "gross_expected_move_bps": 12.0, "uncertainty_buffer_bps": 3.0}
             pdj.boundary(sym, ref)
             m0, wall, m1 = time.monotonic_ns(), time.time(), time.monotonic_ns()
-            opened = (n % 10 == 0 and sym == "BTCUSDT")
+            opened = (sym == "BTCUSDT" and n % 2 == 1
+                      and total_s - elapsed_capture >= HOLD_S + CLOSE_MARGIN_S)
             tid = "E2-%d" % seq if opened else None
             pdj.put_attempt({"attempt_seq": seq, "run_id": 1, "symbol": sym, "strategy_id": "e2",
                              "status": "opened" if opened else "blocked", "trade_id": tid,
@@ -113,72 +159,67 @@ def side_activity(pdj, stop, speed, mids, counts):
             counts["attempts"] += 1
             if opened:
                 pdj.put_open({"trade_id": tid, "symbol": sym, "side": "BUY", "entry_price": mids[sym],
-                              "entry_ts": wall, "effective_hold_s": 300})
+                              "entry_ts": wall, "effective_hold_s": HOLD_S})
                 counts["opens"] += 1
-                pending.append((time.monotonic() + 300 / speed, tid))
+                pending.append((time.monotonic() + HOLD_S / speed, tid))
         for due, tid in list(pending):
             if time.monotonic() >= due:
                 pdj.put_close({"trade_id": tid, "close_mono_ns": time.monotonic_ns(), "exit_reason": "TIMEOUT"})
                 counts["closes"] += 1
                 pending.remove((due, tid))
-        stop.wait(60.0 / speed)
+        stop.wait(min(60.0 / speed, 5.0))
+        while not stop.is_set() and time.monotonic() - t_start < n * 60.0 / speed:
+            for due, tid in list(pending):            # closes on time between rounds
+                if time.monotonic() >= due:
+                    pdj.put_close({"trade_id": tid, "close_mono_ns": time.monotonic_ns(), "exit_reason": "TIMEOUT"})
+                    counts["closes"] += 1
+                    pending.remove((due, tid))
+            stop.wait(1.0)
 
 
-def projection(path, counts, seconds, speed):
-    """Real stored bytes per unit from dbstat (page bytes per table), projected to 60 days at the design volumes
-    (20 000 attempts/day, 300 opened paths/day) plus health rows (one per 10 s)."""
+def table_bytes(c):
+    """Bytes per table including its indexes (dbstat pages mapped to tbl_name)."""
+    owner = {name: tbl for name, tbl in c.execute("SELECT name, tbl_name FROM sqlite_master")}
+    out = {}
+    for name, b in c.execute("SELECT name, SUM(pgsize) FROM dbstat GROUP BY name"):
+        t = owner.get(name, name)
+        out[t] = out.get(t, 0) + b
+    return out
+
+
+def projection(path, elapsed_s, counts):
     import sqlite3
     from pathlib import Path
     c = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
     try:
-        c.execute("PRAGMA wal_checkpoint(PASSIVE)")
-        per_table = {name: b for name, b in c.execute("SELECT name, SUM(pgsize) FROM dbstat GROUP BY name")}
-        rows = {t: c.execute("SELECT COUNT(*) FROM %s" % t).fetchone()[0]
-                for t in ("events", "snapshots", "paths", "path_parts", "labels", "path_complete", "health")}
+        tb = table_bytes(c)
+        kinds = {k: (n, b) for k, n, b in c.execute(
+            "SELECT kind, COUNT(*), COALESCE(SUM(LENGTH(payload)),0) FROM events GROUP BY kind")}
+        completed = c.execute("SELECT COUNT(*) FROM path_complete WHERE completed=1").fetchone()[0]
+        incomplete = c.execute("SELECT COUNT(*) FROM path_complete WHERE completed=0").fetchone()[0]
+        n_health = c.execute("SELECT COUNT(*) FROM health").fetchone()[0]
+        n_snap = c.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
     finally:
         c.close()
+    ev_payload = sum(b for _n, b in kinds.values()) or 1
 
-    def tb(*names):
-        return sum(v for k, v in per_table.items() if any(k == n or k.startswith("sqlite_autoindex_" + n) for n in names))
-    ev_avg = tb("events") / max(1, rows["events"])
-    per_attempt = ev_avg + tb("snapshots") / max(1, rows["snapshots"])
-    per_path = tb("paths", "path_parts", "labels", "path_complete") / max(1, rows["paths"]) + 2 * ev_avg
-    per_health = tb("health") / max(1, rows["health"])
-    day = 20000 * per_attempt + 300 * per_path + 8640 * per_health
-    return {"per_table": per_table, "rows": rows, "bytes_per_attempt": per_attempt, "bytes_per_path": per_path,
-            "bytes_per_health": per_health, "projection_60d_bytes": 60 * day,
-            "paths_recorded": rows["paths"]}
+    def ev_share(*ks):
+        return tb.get("events", 0) * sum(kinds.get(k, (0, 0))[1] for k in ks) / ev_payload
+    n_att = kinds.get("attempt", (0, 0))[0]
+    per_attempt = ev_share("attempt") / max(1, n_att) + tb.get("snapshots", 0) / max(1, n_att)
+    path_tables = sum(tb.get(t, 0) for t in ("paths", "path_parts", "labels", "path_complete", "research_close"))
+    per_path = (path_tables + ev_share("open", "close")) / max(1, completed)
+    health_per_day = tb.get("health", 0) / max(1.0, elapsed_s) * 86400
+    day = ATTEMPTS_PER_DAY * per_attempt + PATHS_PER_DAY * per_path + health_per_day
+    ok = completed >= 2 and incomplete == 0 and completed == counts["opens"] == counts["closes"]
+    return {"table_bytes": tb, "event_kinds": kinds, "paths_completed": completed, "paths_incomplete": incomplete,
+            "health_rows": n_health, "snapshot_rows": n_snap, "bytes_per_attempt": per_attempt,
+            "bytes_per_path": per_path, "health_bytes_per_day": health_per_day,
+            "projection_60d_bytes": 60 * day, "paths_complete_ok": ok}
 
 
-def replay(mode, speed, seconds, capture, hb, posts):
-    on = mode != "off"
-    os.environ["PAPER_DECISION_JOURNAL_ENABLED"] = "true" if on else "false"
-    from src.services import market_stream as ms
-    from src.services import paper_decision_journal_v1 as pdj
-    o_ms = origin_ok(ms, "market_stream.py", posts)
-    o_pdj = origin_ok(pdj, "paper_decision_journal_v1.py", posts)
-    j, lock_waits, counts = None, [], {"attempts": 0, "opens": 0, "closes": 0}
-    if on:
-        j = pdj.activate(pdj.JournalConfig(), start_threads=True)
-        if j is None or j.stopped:
-            return {"error": "journal_not_started", "reason": getattr(j, "stopped_reason", None)}
-        j.lock = TimedLock(j.lock, lock_waits)
-        ms._J_FAULT = pdj.hook_fault
-        ms._J = j.ingest
-    ticks = load_capture(capture, int(seconds * speed * 1e9))
-    mids, stop = {}, threading.Event()
-    if on:
-        for _t, sym, b, a, _B, _A in ticks[:500]:
-            mids.setdefault(sym, (b + a) / 2)
-        threading.Thread(target=side_activity, args=(pdj, stop, speed, mids, counts), daemon=True).start()
-    stall_at = time.monotonic() + 30.0 / speed
-    if mode == "fault_worker":
-        real = j.worker_step
-        j.worker_step = lambda: (time.sleep(3600), 0)[1] if time.monotonic() > stall_at else real()
-    if mode == "fault_writer":
-        realw = j.writer_step
-        j.writer_step = lambda: (time.sleep(3600), 0)[1] if time.monotonic() > stall_at else realw()
-    durs, sent, max_late, stopped_at = [], 0, 0, None
+def run_ticks(ms, ticks, speed, hb, on_tick):
+    durs, sent, max_late = [], 0, 0
     t0 = time.monotonic_ns()
     for off_ns, sym, b, a, B, A in ticks:
         due = t0 + off_ns / speed
@@ -193,51 +234,134 @@ def replay(mode, speed, seconds, capture, hb, posts):
         ms._dispatch(sym, b, a, B, A, src="binance_ws", qty_present=True)
         durs.append(time.perf_counter_ns() - s)
         sent += 1
-        if sym in mids:
-            mids[sym] = (b + a) / 2
-        if on and stopped_at is None and j.stopped:
-            stopped_at = sent
-    elapsed = (time.monotonic_ns() - t0) / 1e9
-    stop.set()
-    intended = seconds
-    out = {"mode": mode, "speed": speed, "ticks": sent, "expected_ticks": len(ticks), "elapsed_s": elapsed,
-           "rate_ok": elapsed <= intended * 1.05 + 1, "max_late_ms": max_late / 1e6,
+        on_tick(sym, b, a)
+    return durs, sent, max_late, (time.monotonic_ns() - t0) / 1e9
+
+
+def synthetic(ms, seed_ticks, seconds, hb, on_tick):
+    """Controlled overload (design: synthetic inputs for the flood test): back-to-back quotes of the 7 symbols."""
+    base = {}
+    for _o, sym, b, a, _B, _A in seed_ticks:
+        base.setdefault(sym, (b, a))
+    rnd = random.Random(7)
+    durs, sent, t0 = [], 0, time.monotonic()
+    end = t0 + seconds
+    while time.monotonic() < end:
+        sym = SYMBOLS[sent % len(SYMBOLS)]
+        b, a = base[sym]
+        k = 1 + rnd.uniform(-1e-4, 1e-4)
+        if sent % 2000 == 0:
+            hb_ok(hb)
+        s = time.perf_counter_ns()
+        ms._dispatch(sym, b * k, a * k, 1.0, 1.0, src="binance_ws", qty_present=True)
+        durs.append(time.perf_counter_ns() - s)
+        sent += 1
+        on_tick(sym, b * k, a * k)
+    return durs, sent, 0, time.monotonic() - t0
+
+
+def replay(mode, speed, seconds, capture, hb, posts, prefix):
+    on = mode != "off"
+    os.environ["PAPER_DECISION_JOURNAL_ENABLED"] = "true" if on else "false"
+    from src.services import market_stream as ms
+    from src.services import paper_decision_journal_v1 as pdj
+    o_ms = origin_ok(ms, "market_stream.py", posts)
+    o_pdj = origin_ok(pdj, "paper_decision_journal_v1.py", posts)
+    span = seconds * speed if mode != "overload" else 60
+    expected = prefix.get(str(span))
+    if expected is None:
+        raise Abort("no_capture_prefix_for_%s_s" % span)
+    ticks = load_prefix(capture, span, expected)
+    j, lock_waits, counts = None, [], {"attempts": 0, "opens": 0, "closes": 0}
+    mids, stop = {}, threading.Event()
+    for _t, sym, b, a, _B, _A in ticks:
+        mids.setdefault(sym, (b + a) / 2)
+    if set(mids) != set(SYMBOLS):
+        raise Abort("prefix_missing_symbols")
+    if on:
+        j = pdj.activate(pdj.JournalConfig(), start_threads=True)
+        if j is None or j.stopped:
+            raise Abort("journal_not_started:%s" % getattr(j, "stopped_reason", None))
+        j.lock = TimedLock(j.lock, lock_waits)
+        ms._J_FAULT = pdj.hook_fault
+        ms._J = j.ingest
+        threading.Thread(target=side_activity, args=(pdj, stop, speed, span, mids, counts), daemon=True).start()
+        stall_at = time.monotonic() + 30.0 / speed
+        if mode == "fault_worker":
+            real = j.worker_step
+            j.worker_step = lambda: (time.sleep(3600), 0)[1] if time.monotonic() > stall_at else real()
+        if mode == "fault_writer":
+            realw = j.writer_step
+            j.writer_step = lambda: (time.sleep(3600), 0)[1] if time.monotonic() > stall_at else realw()
+
+    def upd(sym, b, a):
+        mids[sym] = (b + a) / 2
+    if mode == "overload":
+        durs, sent, max_late, elapsed = synthetic(ms, ticks, seconds, hb, upd)
+        rate_ok = abs(elapsed - seconds) <= 2
+    else:
+        durs, sent, max_late, elapsed = run_ticks(ms, ticks, speed, hb, upd)
+        intended = ticks[-1][0] / speed / 1e9
+        rate_ok = abs(elapsed - intended) <= 0.02 * intended + 1 and elapsed >= 0.95 * seconds
+    out = {"mode": mode, "speed": speed, "seconds": seconds, "ticks": sent, "prefix_expected": expected,
+           "input_ok": mode == "overload" or sent == expected, "elapsed_s": elapsed, "rate_ok": rate_ok,
+           "rate_per_s": sent / elapsed if elapsed else None, "max_late_ms": max_late / 1e6,
            "dispatch_ns": {"p50": nearest(durs, 0.5), "p99": nearest(durs, 0.99), "max": max(durs) if durs else None},
            "origin_ok": o_ms[0] and o_pdj[0], "origin": {"market_stream": o_ms[1:], "journal": o_pdj[1:]}}
     if on:
-        time.sleep(2.0)
+        if mode == "on":
+            deadline = time.monotonic() + 60               # let the last completions reach the DB
+            while time.monotonic() < deadline and j.worker_lag_s() > 0.5:
+                time.sleep(0.5)
+            time.sleep(3.0)
+        stop.set()
         out["lock_wait_ns"] = {"p50": nearest(lock_waits, 0.5), "p99": nearest(lock_waits, 0.99),
                                "max": max(lock_waits) if lock_waits else None, "n": len(lock_waits)}
-        out["journal"] = {"stopped_before_end": stopped_at is not None, "stopped_at_tick": stopped_at,
-                          "stopped_reason": j.stopped_reason, "counters": dict(j.counters),
-                          "drops": sum(j.drops.values()), "worker_lag_s": j.worker_lag_s()}
-        out["marks"] = counts
-        out["protection_triggered"] = mode in ("fault_worker", "fault_writer", "overload") and \
-            (stopped_at is not None or sum(j.drops.values()) > 0)
-        try:
+        out["journal"] = {"stopped_reason": j.stopped_reason if j.stopped else None, "counters": dict(j.counters),
+                          "drops": sum(j.drops.values()), "faults": pdj._FAULT_COUNT,
+                          "worker_lag_s": j.worker_lag_s()}
+        out["marks"] = dict(counts)
+        if mode == "on":
+            path = pdj.JournalConfig().db_path
             j.shutdown("shutdown", timeout_s=2.0)
-        except Exception as exc:                      # noqa: BLE001
-            out["shutdown_error"] = repr(exc)
-        path = pdj.JournalConfig().db_path
-        out["db_wal_shm_bytes"] = db_bytes(path)
-        if mode == "on" and speed == 1:
-            out.update(projection(path, counts, seconds, speed))
+            out["db_wal_shm_bytes"] = db_bytes(path)
+            if speed == 1:
+                out.update(projection(path, elapsed, counts))
+    else:
+        stop.set()
     return out
 
 
+def wal_pages(path, offset):
+    """Distinct page numbers in WAL frames from byte `offset` on (header 32 B, frame header 24 B)."""
+    with open(path + "-wal", "rb") as fh:
+        hdr = fh.read(32)
+        page_size = struct.unpack(">I", hdr[8:12])[0]
+        fh.seek(max(32, offset))
+        pages = set()
+        while True:
+            fr = fh.read(24)
+            if len(fr) < 24:
+                break
+            pages.add(struct.unpack(">I", fr[:4])[0])
+            fh.seek(page_size, os.SEEK_CUR)
+    return pages
+
+
 def checkpoint_case(name, hb):
-    """Fresh journal DB; a reader pins the WAL while ~250 MiB is written; then the case's batch; then the reader
-    is released and a TRUNCATE checkpoint must complete. Peak DB+WAL+SHM growth <= 4U + 256 MiB."""
+    """Fresh journal DB; a reader pins the WAL while ~250 MiB is written; then the case's batch (its changed
+    pages counted from the WAL frames); the reader is released; a PASSIVE checkpoint must copy every frame;
+    the size is measured then (DB grown, WAL not yet truncated), then TRUNCATE. Peak growth <= 4U + 256 MiB."""
     import sqlite3
     os.environ["PAPER_DECISION_JOURNAL_ENABLED"] = "true"
     from src.services import paper_decision_journal_v1 as pdj
-    d = os.path.join(os.getcwd(), "cp_" + name)
+    d = os.path.join(RUN_DIR, "cp_" + name)
     os.makedirs(d)
     cfg = pdj.JournalConfig(db_path=os.path.join(d, "j.sqlite"), status_path=os.path.join(d, "s.json"),
                             stopped_marker=os.path.join(d, "STOPPED"))
     j = pdj.activate(cfg, start_threads=False)
     if j is None or j.stopped:
-        return {"error": "journal_not_started"}
+        raise Abort("journal_not_started")
     path = cfg.db_path
     w = sqlite3.connect(path, isolation_level=None)
     w.execute("PRAGMA synchronous=NORMAL")
@@ -246,6 +370,7 @@ def checkpoint_case(name, hb):
     w.executemany("INSERT INTO notes(run_id, kind, payload) VALUES (1, 'e2_base', ?)", [(blob,)] * 5000)
     w.execute("COMMIT")
     w.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    ids = [r[0] for r in w.execute("SELECT id FROM notes WHERE kind='e2_base' ORDER BY id")]
     reader = sqlite3.connect(path)
     reader.execute("BEGIN")
     reader.execute("SELECT COUNT(*) FROM notes").fetchone()        # pins the WAL
@@ -254,50 +379,54 @@ def checkpoint_case(name, hb):
         w.execute("BEGIN")
         w.executemany("INSERT INTO notes(run_id, kind, payload) VALUES (1, 'e2_fill', ?)", [(blob,)] * 500)
         w.execute("COMMIT")
+    wal_before = os.path.getsize(path + "-wal")
     before = db_bytes(path)
-    peak = before
     if name == "batch_2MiB":
         rows, size = 512, 4096
         w.execute("BEGIN")
         w.executemany("INSERT INTO notes(run_id, kind, payload) VALUES (1, 'e2_batch', ?)", [("y" * size,)] * rows)
         w.execute("COMMIT")
-        pages = None
     else:
         rows, size = 500, 400
-        ids = sorted(random.Random(7).sample(range(1, 5001), rows))      # spread over the 5000 base pages
+        chosen = random.Random(7).sample(ids, rows)                  # spread over the 5000 base rows/pages
         w.execute("BEGIN")
-        w.executemany("UPDATE notes SET payload=? WHERE id=?", [("z" * size, i) for i in ids])
+        w.executemany("UPDATE notes SET payload=? WHERE id=?", [("z" * size, i) for i in chosen])
         w.execute("COMMIT")
-        pages = len(set(ids))
-    peak = max(peak, db_bytes(path))
+    changed = len(wal_pages(path, wal_before))
+    peak = db_bytes(path)
     reader.rollback()
     reader.close()
-    busy, log, done = w.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-    peak = max(peak, db_bytes(path))
+    busy, log, done = w.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    peak = max(peak, db_bytes(path))                   # DB grown by the copy, WAL still full
+    t_busy, t_log, t_done = w.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
     w.close()
     u = rows * size + 512 * rows
     limit = 4 * u + 256 * MIB
-    return {"wal_before_bytes": before, "peak_growth": peak - before, "U": u, "limit": limit, "distinct_pages": pages,
-            "checkpoint": {"busy": busy, "log": log, "checkpointed": done},
-            "ok": peak - before <= limit and busy == 0 and log == done}
+    pages_ok = changed >= (rows * 0.9 if name == "scattered_500" else (rows * size) // 4096)
+    return {"wal_before_bytes": wal_before, "peak_growth": peak - before, "U": u, "limit": limit,
+            "changed_pages": changed, "pages_ok": pages_ok,
+            "passive": {"busy": busy, "log": log, "checkpointed": done},
+            "truncate": {"busy": t_busy, "log": t_log, "checkpointed": t_done},
+            "ok": (peak - before <= limit and busy == 0 and log == done and log > 0 and pages_ok
+                   and wal_before >= 250 * MIB)}
 
 
 def main():
-    mode, speed, seconds, capture, out_path, hb, manifest = (sys.argv[1], int(sys.argv[2]), int(sys.argv[3]),
-                                                             sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7])
+    mode, speed, seconds, capture, out_path, hb, manifest, prefix = (
+        sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7],
+        json.loads(sys.argv[8]))
     try:
+        isolation_ok()
         if mode == "checkpoint":
-            res = {"batch_2MiB": checkpoint_case("batch_2MiB", hb), "scattered_500": checkpoint_case("scattered_500", hb)}
+            res = {"batch_2MiB": checkpoint_case("batch_2MiB", hb),
+                   "scattered_500": checkpoint_case("scattered_500", hb)}
         else:
-            res = replay(mode, speed, seconds, capture, hb, manifest_posts(manifest))
-        rc = 0
-    except SystemExit:
-        raise
-    except Exception as exc:                          # noqa: BLE001
-        res, rc = {"error": "%s: %s" % (type(exc).__name__, exc)}, 2
+            res = replay(mode, speed, seconds, capture, hb, manifest_posts(manifest), prefix)
+    except Abort as exc:
+        sys.stderr.write("ABORT %s\n" % exc)
+        sys.exit(2)
     with open(out_path, "w", encoding="utf-8") as fh:
         json.dump(res, fh, sort_keys=True, default=str)
-    sys.exit(rc)
 
 
 if __name__ == "__main__":
