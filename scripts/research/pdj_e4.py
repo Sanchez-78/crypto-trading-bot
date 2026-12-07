@@ -186,28 +186,47 @@ def not_loadable_problem(files: dict) -> bool:
 
 
 def thread_linkage(tree: ast.AST) -> Tuple[bool, str]:
+    """One Thread(target=_loop) in start_live_pipeline_thread; _loop's two branches call run_live_tick(...)
+    directly and _run_neural_scheduler(...) without overriding run_tick, whose keyword-only default is the
+    name run_live_tick, never reassigned, and actually called inside the scheduler."""
     start = next((n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
                   and n.name == "start_live_pipeline_thread"), None)
     if start is None:
         return False, "start_live_pipeline_thread missing"
     loops = [n for n in ast.walk(start) if isinstance(n, ast.FunctionDef) and n.name == "_loop"]
-    calls = [n for n in ast.walk(start) if isinstance(n, ast.Call) and call_name(n) == "Thread"]
-    if len(loops) != 1 or len(calls) != 1:
+    threads = [n for n in ast.walk(start) if isinstance(n, ast.Call) and call_name(n) == "Thread"]
+    if len(loops) != 1 or len(threads) != 1:
         return False, "expected one nested _loop and one Thread"
-    target = next((kw.value for kw in calls[0].keywords if kw.arg == "target"), None)
+    target = next((kw.value for kw in threads[0].keywords if kw.arg == "target"), None)
     if not (isinstance(target, ast.Name) and target.id == "_loop"):
         return False, "Thread target is not _loop"
-    names = {n.id for n in ast.walk(loops[0]) if isinstance(n, ast.Name)}
-    if not names & {"run_live_tick", "_run_neural_scheduler"}:
-        return False, "_loop does not drive run_live_tick"
+    calls = [n for n in ast.walk(loops[0]) if isinstance(n, ast.Call)]
+    direct = [c for c in calls if isinstance(c.func, ast.Name) and c.func.id == "run_live_tick"]
+    sched_calls = [c for c in calls if isinstance(c.func, ast.Name) and c.func.id == "_run_neural_scheduler"]
+    if len(direct) != 1 or len(sched_calls) != 1:
+        return False, "expected one run_live_tick(...) and one _run_neural_scheduler(...) call in _loop"
+    sc = sched_calls[0]
+    if any(kw.arg == "run_tick" for kw in sc.keywords) or len(sc.args) > 2:
+        return False, "scheduler call overrides run_tick"
     sched = next((n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_run_neural_scheduler"),
                  None)
-    if sched is not None:
-        defaults = [ast.unparse(d) for d in sched.args.kw_defaults if d is not None] + \
-            [ast.unparse(d) for d in sched.args.defaults]
-        if "run_live_tick" not in defaults:
-            return False, "scheduler does not default to run_live_tick"
-    return True, "one Thread(target=_loop) in start_live_pipeline_thread; _loop drives run_live_tick (both branches)"
+    if sched is None:
+        return False, "scheduler missing"
+    kw_names = [a.arg for a in sched.args.kwonlyargs]
+    if "run_tick" not in kw_names:
+        return False, "run_tick is not a keyword-only parameter"
+    default = sched.args.kw_defaults[kw_names.index("run_tick")]
+    if not (isinstance(default, ast.Name) and default.id == "run_live_tick"):
+        return False, "run_tick default is not run_live_tick"
+    reassigned = [n for n in ast.walk(sched) if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign))
+                  and any(isinstance(t, ast.Name) and t.id == "run_tick"
+                          for t in (n.targets if isinstance(n, ast.Assign) else [n.target]))]
+    used = [n for n in ast.walk(sched) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+            and n.func.id == "run_tick"]
+    if reassigned or not used:
+        return False, "run_tick reassigned or never called in the scheduler"
+    return True, ("Thread(target=_loop); _loop branch 1 run_live_tick(...), branch 2 _run_neural_scheduler(...) "
+                  "with run_tick=run_live_tick default, called %d time(s)" % len(used))
 
 
 def first_statement_marker(path: str) -> Tuple[str, dict]:
@@ -227,94 +246,415 @@ def first_statement_marker(path: str) -> Tuple[str, dict]:
             and isinstance(first.body[0], ast.Try) and first.body[0].body:
         call = first.body[0].body[0]
         ok = (isinstance(call, ast.Expr) and isinstance(call.value, ast.Call)
-              and ast.unparse(call.value.func) == "_pdj.note_pipeline_tick" and not call.value.args)
+              and ast.unparse(call.value.func) == "_pdj.note_pipeline_tick" and not call.value.args
+              and not call.value.keywords)
     return ("PASS" if ok else "FAIL"), {"first_statement": ast.unparse(first)[:300] if first is not None else ""}
 
 
-# ── E4.4: settings of the operating connections (static over all loaded files + dynamic effect) ───────
-def check_connects_static(rep: Report, root: str) -> None:
-    """Every loaded file: any VFS selection, mmap_size or journal_mode statement anywhere is listed with its
-    file; a file that also names one of the two DBs must not contain any of them (a non-default setting there
-    could reach the DB). Unparsable files are covered by E4.1 (not loadable)."""
-    connects, settings, conflicts = [], [], []
+# ── E4.4: settings of the operating connections ─────────────────────────────────────────────────────────
+SETTING_TOKENS = ("vfs", "mmap_size", "journal_mode", "attach")
+
+
+def module_strings(tree: ast.AST) -> Dict[str, str]:
+    """Module-level names bound to resolvable strings (literals, f-strings / joins of resolvable parts)."""
+    env: Dict[str, str] = {}
+    for _ in range(3):                                # a few passes resolve names defined from other names
+        for n in getattr(tree, "body", []):
+            if isinstance(n, ast.Assign):
+                v = resolve_str(n.value, env)
+                if v is not None:
+                    for t in n.targets:
+                        if isinstance(t, ast.Name):
+                            env[t.id] = v
+    return env
+
+
+def resolve_str(node, env: Dict[str, str]) -> Optional[str]:
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.JoinedStr):
+        parts = []
+        for v in node.values:
+            if isinstance(v, ast.Constant):
+                parts.append(str(v.value))
+            elif isinstance(v, ast.FormattedValue):
+                r = resolve_str(v.value, env)
+                if r is None:
+                    return None
+                parts.append(r)
+        return "".join(parts)
+    if isinstance(node, ast.Call) and call_name(node) in ("join", "Path", "str") and node.args:
+        parts = [resolve_str(a, env) for a in node.args]
+        return None if None in parts else "/".join(parts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
+        l, r = resolve_str(node.left, env), resolve_str(node.right, env)
+        return None if l is None or r is None else (l + ("/" if isinstance(node.op, ast.Div) else "") + r)
+    return None
+
+
+def touches_db(value: str) -> bool:
+    base = os.path.basename(value.replace("\\", "/").split("?", 1)[0])
+    return base in ("cache.sqlite", "paper_open_positions.closes.sqlite")
+
+
+ANY_DIR = "<dir>/"                                    # a directory the static view cannot fix; the file name is
+
+
+class Resolver:
+    """Candidate path strings of an expression in the loaded tree (bounded): literals, module constants,
+    f-strings, Path()/str()/os.path.join, '/', 'a or b', os.getenv/os.environ.get with the bot process's real
+    environment, return values of module functions, and self.<attr> through the class's assignments, the
+    method parameter defaults and the arguments at every instantiation site. None = not resolvable."""
+
+    def __init__(self, trees: Dict[str, ast.AST], environ: Dict[str, str]):
+        self.trees, self.environ = trees, environ
+        self.env = {rel: module_strings(t) for rel, t in trees.items()}
+        self.assigns = {rel: {tg.id: n.value for n in getattr(t, "body", []) if isinstance(n, ast.Assign)
+                              for tg in n.targets if isinstance(tg, ast.Name)} for rel, t in trees.items()}
+        self.funcs = {(rel, n.name): n for rel, t in trees.items() for n in getattr(t, "body", [])
+                      if isinstance(n, ast.FunctionDef)}
+        self.classes = {n.name: (rel, n) for rel, t in trees.items() for n in getattr(t, "body", [])
+                        if isinstance(n, ast.ClassDef)}
+
+    def values(self, node, rel: str, fn: Optional[ast.FunctionDef] = None, depth: int = 0) -> Optional[set]:
+        if depth > 12 or node is None:
+            return None
+        env = self.env[rel]
+        if isinstance(node, ast.Constant):
+            return {node.value} if isinstance(node.value, str) else (set() if node.value is None else None)
+        if isinstance(node, ast.Name):
+            if node.id in env:
+                return {env[node.id]}
+            if fn is not None and node.id in [a.arg for a in fn.args.args + fn.args.kwonlyargs]:
+                return self.param_values(node.id, rel, fn, depth)
+            if node.id in self.assigns.get(rel, {}):
+                return self.values(self.assigns[rel][node.id], rel, None, depth + 1)
+            return None
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            out = set()
+            for v in node.values:
+                got = self.values(v, rel, fn, depth + 1)
+                if got is None:
+                    return None
+                out |= got
+            return out
+        if isinstance(node, ast.JoinedStr):
+            r = resolve_str(node, env)
+            return {r} if r is not None else None
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
+            right = self.values(node.right, rel, fn, depth + 1)
+            left = self.values(node.left, rel, fn, depth + 1)
+            if right is None:
+                return None
+            if not left:
+                left = {ANY_DIR.rstrip("/")}             # unknown or late-bound directory: keep the file name
+            sep = "/" if isinstance(node.op, ast.Div) else ""
+            return {l + sep + r for l in left for r in right}
+        if isinstance(node, ast.Call):
+            name = call_name(node)
+            if name in ("Path", "str") and len(node.args) == 1:
+                return self.values(node.args[0], rel, fn, depth + 1)
+            if name == "join" and node.args:
+                parts = [self.values(a, rel, fn, depth + 1) for a in node.args]
+                if any(p is None for p in parts):
+                    return None
+                out = {""}
+                for p in parts:
+                    out = {(o + "/" + x) if o else x for o in out for x in p}
+                return out
+            if name in ("getenv", "get") and node.args and isinstance(node.args[0], ast.Constant):
+                var = node.args[0].value
+                if var in self.environ and self.environ[var].strip():
+                    return {self.environ[var].strip()}
+                if len(node.args) > 1:
+                    return self.values(node.args[1], rel, fn, depth + 1)
+                return set()
+            if name == "strip" and isinstance(node.func, ast.Attribute):
+                return self.values(node.func.value, rel, fn, depth + 1)
+            if isinstance(node.func, ast.Name) and (rel, node.func.id) in self.funcs:
+                return self.returns(self.funcs[(rel, node.func.id)], rel, depth + 1)
+            return None
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
+            return self.attr_values(node.attr, rel, depth + 1)
+        return None
+
+    def returns(self, fn: ast.FunctionDef, rel: str, depth: int) -> Optional[set]:
+        out = set()
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Return):
+                got = self.values(n.value, rel, fn, depth + 1)
+                if got is None:
+                    local = self.local_assign(fn, n.value, rel, depth)
+                    if local is None:
+                        return None
+                    got = local
+                out |= got
+        return out
+
+    def local_assign(self, fn, node, rel, depth) -> Optional[set]:
+        """Return expression with local variables bound to their single resolvable assigned value."""
+        names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+        env2 = dict(self.env[rel])
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Assign):
+                for t in n.targets:
+                    if isinstance(t, ast.Name) and t.id in names:
+                        got = self.values(n.value, rel, fn, depth + 1)
+                        if got and len(got) == 1:
+                            env2[t.id] = next(iter(got))
+        saved, self.env[rel] = self.env[rel], env2
+        try:
+            return self.values(node, rel, None, depth + 1)
+        finally:
+            self.env[rel] = saved
+
+    def param_values(self, name: str, rel: str, fn: ast.FunctionDef, depth: int) -> Optional[set]:
+        args = fn.args.args + fn.args.kwonlyargs
+        names = [a.arg for a in args]
+        if name not in names:
+            return None
+        out = set()
+        defaults = dict(zip([a.arg for a in fn.args.args][::-1], fn.args.defaults[::-1]))
+        defaults.update({a.arg: d for a, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults) if d is not None})
+        if name in defaults:
+            got = self.values(defaults[name], rel, None, depth + 1)
+            if got is None:
+                return None
+            out |= got
+        if fn.name == "__init__":                     # arguments at every instantiation site
+            cls = next((c for c, (r, n) in self.classes.items() if r == rel and fn in n.body), None)
+            if cls is None:
+                return None
+            pos = [a.arg for a in fn.args.args][1:]
+            for crel, tree in self.trees.items():
+                for call in ast.walk(tree):
+                    if isinstance(call, ast.Call) and call_name(call) == cls:
+                        val = next((k.value for k in call.keywords if k.arg == name), None)
+                        if val is None and name in pos and pos.index(name) < len(call.args):
+                            val = call.args[pos.index(name)]
+                        if val is None:
+                            continue                  # the default applies (already included)
+                        got = self.values(val, crel, None, depth + 1)
+                        if got is None:
+                            return None
+                        out |= got
+        return out
+
+    def attr_values(self, attr: str, rel: str, depth: int) -> Optional[set]:
+        out, found = set(), False
+        for cname, (crel, cnode) in self.classes.items():
+            if crel != rel:
+                continue
+            for meth in [n for n in cnode.body if isinstance(n, ast.FunctionDef)]:
+                for n in ast.walk(meth):
+                    if isinstance(n, ast.Assign) and any(isinstance(t, ast.Attribute) and t.attr == attr
+                                                         and getattr(t.value, "id", None) == "self"
+                                                         for t in n.targets):
+                        found = True
+                        got = self.values(n.value, rel, meth, depth + 1)
+                        if got is None:
+                            return None
+                        out |= got
+        return out if found else None
+
+
+def check_connects_static(rep: Report, root: str, environ: Optional[Dict[str, str]] = None,
+                          cwd: str = "/opt/cryptomaster", db_idents=frozenset()) -> None:
+    """Every sqlite connection in the loaded tree. A connection in a file without any VFS / mmap_size /
+    journal_mode / ATTACH statement can only use SQLite's defaults (rollback DELETE, no mmap, default VFS),
+    whatever it opens. A connection in a file WITH such a statement must resolve (Resolver) to candidate
+    paths that are neither DB: by name, and on disk no candidate is a link or has a DB's inode. Unresolved
+    there = NOT_VERIFIED."""
+    trees, srcs = {}, {}
     for path in py_files(root):
         rel = os.path.relpath(path, root)
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            src = fh.read()
         tree = parse(path)
-        if tree is None:
-            continue
-        names_db = any(m in src for m in DB_MARKERS)
+        if tree is not None:
+            trees[rel] = tree
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                srcs[rel] = fh.read()
+    res = Resolver(trees, environ or {})
+    rows, settings_files, unresolved, conflicts = [], {}, [], []
+    for rel, tree in trees.items():
+        toks = sorted({t for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                       for t in SETTING_TOKENS if t in n.value.lower()}
+                      | {"vfs" for n in ast.walk(tree) if isinstance(n, ast.keyword) and n.arg == "vfs"})
+        if toks:
+            settings_files[rel] = toks
+        owner_fn = {}
+        for f in ast.walk(tree):
+            if isinstance(f, ast.FunctionDef):
+                for n in ast.walk(f):
+                    owner_fn.setdefault(id(n), f)
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and call_name(node) in ("connect", "sqlite3_open_v2", "sqlite3_vfs_register"):
-                text = ast.get_source_segment(src, node) or ""
-                if call_name(node) != "connect" or "sqlite" in text or getattr(node.func, "value", None) is not None:
-                    connects.append((rel, node.lineno, text[:160]))
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                low = node.value.lower()
-                for token in ("vfs", "mmap_size", "journal_mode"):
-                    if token in low:
-                        settings.append((rel, node.lineno, token, node.value[:80]))
-                        if names_db:
-                            conflicts.append((rel, node.lineno, token, node.value[:80]))
-            if isinstance(node, ast.keyword) and node.arg == "vfs":
-                settings.append((rel, getattr(node.value, "lineno", 0), "vfs", "keyword"))
-                if names_db:
-                    conflicts.append((rel, getattr(node.value, "lineno", 0), "vfs", "keyword"))
-    rep.add("E4.4a_settings_static", "PASS" if not conflicts else "FAIL", conflicts=conflicts,
-            settings_elsewhere=settings, sqlite_calls=connects)
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "connect" and getattr(node.func.value, "id", None) == "sqlite3"):
+                continue
+            arg = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "database"), None)
+            cands = res.values(arg, rel, owner_fn.get(id(node)))
+            text = (ast.get_source_segment(srcs[rel], node) or "")[:160]
+            rows.append({"file": rel, "line": node.lineno, "call": text,
+                         "candidates": sorted(cands) if cands is not None else None})
+            if not toks:
+                continue
+            if cands is None:
+                unresolved.append((rel, node.lineno, text))
+                continue
+            for c in cands:
+                if touches_db(c):
+                    conflicts.append((rel, node.lineno, c, toks))
+                    continue
+                if c.startswith(ANY_DIR) or c.startswith("<dir>"):
+                    hits = name_on_disk(cwd, os.path.basename(c))
+                else:
+                    full = c if os.path.isabs(c) else os.path.join(cwd, c)
+                    hits = [full] if os.path.lexists(full) else []
+                for h in hits:
+                    st = os.lstat(h)
+                    if stat.S_ISLNK(st.st_mode) or (st.st_dev, st.st_ino) in db_idents:
+                        conflicts.append((rel, node.lineno, h, "link_or_db_inode"))
+    status = "FAIL" if conflicts else ("NOT_VERIFIED" if unresolved else "PASS")
+    rep.add("E4.4a_settings_static", status, conflicts=conflicts, unresolved_in_settings_files=unresolved,
+            settings_files=settings_files,
+            settings_file_connections=[r for r in rows if r["file"] in settings_files],
+            connections_without_settings=len([r for r in rows if r["file"] not in settings_files]))
+
+
+def name_on_disk(cwd: str, base: str) -> List[str]:
+    """Every file with that name under the bot's working tree (no hidden dirs, no release copies)."""
+    out = []
+    for dirpath, dirs, files in os.walk(cwd):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS]
+        if base in files:
+            out.append(os.path.join(dirpath, base))
+    return out
+
+
+def drain_ino(fan) -> List[Tuple[int, int, Optional[int]]]:
+    """(mask, pid, inode of the event's file) until EAGAIN; the event descriptors are closed."""
+    out = []
+    while True:
+        try:
+            buf = os.read(fan.fd, 65536)
+        except BlockingIOError:
+            return out
+        if not buf:
+            return out
+        off = 0
+        while off + dw.META.size <= len(buf):
+            ln, _v, _r, _ml, mask, fd, pid = dw.META.unpack_from(buf, off)
+            ino = None
+            if fd >= 0:
+                try:
+                    ino = os.fstat(fd).st_ino
+                finally:
+                    os.close(fd)
+            out.append((mask, pid, ino))
+            off += ln if ln else dw.META.size
 
 
 def check_connects_dynamic(rep: Report, main_pid: int, paths: Dict[str, str], window_s: int) -> None:
-    """Effective settings of every connection of the running bot, observed on the live process:
-    - no mapping of either DB in /proc/<MainPID>/maps (mmap_size 0 for all its connections);
-    - no -wal / -shm beside either DB;
-    - at least one complete '<db>-journal' create -> delete cycle per DB from MainPID's writes (rollback
-      journal in DELETE mode; PERSIST would leave it, TRUNCATE would only shrink it)."""
+    """Effective settings of every connection of the running bot over the whole window:
+    - /proc/<MainPID>/maps sampled every second: never a mapping of either DB (mmap_size 0 everywhere);
+    - never a -wal / -shm beside either DB;
+    - per DB, ordered '<db>-journal' create -> delete cycles (DELETE mode; PERSIST would leave the file,
+      TRUNCATE would only shrink it), each with at least one fanotify FAN_MODIFY of the DB inside the cycle;
+    - every FAN_MODIFY / FAN_CLOSE_WRITE on either DB in the window comes from MainPID."""
     import time
-    problems, ev = [], {}
-    with open("/proc/%d/maps" % main_pid, encoding="utf-8", errors="replace") as fh:
-        maps = fh.read()
-    for key in ("closes", "cache"):
-        p = paths[key]
-        if p in maps:
-            problems.append("%s_mapped" % key)
-        for side in ("-wal", "-shm"):
-            if os.path.exists(p + side):
-                problems.append("%s%s_present" % (key, side))
+    problems, ev = [], {"window_s": window_s}
     lib = lc._libc()
-    fd = lib.inotify_init1(lc.IN_NONBLOCK | lc.IN_CLOEXEC)
-    if fd < 0:
+    ifd = lib.inotify_init1(lc.IN_NONBLOCK | lc.IN_CLOEXEC)
+    if ifd < 0:
         rep.add("E4.4b_settings_effective", "NOT_VERIFIED", reason="inotify_init")
         return
-    wds = {}
+    try:
+        fan = dw.Fanotify()
+    except Exception as exc:                          # noqa: BLE001
+        os.close(ifd)
+        rep.add("E4.4b_settings_effective", "NOT_VERIFIED", reason="fanotify:%s" % exc)
+        return
+    wds, state = {}, {}
     try:
         for key in ("closes", "cache"):
             d, name = os.path.split(paths[key])
-            wd = lib.inotify_add_watch(fd, d.encode(), lc.IN_CREATE | lc.IN_DELETE | lc.IN_CLOSE_WRITE)
+            wd = lib.inotify_add_watch(ifd, d.encode(), lc.IN_CREATE | lc.IN_DELETE)
             wds.setdefault(wd, []).append((key, name))
-        seen = {k: {"created": 0, "deleted": 0, "close_write_left": 0} for k in ("closes", "cache")}
+            fd = os.open(paths[key], os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                fan.mark_fd(fd)
+            finally:
+                os.close(fd)
+            state[key] = {"open": False, "modify_in_cycle": 0, "cycles": 0, "cycles_with_write": 0,
+                          "out_of_order": 0}
+        writers, samples, foreign_info = {}, 0, []
         deadline = time.monotonic() + window_s
-        while time.monotonic() < deadline and not all(v["created"] and v["deleted"] for v in seen.values()):
-            for wd, mask, ev_name in lc.read_events(fd):
+        dev_ino = {os.stat(paths[k]).st_ino: k for k in ("closes", "cache")}
+        while time.monotonic() < deadline:            # the whole window: write origin needs the full period
+            # journal events first, then the fanotify queue: a write is queued synchronously at write(), so every
+            # write of a cycle seen now is already in the fanotify queue drained right after
+            done = {k: 0 for k in state}
+            for wd, mask, ev_name in lc.read_events(ifd):
                 for key, name in wds.get(wd, []):
+                    st = state[key]
                     if ev_name == name + "-journal":
                         if mask & lc.IN_CREATE:
-                            seen[key]["created"] += 1
+                            if st["open"]:
+                                st["out_of_order"] += 1
+                            st["open"] = True
                         if mask & lc.IN_DELETE:
-                            seen[key]["deleted"] += 1
+                            if not st["open"]:
+                                st["out_of_order"] += 1
+                            else:
+                                st["cycles"] += 1
+                                done[key] += 1
+                                st["open"] = False
                     if ev_name in (name + "-wal", name + "-shm"):
                         problems.append("%s_wal_activity" % key)
-            time.sleep(0.2)
-        ev["journal_cycles"] = seen
-        ev["window_s"] = window_s
-        missing = [k for k, v in seen.items() if not (v["created"] and v["deleted"])]
+            main_writes = {k: 0 for k in state}
+            for mask, pid, ino in drain_ino(fan):
+                if mask & dw.FAN_Q_OVERFLOW:
+                    problems.append("fanotify_overflow")
+                    continue
+                writers[pid] = writers.get(pid, 0) + 1
+                key = dev_ino.get(ino)
+                if pid != main_pid:
+                    foreign_info.append({"pid": pid, "db": key, "mask": hex(mask), "comm": dw.comm_of(pid)})
+                elif key is not None:
+                    main_writes[key] += 1
+            for key in state:
+                if done[key] and main_writes[key]:
+                    state[key]["cycles_with_write"] += done[key]
+            with open("/proc/%d/maps" % main_pid, encoding="utf-8", errors="replace") as fh:
+                maps = fh.read()
+            samples += 1
+            for key in ("closes", "cache"):
+                if paths[key] in maps:
+                    problems.append("%s_mapped" % key)
+                for side in ("-wal", "-shm"):
+                    if os.path.exists(paths[key] + side):
+                        problems.append("%s%s_present" % (key, side))
+            time.sleep(1.0)
+        foreign = {pid: n for pid, n in writers.items() if pid != main_pid}
+        if foreign:
+            problems.append("foreign_writers:%s" % sorted(foreign))
+        for key, st in state.items():
+            if st["out_of_order"]:
+                problems.append("%s_journal_out_of_order" % key)
+        ev.update(journal=state, writers=writers, maps_samples=samples, db_inodes=dev_ino,
+                  foreign_writes=foreign_info[:50])
+        missing = [k for k, v in state.items() if not v["cycles_with_write"]]
     finally:
-        os.close(fd)
+        os.close(ifd)
+        os.close(fan.fd)
+    problems = sorted(set(problems))
     if problems:
         rep.add("E4.4b_settings_effective", "FAIL", problems=problems, **ev)
     elif missing:
-        rep.add("E4.4b_settings_effective", "NOT_VERIFIED", reason="no complete journal cycle observed",
+        rep.add("E4.4b_settings_effective", "NOT_VERIFIED", reason="no ordered journal cycle with a write",
                 missing=missing, **ev)
     else:
         rep.add("E4.4b_settings_effective", "PASS", **ev)
@@ -457,7 +797,14 @@ def consistent_copies(rep: Report, paths: Dict[str, str], main_pid: int, work: s
             if res.ok:
                 copies[key] = dst
                 break
-            reasons.append(res.reason)
+            if res.reason.startswith("foreign_holder"):
+                try:
+                    who = sorted(lc.holders((st.st_dev, st.st_ino)))
+                    reasons.append("%s:%s" % (res.reason, [(p, dw.comm_of(p)) for p in who]))
+                except lc.Fail as exc:
+                    reasons.append("%s:scan_failed:%s" % (res.reason, exc))
+            else:
+                reasons.append(res.reason)
             time.sleep(1.0)
         ev[key] = {"ok": key in copies, "attempts": len(reasons) + (1 if key in copies else 0),
                    "discarded": reasons}
@@ -470,7 +817,7 @@ def consistent_copies(rep: Report, paths: Dict[str, str], main_pid: int, work: s
     return copies
 
 
-def check_proc_and_fanotify(rep: Report, db_dir: str, selftest_wall: float) -> None:
+def check_proc_and_fanotify(rep: Report, paths: Dict[str, str], selftest_wall: float) -> None:
     try:
         lc.holders((0, 0))
         rep.add("E4.9_proc_fd_access", "PASS")
@@ -489,14 +836,16 @@ def check_proc_and_fanotify(rep: Report, db_dir: str, selftest_wall: float) -> N
         init_ok = True
     except Exception as exc:                      # noqa: BLE001
         init_ok = "%s" % exc
-    same_fs = os.stat("/tmp").st_dev == os.stat(db_dir).st_dev       # the 3b self-test ran under /tmp
+    devs = {"tmp": os.stat("/tmp").st_dev, "cache": os.stat(paths["cache"]).st_dev,
+            "closes": os.stat(paths["closes"]).st_dev}               # the 3b self-test ran under /tmp
+    same_fs = len(set(devs.values())) == 1
     with open("/proc/uptime", encoding="ascii") as fh:
         uptime = float(fh.read().split()[0])
     import time
     same_boot = time.time() - uptime < selftest_wall
     ok = enabled is True and init_ok is True and same_fs and same_boot
     rep.add("E4.10_fanotify", "PASS" if ok else ("NOT_VERIFIED" if enabled is None else "FAIL"),
-            kernel=rel, config_fanotify=enabled, fanotify_init=init_ok, db_fs_equals_selftest_fs=same_fs,
+            kernel=rel, config_fanotify=enabled, fanotify_init=init_ok, st_dev=devs, db_fs_equals_selftest_fs=same_fs,
             booted_before_selftest=same_boot,
             selftest_cases=["test_dbwatch_foreign_write (FAN_MODIFY pid = writer, not watcher)",
                             "test_dbwatch_real_mainpid_change (FAN_MODIFY pid = declared MainPID)",
@@ -522,11 +871,14 @@ def main(argv=None) -> int:
     work = tempfile.mkdtemp(prefix="pdj_e4_", dir="/tmp")
     try:
         check_code(rep, args.root, args.artifact, args.artifact_sha256)
-        check_connects_static(rep, args.root)
+        with open("/proc/%d/environ" % main_pid, "rb") as fh:
+            environ = dict(kv.split("=", 1) for kv in fh.read().decode("utf-8", "replace").split("\0") if "=" in kv)
+        db_idents = frozenset((os.stat(paths[k]).st_dev, os.stat(paths[k]).st_ino) for k in ("closes", "cache"))
+        check_connects_static(rep, args.root, environ, cwd, db_idents)
         check_files(rep, paths, cwd)
         copies = consistent_copies(rep, paths, main_pid, work)
         check_runtime(rep, main_pid, copies)
-        check_proc_and_fanotify(rep, os.path.dirname(paths["closes"]), args.selftest_wall)
+        check_proc_and_fanotify(rep, paths, args.selftest_wall)
         check_connects_dynamic(rep, main_pid, paths, args.journal_window)
     finally:
         shutil.rmtree(work, ignore_errors=True)
