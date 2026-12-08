@@ -340,22 +340,28 @@ class TestCgroup:
 
 # ── watcher ──────────────────────────────────────────────────────────────────────────────────────────────
 class Watcher:
-    """Journal reader thread + checks. A gap is judged when each mark arrives (a later mark can never hide an
-    exceeded gap) and continuously against the last mark. Error lines are recorded from the very start; after the
-    freeze they are judged against the baseline signatures (Codex decision 2026-12-08)."""
+    """Journal reader thread + checks (Codex decisions 2026-12-07/08).
+
+    Every journal line gets a read-order number. Marks count only when the line parses and comes from the
+    current service MainPID. Marks, errors, gap checks and the freeze all run under one lock, so no mark or error
+    can fall between the baseline and the watch. Errors are recorded from the start; at the freeze the baseline
+    counts cover errors between the first and the last baseline mark in read order, every later error is judged
+    at once (same timestamp included)."""
 
     def __init__(self, unit: str):
         self.unit = unit
-        self.marks: List[float] = []
-        self.errors: List[str] = []
-        self.err_log: List[tuple] = []                # (ts, pid, signature) of every error line, from the start
         self.lock = threading.Lock()
+        self.seq = 0
+        self.marks: List[float] = []
+        self.mark_seq: List[int] = []
+        self.errors: List[str] = []
+        self.err_log: List[tuple] = []                # (seq, ts, pid, signature) of every error line
         self.p99: Optional[float] = None
         self.freeze_ts: Optional[float] = None
         self.base_counts: dict = {}
         self.base_hours = 0.0
         self.tolerated_ts: dict = {}                  # signature -> occurrence times after the freeze
-        self.identity = None
+        self.identity = self.service()
         self.stop: Optional[str] = None
         self.alive = True
         self.proc = subprocess.Popen(["journalctl", "-u", unit, "-f", "-n", "0", "-o", "short-unix", "--no-pager"],
@@ -363,17 +369,20 @@ class Watcher:
         threading.Thread(target=self._read, daemon=True).start()
 
     def _judge_error(self, ts: float, pid: Optional[str], sig: str) -> None:
-        """After the freeze: stop unless the signature is the tolerated one, seen in the baseline, under its limit."""
-        if pid is None or self.identity is None or pid != self.identity[1]:
+        """After the freeze (lock held): stop unless the tolerated signature, seen in the baseline, under its limit."""
+        if pid is None or pid != self.identity[1]:
             self.stop = self.stop or "error_line_unrecognised"
             return
         if not TOLERATED_RE.match(sig) or self.base_counts.get(sig, 0) == 0:
             self.stop = self.stop or "new_error_line"
             return
         times = self.tolerated_ts.setdefault(sig, [])
+        if times and ts < times[-1]:
+            self.stop = self.stop or "error_time_went_back"   # the rate measurement is no longer valid
+            return
         times.append(ts)
         lo = max(self.freeze_ts, ts - 3600.0)
-        n = sum(1 for t in times if t >= lo)
+        n = sum(1 for t in times if lo <= t <= ts)
         window_h = (ts - lo) / 3600.0
         rate = self.base_counts[sig] / self.base_hours if self.base_hours > 0 else float("inf")
         if n > tolerated_limit(rate, window_h):
@@ -383,16 +392,27 @@ class Watcher:
         try:
             for line in self.proc.stdout:
                 m = LINE_RE.match(line.rstrip("\n"))
-                ts = float(m.group("ts")) if m else time.time()
-                if TICK_RE.search(line):
-                    if self.p99 is not None and self.marks and ts - self.marks[-1] > 2 * self.p99:
-                        self.stop = self.stop or "pipeline_gap_over_2x_p99"
-                    self.marks.append(ts)
-                elif ERROR_RE.search(line):
-                    pid = m.group("pid") if m else None
-                    sig = error_signature(m.group("msg")) if m else "<unparsed>"
-                    with self.lock:
-                        self.err_log.append((ts, pid, sig))
+                is_mark, is_err = bool(TICK_RE.search(line)), bool(ERROR_RE.search(line))
+                if not (is_mark or is_err):
+                    continue
+                with self.lock:
+                    self.seq += 1
+                    if is_mark:
+                        if m is None or m.group("pid") != self.identity[1]:
+                            continue                  # not a mark of the current bot process
+                        ts = float(m.group("ts"))
+                        if self.p99 is not None:
+                            if ts < self.marks[-1]:
+                                self.stop = self.stop or "mark_time_went_back"
+                            elif ts - self.marks[-1] > 2 * self.p99:
+                                self.stop = self.stop or "pipeline_gap_over_2x_p99"
+                        self.marks.append(ts)
+                        self.mark_seq.append(self.seq)
+                    else:
+                        ts = float(m.group("ts")) if m else time.time()
+                        pid = m.group("pid") if m else None
+                        sig = error_signature(m.group("msg")) if m else "<unparsed>"
+                        self.err_log.append((self.seq, ts, pid, sig))
                         if self.p99 is not None:
                             self.errors.append(line.strip()[:300])
                             self._judge_error(ts, pid, sig)
@@ -410,37 +430,41 @@ class Watcher:
 
     def baseline(self, timeout_s: float) -> dict:
         deadline, start = time.monotonic() + timeout_s, 0
-        self.identity = self.service()
         while time.monotonic() < deadline:
             if not self.alive:
                 raise NotRun("watcher_lost_before_baseline")
             ident = self.service()
-            if ident != self.identity or ident[0] != "active":
-                self.identity, start = ident, len(self.marks)
-            marks = self.marks[start:]
-            if len(marks) - 1 >= BASELINE_MIN and self.identity[0] == "active":
-                gaps = [b - a for a, b in zip(marks, marks[1:])]
-                with self.lock:                       # freeze p99 and the error baseline atomically
-                    lo, hi = marks[0], marks[-1]
+            with self.lock:
+                if ident != self.identity or ident[0] != "active":
+                    self.identity, start = ident, len(self.marks)    # a new series under the new identity
+                marks, seqs = self.marks[start:], self.mark_seq[start:]
+                if len(marks) - 1 >= BASELINE_MIN and self.identity[0] == "active":
+                    gaps = [b - a for a, b in zip(marks, marks[1:])]
+                    if min(gaps) < 0:
+                        raise NotRun("baseline_mark_time_went_back")
+                    s_lo, s_hi = seqs[0], seqs[-1]
                     counts: dict = {}
-                    for ts, pid, sig in self.err_log:
-                        if lo <= ts <= hi and pid == self.identity[1]:
+                    for seq, ts, pid, sig in self.err_log:
+                        if s_lo <= seq <= s_hi and pid == self.identity[1]:
                             counts[sig] = counts.get(sig, 0) + 1
-                    self.base_counts, self.base_hours = counts, (hi - lo) / 3600.0
-                    self.freeze_ts = hi
+                    self.base_counts, self.base_hours = counts, (marks[-1] - marks[0]) / 3600.0
+                    self.freeze_ts = marks[-1]
                     self.p99 = nearest_rank(gaps, 0.99)
-                    for ts, pid, sig in self.err_log:  # errors between the last mark and the freeze moment
-                        if ts > hi:
+                    for seq, ts, pid, sig in self.err_log:       # read after the last baseline mark: judged now
+                        if seq > s_hi:
                             self._judge_error(ts, pid, sig)
-                return {"intervals": len(gaps), "p99_s": self.p99, "max_s": max(gaps), "identity": self.identity,
-                        "gaps": gaps, "error_baseline": {"hours": self.base_hours, "counts": counts}}
+                    return {"intervals": len(gaps), "p99_s": self.p99, "max_s": max(gaps),
+                            "identity": self.identity, "gaps": gaps,
+                            "error_baseline": {"hours": self.base_hours, "counts": counts}}
             time.sleep(5)
         raise NotRun("baseline_not_reached")
 
     def check(self) -> None:
+        with self.lock:
+            last = self.marks[-1] if self.marks else None
         if not self.alive:
             self.stop = self.stop or "watcher_lost"
-        elif self.marks and time.time() - self.marks[-1] > 2 * self.p99:
+        elif last is not None and time.time() - last > 2 * self.p99:
             self.stop = self.stop or "pipeline_gap_over_2x_p99"
         elif self.service() != self.identity:
             self.stop = self.stop or "service_identity_or_activity_changed"
