@@ -27,6 +27,11 @@ LIMIT_ENV = {"hourly": ("PAPER_PROBE_HOURLY_ENTRIES", 1, 600),
              # read_entries() refuses more than 1000 rows per rolling day.
              "daily": ("PAPER_PROBE_DAILY_ENTRIES", 1, 900),
              "cooldown_s": ("PAPER_PROBE_SYMBOL_COOLDOWN_S", 0, 86400)}
+# 2026-12-08: the deadline callback needs the GIL. Every 1000 VM steps (~220 calls per
+# query) it waited for busy bot threads, the 1 s deadline fired on a 0.1 s query and the
+# final open check failed with OperationalError('interrupted') 40-96 times a day. A slow
+# query is still stopped near the deadline (each step block is ~40 ms of SQLite work).
+PROGRESS_STEPS = 100_000
 
 
 @dataclass(frozen=True)
@@ -102,7 +107,7 @@ def read_entries(path: Path, positions: Sequence[Mapping], *, now_ms: int) -> li
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.execute("PRAGMA query_only=ON")
         deadline = time.monotonic() + 1.0
-        db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+        db.set_progress_handler(lambda: int(time.monotonic() > deadline), PROGRESS_STEPS)
         # Includes quarantined/learning-skipped and pending closes which may
         # intentionally not project to the canonical learner's closed_trades.
         rows = db.execute(
