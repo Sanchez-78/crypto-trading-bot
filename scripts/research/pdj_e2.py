@@ -358,6 +358,7 @@ class Watcher:
         self.err_log: List[tuple] = []                # (seq, ts, pid, signature) of every error line
         self.p99: Optional[float] = None
         self.freeze_ts: Optional[float] = None
+        self.last_err_ts = float("-inf")
         self.base_counts: dict = {}
         self.base_hours = 0.0
         self.tolerated_ts: dict = {}                  # signature -> occurrence times after the freeze
@@ -376,10 +377,11 @@ class Watcher:
         if not TOLERATED_RE.match(sig) or self.base_counts.get(sig, 0) == 0:
             self.stop = self.stop or "new_error_line"
             return
-        times = self.tolerated_ts.setdefault(sig, [])
-        if times and ts < times[-1]:
+        if ts < self.last_err_ts:                     # shared over signatures, starts at the freeze time
             self.stop = self.stop or "error_time_went_back"   # the rate measurement is no longer valid
             return
+        self.last_err_ts = ts
+        times = self.tolerated_ts.setdefault(sig, [])
         times.append(ts)
         lo = max(self.freeze_ts, ts - 3600.0)
         n = sum(1 for t in times if lo <= t <= ts)
@@ -392,7 +394,8 @@ class Watcher:
         try:
             for line in self.proc.stdout:
                 m = LINE_RE.match(line.rstrip("\n"))
-                is_mark, is_err = bool(TICK_RE.search(line)), bool(ERROR_RE.search(line))
+                is_err = bool(ERROR_RE.search(line))
+                is_mark = bool(TICK_RE.search(line)) and not is_err   # a line matching both is an error
                 if not (is_mark or is_err):
                     continue
                 with self.lock:
@@ -449,6 +452,7 @@ class Watcher:
                             counts[sig] = counts.get(sig, 0) + 1
                     self.base_counts, self.base_hours = counts, (marks[-1] - marks[0]) / 3600.0
                     self.freeze_ts = marks[-1]
+                    self.last_err_ts = marks[-1]
                     self.p99 = nearest_rank(gaps, 0.99)
                     for seq, ts, pid, sig in self.err_log:       # read after the last baseline mark: judged now
                         if seq > s_hi:
@@ -460,13 +464,12 @@ class Watcher:
         raise NotRun("baseline_not_reached")
 
     def check(self) -> None:
-        with self.lock:
-            last = self.marks[-1] if self.marks else None
-        if not self.alive:
-            self.stop = self.stop or "watcher_lost"
-        elif last is not None and time.time() - last > 2 * self.p99:
-            self.stop = self.stop or "pipeline_gap_over_2x_p99"
-        elif self.service() != self.identity:
+        with self.lock:                               # last mark, gap decision and stop reason in one step
+            if not self.alive:
+                self.stop = self.stop or "watcher_lost"
+            elif self.marks and time.time() - self.marks[-1] > 2 * self.p99:
+                self.stop = self.stop or "pipeline_gap_over_2x_p99"
+        if not self.stop and self.service() != self.identity:
             self.stop = self.stop or "service_identity_or_activity_changed"
         if self.stop:
             raise Fail(self.stop)
