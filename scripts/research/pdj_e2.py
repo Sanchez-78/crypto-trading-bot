@@ -687,6 +687,10 @@ def s_code(out: str, hb: str, root: str, artifact: str, manifest: str) -> dict:
 ISOLATE = r"""
 set -e
 D="$1"; shift
+# 2026-12-09 (run 3): --mount-proc stacked a new /proc over the host one, leaving the hidden host /proc and
+# binfmt_misc rw in mountinfo (isolation_rw_mounts). Detach the host /proc subtree, mount a read-only one.
+umount -l /proc
+mount -t proc -o ro,nosuid,nodev,noexec proc /proc
 mount -t tmpfs -o size=1m,mode=000 tmpfs /opt
 mount -t tmpfs -o size=1m,mode=000 tmpfs /run/systemd
 mount --bind "$D" "$D"
@@ -694,6 +698,7 @@ for m in $(awk '{print $5}' /proc/self/mountinfo | sort -r -u); do
   [ "$m" = "$D" ] || mount -o remount,bind,ro "$m" 2>/dev/null || true
 done
 cd "$D"
+export TMPDIR="$D" SQLITE_TMPDIR="$D"   # /tmp is read-only inside; temp files only in the run dir
 exec "$@"
 """
 
@@ -706,7 +711,7 @@ def s_replay(out: str, hb: str, mode: str, speed: str, seconds: str, code: str, 
     shutil.copytree(code, run_dir)
     inner_out = os.path.join(run_dir, "result.json")
     drv = os.path.join(os.path.dirname(out), "pdj_e2_replay.py")
-    cmd = ["unshare", "--pid", "--fork", "--mount", "--mount-proc", "--net", "--propagation", "private", "--",
+    cmd = ["unshare", "--pid", "--fork", "--mount", "--net", "--propagation", "private", "--",
            "sh", "-c", ISOLATE, "sh", run_dir,
            "timeout", "-s", "KILL", str(int(seconds) + 900),
            "python3", "-I", drv, mode, speed, seconds, capture, inner_out, hb, manifest, prefix_lines]
