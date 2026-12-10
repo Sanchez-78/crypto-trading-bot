@@ -1,0 +1,3 @@
+VERDIKT: CHANGES_REQUIRED
+
+[tests/test_learning_backup.py:203](C:/Projects/CryptoMaster_srv/tests/test_learning_backup.py:203) — Test simuluje žurnál nepřítomný už při první kontrole. V Pythonu 3.12 používá `Path.exists()` interně `stat()`, takže i původní kód zachytí `FileNotFoundError`, přeskočí žurnál a test projde. Pro jednu konkrétní cestu `-journal` nastav `exists()` na `True` a `stat()` na `FileNotFoundError`. Ověř, že původní kód na tomto testu selže a opravený `file_state()` projde.

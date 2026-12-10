@@ -1,0 +1,336 @@
+--- server/src/services/emergency_health_monitor.py
++++ artifact/src/services/emergency_health_monitor.py
+@@ -35,6 +35,7 @@
+ full (already time-scoped) `last_logs` it's given.
+ """
+ import logging
++import re
+ import time
+ import threading
+ from typing import Dict, List, Optional, Tuple
+@@ -154,25 +155,66 @@
+     return approaching or critical, quota, reason
+ 
+ 
++# 2026-12-10 (Codex decision, _workspace/firebase_learning_review_20261210/codex_review.md bod 3): the old
++# check measured time since the last legacy learning marker from 0 at start. The main P0.8+ flow never
++# writes those markers (it learns from local SQLite), so the alert fired for ever ("1796887172s without
++# update"). Now a stall needs a legacy close that waits for its learning update: a [PAPER_EXIT] line of
++# paper_trade_executor (it carries training_bucket=) outside the known ineligible buckets, with no
++# update/skip marker for the same trade_id within _LEARNING_STALL_THRESHOLD of first seeing the close.
++_LEGACY_INELIGIBLE_BUCKET_PREFIXES = ("P0_8_PLUS", "D_NEG")
++_LEARNING_DONE_MARKERS = ("V5_BRIDGE_LEARNING_UPDATE", "PAPER_CANONICAL_LEARNING_UPDATE",
++                          "PAPER_LEARNING_SHADOW_SKIP", "LEARNING_SKIPPED", "PAPER_POSITION_QUARANTINED")
++_LEARNING_TRACK_MAX = 500
++_pending_legacy_closes: Dict[str, float] = {}   # trade_id -> monitor time the close was first seen
++_learning_done_ids: Dict[str, float] = {}       # trade_id -> monitor time the update/skip was seen
++
++
++def _field(line: str, name: str) -> Optional[str]:
++    """Value of `name=` as a whole word ('bucket=' never matches inside 'training_bucket=')."""
++    m = re.search(r"(?:^|\s)" + re.escape(name) + r"=(\S+)", line)
++    return m.group(1) if m else None
++
++
++def _bounded_put(d: Dict[str, float], key: str, value: float) -> None:
++    d.setdefault(key, value)
++    while len(d) > _LEARNING_TRACK_MAX:
++        d.pop(next(iter(d)))                     # oldest insertion first
++
++
+ def detect_learning_stall(last_logs: List[str], current_time: float) -> Tuple[bool, str]:
+-    """Detect if learning updates stalled.
++    """Detect a legacy learning update that did not follow its eligible close.
+ 
+     Returns: (is_stalled, reason)
+     """
+-    for log_line in last_logs:
+-        if "V5_BRIDGE_LEARNING_UPDATE" in log_line or "PAPER_CANONICAL_LEARNING_UPDATE" in log_line:
+-            # Found recent learning update
+-            _monitor_state["last_learning_update"] = current_time
+-            _monitor_state["learning_stall_count"] = 0
+-            return False, "Learning active"
+-
+-    time_since_learning = current_time - _monitor_state["last_learning_update"]
+-
+-    if time_since_learning > _LEARNING_STALL_THRESHOLD:
++    seen_update = False
++    for log_line in last_logs:
++        if any(m in log_line for m in _LEARNING_DONE_MARKERS):
++            seen_update = seen_update or "LEARNING_UPDATE" in log_line
++            tid = _field(log_line, "trade_id")
++            if tid:
++                _bounded_put(_learning_done_ids, tid, current_time)
++                _pending_legacy_closes.pop(tid, None)
++            if seen_update:
++                _monitor_state["last_learning_update"] = current_time
++    for log_line in last_logs:
++        if "[PAPER_EXIT]" not in log_line or "training_bucket=" not in log_line:
++            continue
++        tid, bucket, reason = _field(log_line, "trade_id"), _field(log_line, "bucket"), _field(log_line, "reason")
++        if (not tid or not bucket or not reason or tid in _learning_done_ids or reason == "TIMEOUT_NO_PRICE"
++                or (bucket or "").startswith(_LEGACY_INELIGIBLE_BUCKET_PREFIXES)):
++            continue
++        _bounded_put(_pending_legacy_closes, tid, current_time)
++
++    if not _pending_legacy_closes:
++        _monitor_state["learning_stall_count"] = 0
++        return False, "Learning active" if seen_update else "Learning OK (no legacy close waiting for an update)"
++    oldest_tid, oldest_ts = min(_pending_legacy_closes.items(), key=lambda kv: kv[1])
++    waited = current_time - oldest_ts
++    if waited > _LEARNING_STALL_THRESHOLD:
+         _monitor_state["learning_stall_count"] += 1
+-        return True, f"Learning stalled: {time_since_learning:.0f}s without update"
+-
+-    return False, f"Learning OK (last: {time_since_learning:.0f}s ago)"
++        return True, (f"Learning stalled: {len(_pending_legacy_closes)} legacy close(s) without update, "
++                      f"oldest {oldest_tid} waiting {waited:.0f}s")
++    return False, f"Learning OK ({len(_pending_legacy_closes)} legacy close(s) waiting, oldest {waited:.0f}s)"
+ 
+ 
+ def detect_dashboard_zero(last_logs: List[str], current_time: float) -> Tuple[bool, str]:
+--- server/src/services/trade_executor.py
++++ artifact/src/services/trade_executor.py
+@@ -1657,11 +1657,33 @@
+         }
+ 
+         # V10.22: Save to local cache FIRST (primary store)
++        local_saved = False
+         try:
+             from src.services.local_persistent_cache import save_closed_trade
+             save_closed_trade(closed_trade)
++            local_saved = True
+         except Exception as e:
+             log.warning(f"[LOCAL_CACHE_SAVE_FAILED] {e}")
++
++        # 2026-12-10: [PAPER_EXIT] once per locally saved close. It used to follow the Firestore
++        # add, so every failed add (~75-80 % of P0.8+ closes: TrendFeatures is not a Firestore
++        # value) also dropped this line. Safe formatting: a bad field must not skip the line or the add.
++        if local_saved:
++            def _num(value, spec):
++                try:
++                    return format(float(value), spec)
++                except (TypeError, ValueError, OverflowError):
++                    try:
++                        return str(value)[:40]           # a missing/odd value never drops the line
++                    except Exception:
++                        return "unformattable"
++            log.info(
++                f"[PAPER_EXIT] trade_id={closed_trade.get('trade_id')} symbol={closed_trade.get('symbol')} "
++                f"entry={closed_trade.get('entry_price')} exit={closed_trade.get('exit_price')} "
++                f"reason={closed_trade.get('exit_reason')} outcome={closed_trade.get('outcome')} "
++                f"net_pnl_pct={_num(closed_trade.get('net_pnl_pct', 0), '.4f')} "
++                f"net_pnl_usd={_num(closed_trade.get('net_pnl_usd', 0), '.8f')}"
++            )
+ 
+         # Save to Firebase (paper trades in separate collection)
+         try:
+@@ -1669,14 +1691,6 @@
+             if db:
+                 # Write to trades_paper collection (separate from live trades)
+                 db.collection(col("trades_paper")).add(paper_record)
+-
+-                # V10.22: Log [PAPER_EXIT] for dashboard to parse
+-                log.info(
+-                    f"[PAPER_EXIT] trade_id={closed_trade.get('trade_id')} symbol={closed_trade.get('symbol')} "
+-                    f"entry={closed_trade.get('entry_price')} exit={closed_trade.get('exit_price')} "
+-                    f"reason={closed_trade.get('exit_reason')} outcome={closed_trade.get('outcome')} "
+-                    f"net_pnl_pct={closed_trade.get('net_pnl_pct', 0):.4f} net_pnl_usd={closed_trade.get('net_pnl_usd', 0):.8f}"
+-                )
+ 
+                 # P1.1AP-I2: Skip legacy LEARNING_UPDATE log for D_NEG shadow trades
+                 # P1.1AP-J: Rename non-shadow log to [PAPER_TRADE_SAVED] to avoid confusion with canonical learning
+@@ -1695,7 +1709,12 @@
+                         closed_trade.get("bucket") or closed_trade.get('explore_bucket', 'A_STRICT_TAKE'),
+                     )
+         except Exception as e:
+-            log.warning(f"[LEARNING_WRITE_FAILED] source=paper {e}")
++            # 2026-12-10: was [LEARNING_WRITE_FAILED] with the whole record in the text; this is the
++            # trades_paper archive write, not a learning update (P0.8+ learns from local SQLite).
++            log.warning(
++                "[TRADES_PAPER_WRITE_FAILED] trade_id=%s symbol=%s error=%s: %.200s",
++                closed_trade.get("trade_id"), closed_trade.get("symbol"), type(e).__name__, e,
++            )
+ 
+         # Skip duplicate learning updates for training_sampler trades —
+         # close_paper_position() already calls _safe_learning_update_for_paper_trade()
+--- server/src/services/firebase_learning_persistence.py
++++ artifact/src/services/firebase_learning_persistence.py
+@@ -18,42 +18,85 @@
+ 
+ log = logging.getLogger(__name__)
+ 
+-# Async Firebase sync thread (background, non-blocking)
++# Async Firebase backup (background, non-blocking).
++# 2026-12-10 (Codex Firebase review, bod 4): the old code kept an unbounded FIFO list (one entry per save,
++# one sent per 5 min, oldest first), called save_batch() while holding the lock and took the same lock again
++# on failure (self-deadlock). save_batch() is the TRADE batch writer: _slim_trade() dropped every learning
++# field, so no learning state was ever backed up, and each sync stored an empty phantom "trade" in
++# trades_paper, the trade-history cache and system/stats. Now only the newest snapshot waits; it is written
++# outside the lock as one JSON document (Firestore cannot hold the nested arrays of the state), and a failed
++# write is put back only if no newer snapshot arrived meanwhile.
+ _firebase_sync_thread = None
+-_firebase_sync_queue = []
++_firebase_sync_pending = None          # (seq, data) of the newest snapshot not yet written, or None
++_firebase_sync_seq = 0
+ _firebase_sync_lock = threading.Lock()
++_FIREBASE_SYNC_INTERVAL_S = 300
++_FIREBASE_STATE_COLLECTION = "learning_state"
++_FIREBASE_STATE_DOC = "regime_tp_strategy"
++_FIREBASE_STATE_MAX_BYTES = 900_000    # Firestore document limit is 1 MiB; keep a margin for the other fields
++
++
++class _StateTooLarge(ValueError):
++    """A snapshot that can never be written; it is dropped instead of retried every 5 minutes."""
++
++
++def _queue_firebase_snapshot(data: Dict[str, Any]) -> None:
++    global _firebase_sync_pending, _firebase_sync_seq
++    with _firebase_sync_lock:
++        _firebase_sync_seq += 1
++        _firebase_sync_pending = (_firebase_sync_seq, data)
++
++
++def _write_state_document(data: Dict[str, Any]) -> None:
++    """One document write; raises on any failure (caller decides about retry)."""
++    payload = json.dumps(data, sort_keys=True, default=str)   # size first: an oversized snapshot is never retried
++    size = len(payload.encode("utf-8"))
++    if size > _FIREBASE_STATE_MAX_BYTES:
++        raise _StateTooLarge("state_json %d bytes > %d" % (size, _FIREBASE_STATE_MAX_BYTES))
++    from src.services import firebase_client as fc
++    if fc.db is None:
++        raise RuntimeError("firebase_unavailable")
++    allowed, current, limit = fc._can_write(1)
++    if not allowed:
++        raise RuntimeError("write_quota_exhausted %s/%s" % (current, limit))
++    fc.db.collection(fc.col(_FIREBASE_STATE_COLLECTION)).document(_FIREBASE_STATE_DOC).set({
++        "state_json": payload,
++        "schema_version": data.get("schema_version", 1),
++        "state_timestamp": data.get("timestamp"),
++        "saved_at": time.time(),
++    })
++    fc._record_write(1)
++
++
++def _sync_once(writer=None) -> bool:
++    """Write the newest pending snapshot (if any). Returns True when one was written."""
++    global _firebase_sync_pending
++    writer = writer or _write_state_document
++    with _firebase_sync_lock:
++        item, _firebase_sync_pending = _firebase_sync_pending, None
++    if item is None:
++        return False
++    try:
++        writer(item[1])                                   # network I/O outside the lock
++    except Exception as e:
++        if not isinstance(e, _StateTooLarge):
++            with _firebase_sync_lock:
++                if _firebase_sync_pending is None:        # keep a newer snapshot if one arrived
++                    _firebase_sync_pending = item
++        log.warning(f"[LEARNING_FIREBASE_SYNC_ERROR] {type(e).__name__}: {str(e)[:200]}")
++        return False
++    log.info("[LEARNING_FIREBASE_SYNC] Firebase backup written (snapshot %d)" % item[0])
++    return True
+ 
+ 
+ def _async_firebase_sync():
+-    """Background thread to sync learning state to Firebase (best effort)."""
+-    try:
+-        from src.services.firebase_client import save_batch
+-    except ImportError:
+-        log.warning("[LEARNING_FIREBASE] Firebase not available for async sync")
+-        return
+-
++    """Background thread: back up the newest learning state every 5 minutes (best effort)."""
+     while True:
+-        time.sleep(300)  # Every 5 minutes
+-        with _firebase_sync_lock:
+-            if not _firebase_sync_queue:
+-                continue
+-
+-            data = _firebase_sync_queue.pop(0)
+-            try:
+-                # Save learning state as a "document" in Firebase
+-                batch = [{
+-                    "collection": "learning_state",
+-                    "doc_id": "regime_tp_strategy",
+-                    "data": data,
+-                    "timestamp": time.time()
+-                }]
+-                save_batch(batch)
+-                log.info("[LEARNING_FIREBASE_SYNC] Async Firebase sync completed")
+-            except Exception as e:
+-                log.warning(f"[LEARNING_FIREBASE_SYNC_ERROR] {e}")
+-                # Put it back in queue for retry
+-                with _firebase_sync_lock:
+-                    _firebase_sync_queue.insert(0, data)
++        time.sleep(_FIREBASE_SYNC_INTERVAL_S)
++        try:
++            _sync_once()
++        except Exception as e:                            # the thread must survive anything
++            log.warning(f"[LEARNING_FIREBASE_SYNC_ERROR] {type(e).__name__}: {str(e)[:200]}")
+ 
+ 
+ def start_async_firebase_sync():
+@@ -111,9 +154,8 @@
+ 
+             self.last_save_ts = time.time()
+ 
+-            # Queue for async Firebase sync (best effort, non-blocking)
+-            with _firebase_sync_lock:
+-                _firebase_sync_queue.append(data)
++            # Newest snapshot for the async Firebase backup (best effort, non-blocking)
++            _queue_firebase_snapshot(data)
+ 
+             lifetime = learning_obj.get("lifetime_metrics", {})
+             log.info(f"[LEARNING_PERSIST] Saved: {lifetime.get('trades_closed', 0)} trades, "
+--- server/src/services/v5_legacy_bridge/metrics_publisher.py
++++ artifact/src/services/v5_legacy_bridge/metrics_publisher.py
+@@ -16,6 +16,9 @@
+ from .outbox import DurableOutbox
+ 
+ logger = logging.getLogger(__name__)
++
++# 2026-12-10: which flow the learning/readiness metrics describe (Codex Firebase review, bod 3).
++LEARNING_METRICS_SCOPE = "legacy_paper_adaptive"
+ 
+ 
+ class V5MetricsPublisher:
+@@ -66,6 +69,9 @@
+                 "real_orders_allowed": False,
+                 "legacy_runtime": True,
+                 "v5_bridge_enabled": True,
++                # 2026-12-10: closed_today / paper_* / learning_updates / readiness count only the legacy
++                # PaperAdaptiveLearning flow; the P0.8+ flow learns from local SQLite and is not in them.
++                "learning_metrics_scope": LEARNING_METRICS_SCOPE,
+             }
+ 
+             # Quota metrics
+@@ -161,7 +167,8 @@
+                 f"learning_updates={dashboard.get('paper_learning_updates_1h', 0)} "
+                 f"open={dashboard.get('open_positions', 0)} "
+                 f"quota_state={dashboard.get('quota_state', 'unknown')} "
+-                f"source={'paper_metrics' if paper_metrics else 'fallback'}"
++                f"source={'paper_metrics' if paper_metrics else 'fallback'} "
++                f"scope={LEARNING_METRICS_SCOPE}"
+             )
+ 
+             # V10.13y: PF-first metrics log
+@@ -217,6 +224,7 @@
+                 "learning_updates": 0,
+                 "min_trades_required": config.MIN_TRADES_FOR_READINESS,
+                 "readiness_status": "NOT_READY",
++                "learning_metrics_scope": LEARNING_METRICS_SCOPE,
+             }
+ 
+             if learning_stats or paper_metrics:
+@@ -276,7 +284,8 @@
+                 f"readiness_status={readiness.get('readiness_status', 'unknown')} "
+                 f"learning_updates={readiness.get('learning_updates', 0)} "
+                 f"learning_source={readiness.get('learning_source', 'unknown')} "
+-                f"reason={readiness.get('reason', 'unknown')}"
++                f"reason={readiness.get('reason', 'unknown')} "
++                f"scope={LEARNING_METRICS_SCOPE}"
+             )
+ 
+             return readiness

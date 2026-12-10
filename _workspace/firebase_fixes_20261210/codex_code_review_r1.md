@@ -1,0 +1,16 @@
+VERDIKT: CHANGES_REQUIRED
+
+**1. Vady**
+
+- **P1 — `verify` může potvrdit neúplnou zálohu.** Když z manifestu vypadne povinný žurnál uzavření nebo `performance_epoch.json`, ověření uspěje. Odebrání `counts` navíc přeskočí kontrolu SQLite. Před kopírováním vyžadovat všechny povinné položky, povolit pouze očekávaná jména a podle typu souboru vyžadovat příslušné kontroly. SHA-256 ověřit na obnoveném souboru. Doplnit regresní test s vynechaným žurnálem. [learning_backup.py, ř. 148](C:/Projects/CryptoMaster_srv/scripts/ops/learning_backup.py:148)
+- **P1 — doba držení čtecího zámku nemá horní mez.** V režimu rollback journalu může zápis bota čekat po celou dobu počítání řádků, výpočtu otisku a kopírování DB. `timeout=5.0` omezuje čekání na zámek při jeho získávání. Délku otevřené transakce neomezuje. Před produkčním během zavést časový rozpočet s rezervou pod pěti sekundami, jehož vyčerpání přeruší i rozpracovaný dotaz či kopírování a uvolní transakci. Ověřit se souběžným zapisovatelem. [learning_backup.py, ř. 87](C:/Projects/CryptoMaster_srv/scripts/ops/learning_backup.py:87)
+- **P2 — neúplný `[PAPER_EXIT]` může vyvolat falešný stall.** Řádek s `trade_id` a `training_bucket=`, kterému chybí `bucket` nebo `reason`, projde do čekajících. Vyžadovat obě pole a přidat test, že ani po 601 sekundách nevznikne alarm. [artifact.diff, ř. 68](C:/Projects/CryptoMaster_srv/_workspace/firebase_fixes_20261210/artifact.diff:68)
+- **P2 — úspěšné lokální uložení nezaručuje jeden `[PAPER_EXIT]`.** Při `net_pnl_pct=None` číselné formátování selže. Test potvrzuje pokus o `.add` a značku `[PAPER_EXIT_LOG_FAILED]`, ale požadovaný výstupní řádek chybí. Použít bezpečné formátování chybějících hodnot a ověřit právě jeden `[PAPER_EXIT]` i jedno `.add`. [artifact.diff, ř. 115](C:/Projects/CryptoMaster_srv/_workspace/firebase_fixes_20261210/artifact.diff:115) · [test, ř. 213](C:/Projects/CryptoMaster_srv/tests/test_firebase_learning_fixes_20261210.py:213)
+
+**2. Firebase.** Souhlasím se samostatným dokumentem `learning_state/regime_tp_strategy` a polem `state_json`. Zachovává vnořená pole a obchází zapisovač obchodů. Zachování `.add` pro `trades_paper` i označení starých metrik odpovídají zadání. Rizikem je růst dokumentu nad velikostní limit Firestore. Takový snímek by worker opakovaně odmítal až do příchodu menšího.
+
+**3. Otisk projekce.** Ano pro shodu datových vstupů při stejném kontextu, pokud projekce pokrývá všechny používané hodnoty a rozhodné pořadí. Podle zadání tuto podmínku splňuje. Otisk nedokládá dokončení `read_outcomes` v jeho časovém limitu. Tělo funkce bylo mimo rozsah review. [learning_backup.py, ř. 37](C:/Projects/CryptoMaster_srv/scripts/ops/learning_backup.py:37)
+
+**4. Nasazení.** Až po skončení E2 běhu 5 a ověření úklidu. Kontroly pre/post SHA-256, záloha před instalací, rollback a kontrola nového PID, režimu PAPER a dokončeného ticku jsou přiměřené. Společná instalace čtyř souborů ale slučuje změny, pro které projekt požaduje samostatné nasazení. Rozdělit je podle schválených úloh. SQLite zálohu převzít až po úspěšném `verify` mimo server.
+
+**Stav ověření.** Statické review povolených souborů. Vlastní běh testů `NOT_RUN`. Nasazení a obnova produkčních dat `NOT_VERIFIED`.

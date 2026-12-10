@@ -1,0 +1,14 @@
+ROZHODNUTÍ_1: c
+
+Po E2 běhu 5 schválit pouze opravu logování. Chybu zápisu do `trades_paper` označit `[TRADES_PAPER_WRITE_FAILED]`. `[PAPER_EXIT]` vypsat právě jednou pro každý lokálně uložený uzavřený obchod, i když Firestore zápis selže. Dnes je výpis až za `.add()`. Test musí pokrýt úspěch i selhání a doložit stejný počet pokusů o zápis se stejným obsahem. [trade_executor.py](/C:/Projects/CryptoMaster_srv/src/services/trade_executor.py:1667)
+
+Předchozí podmínka pro variantu b není splněna. `load_history()` má odběratele a starý tok nyní dodává nulu. Varianta b by po obnově cache ponechala čtenářům stárnoucí historii. Varianta a by do jejich nedávného vzorku nově zařadila `trend_cost_aware`. Systematické zkreslení zapsat jako známý nález. O změně zápisů rozhodnout samostatně až po ověření dopadu na jednotlivé čtenáře a výslovném schválení zamýšlené změny jejich vstupů.
+
+ROZHODNUTÍ_2: Ruční záloha ze session mimo server stačí pro obnovu k okamžiku posledního ověřeného snímku. Timer není potřeba.
+
+- **Povinně** zálohovat `local_learning_storage/cache.sqlite` a `data/paper_open_positions.closes.sqlite`. První obsahuje `closed_trades`, odkud `read_outcomes` skutečně čte. Druhá uchovává stav doručení zavření. [paper_source_learning.py](/C:/Projects/CryptoMaster_srv/src/services/paper_source_learning.py:433) · [paper_trade_executor.py](/C:/Projects/CryptoMaster_srv/src/services/paper_trade_executor.py:3339)
+- Přiložit `local_learning_storage/performance_epoch.json` pro obnovu výkonnostních metrik. `read_outcomes` vybírá podle zdroje, času a kohorty uložené u obchodů. Samostatný soubor epochy pro tento výběr kód nepoužívá. `runtime/learning.db` a oba legacy soubory `server_local_backups/{learning_state_phase1,paper_adaptive_learning_state}.json` jsou pro obnovu P0.8+ volitelné.
+- Každou SQLite kopírovat přes `sqlite3.Connection.backup()` ze zdroje `mode=ro`. Pro každou databázi porovnat počty řádků vůči témuž čtecímu snímku. U `cache.sqlite` ověřit také úplnou shodu `read_outcomes` pro stejné kontexty a pevné `as_of_ms`, včetně známého neprázdného výsledku. Pokud během pořizování sady proběhne uzavření nebo změna stavu doručení, sadu zopakovat.
+- Po přenosu do `C:\Projects\_backups\cryptomaster_learning\YYYYMMDD\` ověřit SHA-256 proti manifestu, obnovit do prázdného adresáře a zopakovat `PRAGMA integrity_check` (výsledek `ok`), počty i kontrolu výsledků. Uchovat posledních sedm **ověřených** sad. Starší vyřadit až po úspěšné zkoušce obnovy.
+
+**Rizika.** Zkreslení historie čtenářů přetrvá. Samotný log bootstrapu nedokládá jeho dopad na konkrétní vstup. Dvě samostatné SQLite zálohy netvoří atomický snímek a interval ručního zálohování určuje, kolik posledních zavření lze při havárii ztratit.

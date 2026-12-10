@@ -1,0 +1,10 @@
+d2fd26eb2c5b0069b42edc92ad38991cc4b2be7f7b331cc429575e26383d5088  emergency_health_monitor.py
+c219e6da5804164c1a196f0df63923e79126217193bbece03d888da7244fa2ce  trade_executor.py
+5c4f4e999aced8580c98d410cfb7105276377d68d5c7e532e42adee9e738df04  firebase_learning_persistence.py
+root:root 644 emergency_health_monitor.py
+root:root 644 trade_executor.py
+root:root 644 firebase_learning_persistence.py
+1240f019cb3347b33d3d58f0c0cc8e6eb90d96c70e04e119a0f043977e61cb19  metrics_publisher.py
+root:root 644
+config.py:121:ANDROID_REQUIRED_FIELDS = [
+metrics_publisher.py:402:            for field in config.ANDROID_REQUIRED_FIELDS:
