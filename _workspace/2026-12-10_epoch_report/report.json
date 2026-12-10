@@ -1,0 +1,2086 @@
+{
+  "schema_version": 1,
+  "status": "OK",
+  "since_entry_ts": 1795441124.188168,
+  "units": "bps = pnl_pct * 100; excursions are explicit gross bps",
+  "notes": [
+    "Popis dodaných dat; bez doporučení a bez závěru o edge.",
+    "Stop meze jsou orientační: obchody nejsou nezávislé.",
+    "Bootstrap: celé UTC dny podle exit_ts, 2000 replikací, pevný seed; málo dnů a závislost mezi dny omezují výklad.",
+    "Náklady 9→15 bps: aproximace net15 = net9 - 6, nikoli ověření aktuální sazby účtu.",
+    "Bez --since jsou zahrnuty všechny dodané řádky, automatický výběr epochy se neprovádí.",
+    "Chybějící predikce jsou NO_DATA; legacy net predikce jsou oříznuté nulou, paper_probe_v2 zachovává znaménko.",
+    "Verdikt používá předem daná n>=30 pro rameno a n>=100 v obou ramenech pro efekt; žádné ladění na těchto datech.",
+    "CONTROL je náhodný podíl kandidátů, nikoli paralelní portfolio; intervaly nejsou kauzální důkaz.",
+    "Welchův standard error se zde násobí předepsaným z=1.96 (normální aproximace); ramena používají z=1.645.",
+    "Kalibrace: při n<5 NO_DATA pro rozšířenou diagnostiku; staré popisné průměry zůstávají. Shodné predikce se v kvintilech nedělí."
+  ],
+  "total": {
+    "status": "OK",
+    "n": 5359,
+    "outcomes": {
+      "WIN": 1631,
+      "LOSS": 2976,
+      "FLAT": 752
+    },
+    "exit_reasons": {
+      "DYNAMIC_TARGET_EXIT": {
+        "n": 992,
+        "mean_net_bps": 37.347006048387094,
+        "outcomes": {
+          "WIN": 992
+        }
+      },
+      "HARD_STOP_STRUCTURAL": {
+        "n": 1033,
+        "mean_net_bps": -1.3469409486931267,
+        "outcomes": {
+          "FLAT": 550,
+          "LOSS": 278,
+          "WIN": 205
+        }
+      },
+      "HARD_STOP_VOLATILITY": {
+        "n": 1437,
+        "mean_net_bps": -39.6637717466945,
+        "outcomes": {
+          "LOSS": 1437
+        }
+      },
+      "SL": {
+        "n": 374,
+        "mean_net_bps": -37.8053743315508,
+        "outcomes": {
+          "LOSS": 374
+        }
+      },
+      "TIMEOUT": {
+        "n": 1003,
+        "mean_net_bps": -7.917487537387837,
+        "outcomes": {
+          "LOSS": 636,
+          "WIN": 177,
+          "FLAT": 190
+        }
+      },
+      "TP": {
+        "n": 251,
+        "mean_net_bps": 32.94258964143426,
+        "outcomes": {
+          "WIN": 251
+        }
+      },
+      "TREND_INVALIDATED": {
+        "n": 269,
+        "mean_net_bps": -16.810483271375464,
+        "outcomes": {
+          "LOSS": 251,
+          "FLAT": 12,
+          "WIN": 6
+        }
+      }
+    },
+    "mean_net_bps": -7.403224482179511,
+    "sample_sd_bps": 32.49350495090064,
+    "bootstrap_95": {
+      "status": "OK",
+      "blocks": 18,
+      "seed": 20261002,
+      "replicates": 2000,
+      "lower_bps": -8.681753901227054,
+      "upper_bps": -6.030030377555819,
+      "limited_blocks": false
+    },
+    "evidence_budget": {
+      "allowed": false,
+      "code": "STOP_NO_EDGE",
+      "n": 5359,
+      "mean_net_bps": -7.403224482179511,
+      "upper_bound_bps": -6.673060202011165,
+      "lower_bound_bps": -8.133388762347858
+    },
+    "barriers": {
+      "tp_share": 0.4016,
+      "tp_n": 251,
+      "sl_n": 374,
+      "median_tp_mfe_bps": 35.6156,
+      "median_sl_abs_mae_bps": 25.6735,
+      "tp_excursion_n": 251,
+      "sl_excursion_n": 374,
+      "driftless_tp_share": 0.41889177684123274,
+      "realized_breakeven_tp_share": 0.5343669585457851
+    },
+    "excursions": {
+      "mfe_gross_bps": {
+        "status": "OK",
+        "n": 5359,
+        "missing": 0,
+        "thresholds": {
+          "10": {
+            "count": 3317,
+            "fraction": 0.6189587609628662
+          },
+          "20": {
+            "count": 2159,
+            "fraction": 0.4028736704609069
+          },
+          "30": {
+            "count": 1490,
+            "fraction": 0.27803694719164024
+          },
+          "35": {
+            "count": 1254,
+            "fraction": 0.2339988803881321
+          }
+        }
+      },
+      "mae_gross_bps": {
+        "status": "OK",
+        "n": 5359,
+        "missing": 0,
+        "thresholds": {
+          "10": {
+            "count": 3326,
+            "fraction": 0.620638178764695
+          },
+          "20": {
+            "count": 2203,
+            "fraction": 0.4110841574920694
+          },
+          "30": {
+            "count": 496,
+            "fraction": 0.09255458107855943
+          },
+          "35": {
+            "count": 276,
+            "fraction": 0.05150214592274678
+          }
+        }
+      }
+    },
+    "calibration": {
+      "status": "OK",
+      "n": 5320,
+      "missing_pairs": 39,
+      "mean_predicted_gross_bps": 6.199403762699461,
+      "mean_realized_gross_bps": 1.5358214481219352,
+      "mean_error_bps": 4.663582314577527,
+      "mean_absolute_error_bps": 25.650512559602035,
+      "pearson": 0.03707281030672218,
+      "spearman": -0.01915933742638,
+      "quintiles": [
+        {
+          "quintile": 1,
+          "n": 1064,
+          "mean_predicted_bps": 0.7638406419483095,
+          "mean_realized_bps": 1.7243536847490735
+        },
+        {
+          "quintile": 2,
+          "n": 1064,
+          "mean_predicted_bps": 1.919015888783883,
+          "mean_realized_bps": 0.6456887258211529
+        },
+        {
+          "quintile": 3,
+          "n": 1064,
+          "mean_predicted_bps": 3.4673864491878765,
+          "mean_realized_bps": 1.0274307251960055
+        },
+        {
+          "quintile": 4,
+          "n": 1064,
+          "mean_predicted_bps": 6.3088085718685045,
+          "mean_realized_bps": 0.908140166545891
+        },
+        {
+          "quintile": 5,
+          "n": 1064,
+          "mean_predicted_bps": 18.537967261708733,
+          "mean_realized_bps": 3.373493938297553
+        }
+      ],
+      "diagnostic_note": "At least 5 pairs for correlations/quintiles; legacy descriptive means retained below 5. Prediction ties remain together; empty quintiles are possible.",
+      "net_prediction_n": 5320,
+      "mean_predicted_net_bps": -8.978584578801566,
+      "net_prediction_note": "Legacy v1/closed profiles clip net at zero; paper_probe_v2 preserves signed net predictions."
+    },
+    "cost_sensitivity": {
+      "status": "APPROXIMATION",
+      "assumed_net_at_9_bps": -7.403224482179511,
+      "approximated_net_at_15_bps": -13.40322448217951
+    }
+  },
+  "by_learning_source": {
+    "paper_evidence_collection": {
+      "status": "OK",
+      "n": 39,
+      "outcomes": {
+        "WIN": 13,
+        "LOSS": 23,
+        "FLAT": 3
+      },
+      "exit_reasons": {
+        "SL": {
+          "n": 23,
+          "mean_net_bps": -43.544347826086955,
+          "outcomes": {
+            "LOSS": 23
+          }
+        },
+        "TIMEOUT": {
+          "n": 12,
+          "mean_net_bps": 37.32666666666667,
+          "outcomes": {
+            "WIN": 9,
+            "FLAT": 3
+          }
+        },
+        "TP": {
+          "n": 4,
+          "mean_net_bps": 147.355,
+          "outcomes": {
+            "WIN": 4
+          }
+        }
+      },
+      "mean_net_bps": 0.9184615384615379,
+      "sample_sd_bps": 67.11707424691267,
+      "bootstrap_95": {
+        "status": "OK",
+        "blocks": 3,
+        "seed": 20261002,
+        "replicates": 2000,
+        "lower_bps": -26.39,
+        "upper_bps": 12.01,
+        "limited_blocks": false
+      },
+      "evidence_budget": {
+        "allowed": true,
+        "code": "CONTINUE",
+        "n": 39,
+        "mean_net_bps": 0.9184615384615379,
+        "upper_bound_bps": 18.59782463265094,
+        "lower_bound_bps": -16.760901555727862
+      },
+      "barriers": {
+        "tp_share": 0.14814814814814814,
+        "tp_n": 4,
+        "sl_n": 23,
+        "median_tp_mfe_bps": 156.43785,
+        "median_sl_abs_mae_bps": 29.4415,
+        "tp_excursion_n": 4,
+        "sl_excursion_n": 23,
+        "driftless_tp_share": 0.1583903752622333,
+        "realized_breakeven_tp_share": 0.22810108217738237
+      },
+      "excursions": {
+        "mfe_gross_bps": {
+          "status": "OK",
+          "n": 39,
+          "missing": 0,
+          "thresholds": {
+            "10": {
+              "count": 26,
+              "fraction": 0.6666666666666666
+            },
+            "20": {
+              "count": 21,
+              "fraction": 0.5384615384615384
+            },
+            "30": {
+              "count": 17,
+              "fraction": 0.4358974358974359
+            },
+            "35": {
+              "count": 15,
+              "fraction": 0.38461538461538464
+            }
+          }
+        },
+        "mae_gross_bps": {
+          "status": "OK",
+          "n": 39,
+          "missing": 0,
+          "thresholds": {
+            "10": {
+              "count": 27,
+              "fraction": 0.6923076923076923
+            },
+            "20": {
+              "count": 23,
+              "fraction": 0.5897435897435898
+            },
+            "30": {
+              "count": 11,
+              "fraction": 0.28205128205128205
+            },
+            "35": {
+              "count": 5,
+              "fraction": 0.1282051282051282
+            }
+          }
+        }
+      },
+      "calibration": {
+        "status": "NO_DATA",
+        "n": 0,
+        "missing_pairs": 39,
+        "mean_predicted_gross_bps": null,
+        "mean_realized_gross_bps": null,
+        "mean_error_bps": null,
+        "mean_absolute_error_bps": null,
+        "pearson": null,
+        "spearman": null,
+        "quintiles": [],
+        "diagnostic_note": "At least 5 pairs for correlations/quintiles; legacy descriptive means retained below 5. Prediction ties remain together; empty quintiles are possible.",
+        "net_prediction_n": 0,
+        "mean_predicted_net_bps": null,
+        "net_prediction_note": "Legacy v1/closed profiles clip net at zero; paper_probe_v2 preserves signed net predictions."
+      },
+      "cost_sensitivity": {
+        "status": "APPROXIMATION",
+        "assumed_net_at_9_bps": 0.9184615384615379,
+        "approximated_net_at_15_bps": -5.081538461538462
+      }
+    },
+    "sideways_mean_reversion_paper_probe_v2": {
+      "status": "OK",
+      "n": 892,
+      "outcomes": {
+        "WIN": 244,
+        "LOSS": 532,
+        "FLAT": 116
+      },
+      "exit_reasons": {
+        "SL": {
+          "n": 261,
+          "mean_net_bps": -37.35911877394636,
+          "outcomes": {
+            "LOSS": 261
+          }
+        },
+        "TIMEOUT": {
+          "n": 485,
+          "mean_net_bps": -6.0601855670103095,
+          "outcomes": {
+            "LOSS": 271,
+            "WIN": 98,
+            "FLAT": 116
+          }
+        },
+        "TP": {
+          "n": 146,
+          "mean_net_bps": 30.22280821917808,
+          "outcomes": {
+            "WIN": 146
+          }
+        }
+      },
+      "mean_net_bps": -9.279585201793722,
+      "sample_sd_bps": 25.09171112922121,
+      "bootstrap_95": {
+        "status": "OK",
+        "blocks": 18,
+        "seed": 20261002,
+        "replicates": 2000,
+        "lower_bps": -10.892561220529737,
+        "upper_bps": -7.523598098809575,
+        "limited_blocks": false
+      },
+      "evidence_budget": {
+        "allowed": false,
+        "code": "STOP_NO_EDGE",
+        "n": 892,
+        "mean_net_bps": -9.279585201793722,
+        "upper_bound_bps": -7.8975670279806325,
+        "lower_bound_bps": -10.661603375606813
+      },
+      "barriers": {
+        "tp_share": 0.35872235872235875,
+        "tp_n": 146,
+        "sl_n": 261,
+        "median_tp_mfe_bps": 35.4607,
+        "median_sl_abs_mae_bps": 25.5185,
+        "tp_excursion_n": 146,
+        "sl_excursion_n": 261,
+        "driftless_tp_share": 0.4184787599706129,
+        "realized_breakeven_tp_share": 0.5527974776118348
+      },
+      "excursions": {
+        "mfe_gross_bps": {
+          "status": "OK",
+          "n": 892,
+          "missing": 0,
+          "thresholds": {
+            "10": {
+              "count": 507,
+              "fraction": 0.5683856502242153
+            },
+            "20": {
+              "count": 300,
+              "fraction": 0.336322869955157
+            },
+            "30": {
+              "count": 183,
+              "fraction": 0.20515695067264575
+            },
+            "35": {
+              "count": 146,
+              "fraction": 0.16367713004484305
+            }
+          }
+        },
+        "mae_gross_bps": {
+          "status": "OK",
+          "n": 892,
+          "missing": 0,
+          "thresholds": {
+            "10": {
+              "count": 577,
+              "fraction": 0.6468609865470852
+            },
+            "20": {
+              "count": 342,
+              "fraction": 0.3834080717488789
+            },
+            "30": {
+              "count": 43,
+              "fraction": 0.04820627802690583
+            },
+            "35": {
+              "count": 22,
+              "fraction": 0.02466367713004484
+            }
+          }
+        }
+      },
+      "calibration": {
+        "status": "OK",
+        "n": 892,
+        "missing_pairs": 0,
+        "mean_predicted_gross_bps": 11.71485006790275,
+        "mean_realized_gross_bps": -0.27959788940436936,
+        "mean_error_bps": 11.99444795730712,
+        "mean_absolute_error_bps": 22.665530403836794,
+        "pearson": 0.0016296121926294242,
+        "spearman": -0.03710705351207163,
+        "quintiles": [
+          {
+            "quintile": 1,
+            "n": 179,
+            "mean_predicted_bps": 4.6008080348766445,
+            "mean_realized_bps": 0.6235798059027116
+          },
+          {
+            "quintile": 2,
+            "n": 178,
+            "mean_predicted_bps": 7.387601433475062,
+            "mean_realized_bps": -1.4079294519216743
+          },
+          {
+            "quintile": 3,
+            "n": 178,
+            "mean_predicted_bps": 9.866882355363291,
+            "mean_realized_bps": -1.8184357186954099
+          },
+          {
+            "quintile": 4,
+            "n": 178,
+            "mean_predicted_bps": 13.16195583320513,
+            "mean_realized_bps": 0.5757388572780813
+          },
+          {
+            "quintile": 5,
+            "n": 179,
+            "mean_predicted_bps": 23.53058865699773,
+            "mean_realized_bps": 0.6189350903299422
+          }
+        ],
+        "diagnostic_note": "At least 5 pairs for correlations/quintiles; legacy descriptive means retained below 5. Prediction ties remain together; empty quintiles are possible.",
+        "net_prediction_n": 892,
+        "mean_predicted_net_bps": -3.165333921087441,
+        "net_prediction_note": "Legacy v1/closed profiles clip net at zero; paper_probe_v2 preserves signed net predictions."
+      },
+      "cost_sensitivity": {
+        "status": "APPROXIMATION",
+        "assumed_net_at_9_bps": -9.279585201793722,
+        "approximated_net_at_15_bps": -15.279585201793722
+      }
+    },
+    "trend_cost_aware_paper_probe_v2": {
+      "status": "OK",
+      "n": 4166,
+      "outcomes": {
+        "WIN": 1258,
+        "LOSS": 2289,
+        "FLAT": 619
+      },
+      "exit_reasons": {
+        "DYNAMIC_TARGET_EXIT": {
+          "n": 992,
+          "mean_net_bps": 37.347006048387094,
+          "outcomes": {
+            "WIN": 992
+          }
+        },
+        "HARD_STOP_STRUCTURAL": {
+          "n": 1033,
+          "mean_net_bps": -1.3469409486931267,
+          "outcomes": {
+            "FLAT": 550,
+            "LOSS": 278,
+            "WIN": 205
+          }
+        },
+        "HARD_STOP_VOLATILITY": {
+          "n": 1437,
+          "mean_net_bps": -39.6637717466945,
+          "outcomes": {
+            "LOSS": 1437
+          }
+        },
+        "TIMEOUT": {
+          "n": 435,
+          "mean_net_bps": -11.371655172413794,
+          "outcomes": {
+            "LOSS": 323,
+            "WIN": 55,
+            "FLAT": 57
+          }
+        },
+        "TREND_INVALIDATED": {
+          "n": 269,
+          "mean_net_bps": -16.810483271375464,
+          "outcomes": {
+            "LOSS": 251,
+            "FLAT": 12,
+            "WIN": 6
+          }
+        }
+      },
+      "mean_net_bps": -7.3952688430148825,
+      "sample_sd_bps": 33.40777921803015,
+      "bootstrap_95": {
+        "status": "OK",
+        "blocks": 18,
+        "seed": 20261002,
+        "replicates": 2000,
+        "lower_bps": -8.851290284345946,
+        "upper_bps": -5.84842214672485,
+        "limited_blocks": false
+      },
+      "evidence_budget": {
+        "allowed": false,
+        "code": "STOP_NO_EDGE",
+        "n": 4166,
+        "mean_net_bps": -7.3952688430148825,
+        "upper_bound_bps": -6.543829181769709,
+        "lower_bound_bps": -8.246708504260056
+      },
+      "barriers": {
+        "tp_share": null,
+        "tp_n": 0,
+        "sl_n": 0,
+        "median_tp_mfe_bps": null,
+        "median_sl_abs_mae_bps": null,
+        "tp_excursion_n": 0,
+        "sl_excursion_n": 0,
+        "driftless_tp_share": null,
+        "realized_breakeven_tp_share": null
+      },
+      "excursions": {
+        "mfe_gross_bps": {
+          "status": "OK",
+          "n": 4166,
+          "missing": 0,
+          "thresholds": {
+            "10": {
+              "count": 2579,
+              "fraction": 0.6190590494479117
+            },
+            "20": {
+              "count": 1687,
+              "fraction": 0.40494479116658666
+            },
+            "30": {
+              "count": 1176,
+              "fraction": 0.28228516562650025
+            },
+            "35": {
+              "count": 992,
+              "fraction": 0.23811809889582333
+            }
+          }
+        },
+        "mae_gross_bps": {
+          "status": "OK",
+          "n": 4166,
+          "missing": 0,
+          "thresholds": {
+            "10": {
+              "count": 2571,
+              "fraction": 0.6171387421987518
+            },
+            "20": {
+              "count": 1729,
+              "fraction": 0.41502640422467596
+            },
+            "30": {
+              "count": 420,
+              "fraction": 0.10081613058089295
+            },
+            "35": {
+              "count": 242,
+              "fraction": 0.05808929428708593
+            }
+          }
+        }
+      },
+      "calibration": {
+        "status": "OK",
+        "n": 4166,
+        "missing_pairs": 0,
+        "mean_predicted_gross_bps": 3.5264382433845864,
+        "mean_realized_gross_bps": 1.6047978546184583,
+        "mean_error_bps": 1.921640388766128,
+        "mean_absolute_error_bps": 25.86597393483309,
+        "pearson": 0.04294338429835159,
+        "spearman": -0.039686006017597315,
+        "quintiles": [
+          {
+            "quintile": 1,
+            "n": 834,
+            "mean_predicted_bps": 0.6426964710428589,
+            "mean_realized_bps": 1.3368290225742359
+          },
+          {
+            "quintile": 2,
+            "n": 833,
+            "mean_predicted_bps": 1.5254528081767025,
+            "mean_realized_bps": 1.5182664224055649
+          },
+          {
+            "quintile": 3,
+            "n": 833,
+            "mean_predicted_bps": 2.5485294537041545,
+            "mean_realized_bps": 0.7255941946553285
+          },
+          {
+            "quintile": 4,
+            "n": 833,
+            "mean_predicted_bps": 4.081632177920913,
+            "mean_realized_bps": 2.443697474518061
+          },
+          {
+            "quintile": 5,
+            "n": 833,
+            "mean_predicted_bps": 8.837342180955064,
+            "mean_realized_bps": 1.9999238502140644
+          }
+        ],
+        "diagnostic_note": "At least 5 pairs for correlations/quintiles; legacy descriptive means retained below 5. Prediction ties remain together; empty quintiles are possible.",
+        "net_prediction_n": 4166,
+        "mean_predicted_net_bps": -11.71936388059176,
+        "net_prediction_note": "Legacy v1/closed profiles clip net at zero; paper_probe_v2 preserves signed net predictions."
+      },
+      "cost_sensitivity": {
+        "status": "APPROXIMATION",
+        "assumed_net_at_9_bps": -7.3952688430148825,
+        "approximated_net_at_15_bps": -13.395268843014883
+      }
+    },
+    "volatility_breakout_paper_probe_v2": {
+      "status": "OK",
+      "n": 262,
+      "outcomes": {
+        "WIN": 116,
+        "LOSS": 132,
+        "FLAT": 14
+      },
+      "exit_reasons": {
+        "SL": {
+          "n": 90,
+          "mean_net_bps": -37.63288888888889,
+          "outcomes": {
+            "LOSS": 90
+          }
+        },
+        "TIMEOUT": {
+          "n": 71,
+          "mean_net_bps": -7.088732394366197,
+          "outcomes": {
+            "LOSS": 42,
+            "WIN": 15,
+            "FLAT": 14
+          }
+        },
+        "TP": {
+          "n": 101,
+          "mean_net_bps": 32.3429702970297,
+          "outcomes": {
+            "WIN": 101
+          }
+        }
+      },
+      "mean_net_bps": -2.380229007633588,
+      "sample_sd_bps": 31.807303962894554,
+      "bootstrap_95": {
+        "status": "OK",
+        "blocks": 18,
+        "seed": 20261002,
+        "replicates": 2000,
+        "lower_bps": -6.999314957410286,
+        "upper_bps": 1.6734031505851417,
+        "limited_blocks": false
+      },
+      "evidence_budget": {
+        "allowed": false,
+        "code": "STOP_BUDGET_EXHAUSTED",
+        "n": 262,
+        "mean_net_bps": -2.380229007633588,
+        "upper_bound_bps": 0.8522976556019266,
+        "lower_bound_bps": -5.612755670869102
+      },
+      "barriers": {
+        "tp_share": 0.5287958115183246,
+        "tp_n": 101,
+        "sl_n": 90,
+        "median_tp_mfe_bps": 36.341,
+        "median_sl_abs_mae_bps": 25.7638,
+        "tp_excursion_n": 101,
+        "sl_excursion_n": 90,
+        "driftless_tp_share": 0.4148439412090531,
+        "realized_breakeven_tp_share": 0.53779816820687
+      },
+      "excursions": {
+        "mfe_gross_bps": {
+          "status": "OK",
+          "n": 262,
+          "missing": 0,
+          "thresholds": {
+            "10": {
+              "count": 205,
+              "fraction": 0.7824427480916031
+            },
+            "20": {
+              "count": 151,
+              "fraction": 0.5763358778625954
+            },
+            "30": {
+              "count": 114,
+              "fraction": 0.4351145038167939
+            },
+            "35": {
+              "count": 101,
+              "fraction": 0.38549618320610685
+            }
+          }
+        },
+        "mae_gross_bps": {
+          "status": "OK",
+          "n": 262,
+          "missing": 0,
+          "thresholds": {
+            "10": {
+              "count": 151,
+              "fraction": 0.5763358778625954
+            },
+            "20": {
+              "count": 109,
+              "fraction": 0.41603053435114506
+            },
+            "30": {
+              "count": 22,
+              "fraction": 0.08396946564885496
+            },
+            "35": {
+              "count": 7,
+              "fraction": 0.026717557251908396
+            }
+          }
+        }
+      },
+      "calibration": {
+        "status": "OK",
+        "n": 262,
+        "missing_pairs": 0,
+        "mean_predicted_gross_bps": 29.923816927678224,
+        "mean_realized_gross_bps": 6.619784576400364,
+        "mean_error_bps": 23.30403235127786,
+        "mean_absolute_error_bps": 32.38712322269378,
+        "pearson": 0.07580574815387808,
+        "spearman": 0.0689391726625375,
+        "quintiles": [
+          {
+            "quintile": 1,
+            "n": 53,
+            "mean_predicted_bps": 13.765598133251348,
+            "mean_realized_bps": 3.8410462640608047
+          },
+          {
+            "quintile": 2,
+            "n": 52,
+            "mean_predicted_bps": 20.80583474996563,
+            "mean_realized_bps": 3.3466113007490272
+          },
+          {
+            "quintile": 3,
+            "n": 52,
+            "mean_predicted_bps": 26.486059259940802,
+            "mean_realized_bps": 7.260324994620063
+          },
+          {
+            "quintile": 4,
+            "n": 52,
+            "mean_predicted_bps": 32.95457428841513,
+            "mean_realized_bps": 4.8820903516264424
+          },
+          {
+            "quintile": 5,
+            "n": 53,
+            "mean_predicted_bps": 55.42730155616325,
+            "mean_realized_bps": 13.686390969394434
+          }
+        ],
+        "diagnostic_note": "At least 5 pairs for correlations/quintiles; legacy descriptive means retained below 5. Prediction ties remain together; empty quintiles are possible.",
+        "net_prediction_n": 262,
+        "mean_predicted_net_bps": 14.810220705843298,
+        "net_prediction_note": "Legacy v1/closed profiles clip net at zero; paper_probe_v2 preserves signed net predictions."
+      },
+      "cost_sensitivity": {
+        "status": "APPROXIMATION",
+        "assumed_net_at_9_bps": -2.380229007633588,
+        "approximated_net_at_15_bps": -8.380229007633588
+      }
+    }
+  },
+  "by_profile": {
+    "UNKNOWN_PROFILE": {
+      "status": "OK",
+      "n": 39,
+      "outcomes": {
+        "WIN": 13,
+        "LOSS": 23,
+        "FLAT": 3
+      },
+      "exit_reasons": {
+        "SL": {
+          "n": 23,
+          "mean_net_bps": -43.544347826086955,
+          "outcomes": {
+            "LOSS": 23
+          }
+        },
+        "TIMEOUT": {
+          "n": 12,
+          "mean_net_bps": 37.32666666666667,
+          "outcomes": {
+            "WIN": 9,
+            "FLAT": 3
+          }
+        },
+        "TP": {
+          "n": 4,
+          "mean_net_bps": 147.355,
+          "outcomes": {
+            "WIN": 4
+          }
+        }
+      },
+      "mean_net_bps": 0.9184615384615379,
+      "sample_sd_bps": 67.11707424691267,
+      "bootstrap_95": {
+        "status": "OK",
+        "blocks": 3,
+        "seed": 20261002,
+        "replicates": 2000,
+        "lower_bps": -26.39,
+        "upper_bps": 12.01,
+        "limited_blocks": false
+      },
+      "evidence_budget": {
+        "allowed": true,
+        "code": "CONTINUE",
+        "n": 39,
+        "mean_net_bps": 0.9184615384615379,
+        "upper_bound_bps": 18.59782463265094,
+        "lower_bound_bps": -16.760901555727862
+      },
+      "barriers": {
+        "tp_share": 0.14814814814814814,
+        "tp_n": 4,
+        "sl_n": 23,
+        "median_tp_mfe_bps": 156.43785,
+        "median_sl_abs_mae_bps": 29.4415,
+        "tp_excursion_n": 4,
+        "sl_excursion_n": 23,
+        "driftless_tp_share": 0.1583903752622333,
+        "realized_breakeven_tp_share": 0.22810108217738237
+      },
+      "excursions": {
+        "mfe_gross_bps": {
+          "status": "OK",
+          "n": 39,
+          "missing": 0,
+          "thresholds": {
+            "10": {
+              "count": 26,
+              "fraction": 0.6666666666666666
+            },
+            "20": {
+              "count": 21,
+              "fraction": 0.5384615384615384
+            },
+            "30": {
+              "count": 17,
+              "fraction": 0.4358974358974359
+            },
+            "35": {
+              "count": 15,
+              "fraction": 0.38461538461538464
+            }
+          }
+        },
+        "mae_gross_bps": {
+          "status": "OK",
+          "n": 39,
+          "missing": 0,
+          "thresholds": {
+            "10": {
+              "count": 27,
+              "fraction": 0.6923076923076923
+            },
+            "20": {
+              "count": 23,
+              "fraction": 0.5897435897435898
+            },
+            "30": {
+              "count": 11,
+              "fraction": 0.28205128205128205
+            },
+            "35": {
+              "count": 5,
+              "fraction": 0.1282051282051282
+            }
+          }
+        }
+      },
+      "calibration": {
+        "status": "NO_DATA",
+        "n": 0,
+        "missing_pairs": 39,
+        "mean_predicted_gross_bps": null,
+        "mean_realized_gross_bps": null,
+        "mean_error_bps": null,
+        "mean_absolute_error_bps": null,
+        "pearson": null,
+        "spearman": null,
+        "quintiles": [],
+        "diagnostic_note": "At least 5 pairs for correlations/quintiles; legacy descriptive means retained below 5. Prediction ties remain together; empty quintiles are possible.",
+        "net_prediction_n": 0,
+        "mean_predicted_net_bps": null,
+        "net_prediction_note": "Legacy v1/closed profiles clip net at zero; paper_probe_v2 preserves signed net predictions."
+      },
+      "cost_sensitivity": {
+        "status": "APPROXIMATION",
+        "assumed_net_at_9_bps": 0.9184615384615379,
+        "approximated_net_at_15_bps": -5.081538461538462
+      }
+    },
+    "paper_probe_v2": {
+      "status": "OK",
+      "n": 5320,
+      "outcomes": {
+        "WIN": 1618,
+        "LOSS": 2953,
+        "FLAT": 749
+      },
+      "exit_reasons": {
+        "DYNAMIC_TARGET_EXIT": {
+          "n": 992,
+          "mean_net_bps": 37.347006048387094,
+          "outcomes": {
+            "WIN": 992
+          }
+        },
+        "HARD_STOP_STRUCTURAL": {
+          "n": 1033,
+          "mean_net_bps": -1.3469409486931267,
+          "outcomes": {
+            "FLAT": 550,
+            "LOSS": 278,
+            "WIN": 205
+          }
+        },
+        "HARD_STOP_VOLATILITY": {
+          "n": 1437,
+          "mean_net_bps": -39.6637717466945,
+          "outcomes": {
+            "LOSS": 1437
+          }
+        },
+        "SL": {
+          "n": 351,
+          "mean_net_bps": -37.429316239316236,
+          "outcomes": {
+            "LOSS": 351
+          }
+        },
+        "TIMEOUT": {
+          "n": 991,
+          "mean_net_bps": -8.46534813319879,
+          "outcomes": {
+            "LOSS": 636,
+            "WIN": 168,
+            "FLAT": 187
+          }
+        },
+        "TP": {
+          "n": 247,
+          "mean_net_bps": 31.089757085020242,
+          "outcomes": {
+            "WIN": 247
+          }
+        },
+        "TREND_INVALIDATED": {
+          "n": 269,
+          "mean_net_bps": -16.810483271375464,
+          "outcomes": {
+            "LOSS": 251,
+            "FLAT": 12,
+            "WIN": 6
+          }
+        }
+      },
+      "mean_net_bps": -7.46422932330827,
+      "sample_sd_bps": 32.1072490265467,
+      "bootstrap_95": {
+        "status": "OK",
+        "blocks": 18,
+        "seed": 20261002,
+        "replicates": 2000,
+        "lower_bps": -8.71576634326271,
+        "upper_bps": -6.093346872324033,
+        "limited_blocks": false
+      },
+      "evidence_budget": {
+        "allowed": false,
+        "code": "STOP_NO_EDGE",
+        "n": 5320,
+        "mean_net_bps": -7.46422932330827,
+        "upper_bound_bps": -6.740104921704616,
+        "lower_bound_bps": -8.188353724911925
+      },
+      "barriers": {
+        "tp_share": 0.41304347826086957,
+        "tp_n": 247,
+        "sl_n": 351,
+        "median_tp_mfe_bps": 35.5797,
+        "median_sl_abs_mae_bps": 25.6065,
+        "tp_excursion_n": 247,
+        "sl_excursion_n": 351,
+        "driftless_tp_share": 0.41850123066966083,
+        "realized_breakeven_tp_share": 0.5462612732974916
+      },
+      "excursions": {
+        "mfe_gross_bps": {
+          "status": "OK",
+          "n": 5320,
+          "missing": 0,
+          "thresholds": {
+            "10": {
+              "count": 3291,
+              "fraction": 0.6186090225563909
+            },
+            "20": {
+              "count": 2138,
+              "fraction": 0.4018796992481203
+            },
+            "30": {
+              "count": 1473,
+              "fraction": 0.2768796992481203
+            },
+            "35": {
+              "count": 1239,
+              "fraction": 0.23289473684210527
+            }
+          }
+        },
+        "mae_gross_bps": {
+          "status": "OK",
+          "n": 5320,
+          "missing": 0,
+          "thresholds": {
+            "10": {
+              "count": 3299,
+              "fraction": 0.6201127819548872
+            },
+            "20": {
+              "count": 2180,
+              "fraction": 0.40977443609022557
+            },
+            "30": {
+              "count": 485,
+              "fraction": 0.09116541353383459
+            },
+            "35": {
+              "count": 271,
+              "fraction": 0.05093984962406015
+            }
+          }
+        }
+      },
+      "calibration": {
+        "status": "OK",
+        "n": 5320,
+        "missing_pairs": 0,
+        "mean_predicted_gross_bps": 6.199403762699461,
+        "mean_realized_gross_bps": 1.5358214481219352,
+        "mean_error_bps": 4.663582314577527,
+        "mean_absolute_error_bps": 25.650512559602035,
+        "pearson": 0.03707281030672218,
+        "spearman": -0.01915933742638,
+        "quintiles": [
+          {
+            "quintile": 1,
+            "n": 1064,
+            "mean_predicted_bps": 0.7638406419483095,
+            "mean_realized_bps": 1.7243536847490735
+          },
+          {
+            "quintile": 2,
+            "n": 1064,
+            "mean_predicted_bps": 1.919015888783883,
+            "mean_realized_bps": 0.6456887258211529
+          },
+          {
+            "quintile": 3,
+            "n": 1064,
+            "mean_predicted_bps": 3.4673864491878765,
+            "mean_realized_bps": 1.0274307251960055
+          },
+          {
+            "quintile": 4,
+            "n": 1064,
+            "mean_predicted_bps": 6.3088085718685045,
+            "mean_realized_bps": 0.908140166545891
+          },
+          {
+            "quintile": 5,
+            "n": 1064,
+            "mean_predicted_bps": 18.537967261708733,
+            "mean_realized_bps": 3.373493938297553
+          }
+        ],
+        "diagnostic_note": "At least 5 pairs for correlations/quintiles; legacy descriptive means retained below 5. Prediction ties remain together; empty quintiles are possible.",
+        "net_prediction_n": 5320,
+        "mean_predicted_net_bps": -8.978584578801566,
+        "net_prediction_note": "Legacy v1/closed profiles clip net at zero; paper_probe_v2 preserves signed net predictions."
+      },
+      "cost_sensitivity": {
+        "status": "APPROXIMATION",
+        "assumed_net_at_9_bps": -7.46422932330827,
+        "approximated_net_at_15_bps": -13.46422932330827
+      }
+    }
+  },
+  "policy_tag_counts": {
+    "OK": 5320,
+    "NO_POLICY": 39,
+    "INVALID_TAG": 0
+  },
+  "by_policy": {
+    "NO_POLICY": {
+      "NO_POLICY": {
+        "status": "OK",
+        "n": 39,
+        "outcomes": {
+          "WIN": 13,
+          "LOSS": 23,
+          "FLAT": 3
+        },
+        "exit_reasons": {
+          "SL": {
+            "n": 23,
+            "mean_net_bps": -43.544347826086955,
+            "outcomes": {
+              "LOSS": 23
+            }
+          },
+          "TIMEOUT": {
+            "n": 12,
+            "mean_net_bps": 37.32666666666667,
+            "outcomes": {
+              "WIN": 9,
+              "FLAT": 3
+            }
+          },
+          "TP": {
+            "n": 4,
+            "mean_net_bps": 147.355,
+            "outcomes": {
+              "WIN": 4
+            }
+          }
+        },
+        "mean_net_bps": 0.9184615384615379,
+        "sample_sd_bps": 67.11707424691267,
+        "bootstrap_95": {
+          "status": "OK",
+          "blocks": 3,
+          "seed": 20261002,
+          "replicates": 2000,
+          "lower_bps": -26.39,
+          "upper_bps": 12.01,
+          "limited_blocks": false
+        },
+        "evidence_budget": {
+          "allowed": true,
+          "code": "CONTINUE",
+          "n": 39,
+          "mean_net_bps": 0.9184615384615379,
+          "upper_bound_bps": 18.59782463265094,
+          "lower_bound_bps": -16.760901555727862
+        },
+        "barriers": {
+          "tp_share": 0.14814814814814814,
+          "tp_n": 4,
+          "sl_n": 23,
+          "median_tp_mfe_bps": 156.43785,
+          "median_sl_abs_mae_bps": 29.4415,
+          "tp_excursion_n": 4,
+          "sl_excursion_n": 23,
+          "driftless_tp_share": 0.1583903752622333,
+          "realized_breakeven_tp_share": 0.22810108217738237
+        },
+        "excursions": {
+          "mfe_gross_bps": {
+            "status": "OK",
+            "n": 39,
+            "missing": 0,
+            "thresholds": {
+              "10": {
+                "count": 26,
+                "fraction": 0.6666666666666666
+              },
+              "20": {
+                "count": 21,
+                "fraction": 0.5384615384615384
+              },
+              "30": {
+                "count": 17,
+                "fraction": 0.4358974358974359
+              },
+              "35": {
+                "count": 15,
+                "fraction": 0.38461538461538464
+              }
+            }
+          },
+          "mae_gross_bps": {
+            "status": "OK",
+            "n": 39,
+            "missing": 0,
+            "thresholds": {
+              "10": {
+                "count": 27,
+                "fraction": 0.6923076923076923
+              },
+              "20": {
+                "count": 23,
+                "fraction": 0.5897435897435898
+              },
+              "30": {
+                "count": 11,
+                "fraction": 0.28205128205128205
+              },
+              "35": {
+                "count": 5,
+                "fraction": 0.1282051282051282
+              }
+            }
+          }
+        },
+        "calibration": {
+          "status": "NO_DATA",
+          "n": 0,
+          "missing_pairs": 39,
+          "mean_predicted_gross_bps": null,
+          "mean_realized_gross_bps": null,
+          "mean_error_bps": null,
+          "mean_absolute_error_bps": null,
+          "pearson": null,
+          "spearman": null,
+          "quintiles": [],
+          "diagnostic_note": "At least 5 pairs for correlations/quintiles; legacy descriptive means retained below 5. Prediction ties remain together; empty quintiles are possible.",
+          "net_prediction_n": 0,
+          "mean_predicted_net_bps": null,
+          "net_prediction_note": "Legacy v1/closed profiles clip net at zero; paper_probe_v2 preserves signed net predictions."
+        },
+        "cost_sensitivity": {
+          "status": "APPROXIMATION",
+          "assumed_net_at_9_bps": 0.9184615384615379,
+          "approximated_net_at_15_bps": -5.081538461538462
+        },
+        "policy_probability": {
+          "n": 0,
+          "mean": null,
+          "min": null,
+          "max": null
+        }
+      }
+    },
+    "paper_source_learning_stonkfly_v1": {
+      "CONTROL": {
+        "status": "OK",
+        "n": 7,
+        "outcomes": {
+          "WIN": 2,
+          "LOSS": 3,
+          "FLAT": 2
+        },
+        "exit_reasons": {
+          "HARD_STOP_STRUCTURAL": {
+            "n": 4,
+            "mean_net_bps": 5.4174999999999995,
+            "outcomes": {
+              "FLAT": 2,
+              "WIN": 2
+            }
+          },
+          "SL": {
+            "n": 1,
+            "mean_net_bps": -34.18,
+            "outcomes": {
+              "LOSS": 1
+            }
+          },
+          "TIMEOUT": {
+            "n": 2,
+            "mean_net_bps": -10.254999999999999,
+            "outcomes": {
+              "LOSS": 2
+            }
+          }
+        },
+        "mean_net_bps": -4.717142857142857,
+        "sample_sd_bps": 15.778143864521068,
+        "bootstrap_95": {
+          "status": "OK",
+          "blocks": 5,
+          "seed": 20261002,
+          "replicates": 2000,
+          "lower_bps": -17.0075,
+          "upper_bps": 6.016666666666666,
+          "limited_blocks": false
+        },
+        "evidence_budget": {
+          "allowed": true,
+          "code": "CONTINUE",
+          "n": 7,
+          "mean_net_bps": -4.717142857142857,
+          "upper_bound_bps": 5.092942674551892,
+          "lower_bound_bps": -14.527228388837607
+        },
+        "barriers": {
+          "tp_share": 0.0,
+          "tp_n": 0,
+          "sl_n": 1,
+          "median_tp_mfe_bps": null,
+          "median_sl_abs_mae_bps": 25.1756,
+          "tp_excursion_n": 0,
+          "sl_excursion_n": 1,
+          "driftless_tp_share": null,
+          "realized_breakeven_tp_share": null
+        },
+        "excursions": {
+          "mfe_gross_bps": {
+            "status": "OK",
+            "n": 7,
+            "missing": 0,
+            "thresholds": {
+              "10": {
+                "count": 5,
+                "fraction": 0.7142857142857143
+              },
+              "20": {
+                "count": 3,
+                "fraction": 0.42857142857142855
+              },
+              "30": {
+                "count": 1,
+                "fraction": 0.14285714285714285
+              },
+              "35": {
+                "count": 0,
+                "fraction": 0.0
+              }
+            }
+          },
+          "mae_gross_bps": {
+            "status": "OK",
+            "n": 7,
+            "missing": 0,
+            "thresholds": {
+              "10": {
+                "count": 3,
+                "fraction": 0.42857142857142855
+              },
+              "20": {
+                "count": 3,
+                "fraction": 0.42857142857142855
+              },
+              "30": {
+                "count": 0,
+                "fraction": 0.0
+              },
+              "35": {
+                "count": 0,
+                "fraction": 0.0
+              }
+            }
+          }
+        },
+        "calibration": {
+          "status": "OK",
+          "n": 7,
+          "missing_pairs": 0,
+          "mean_predicted_gross_bps": 4.971708899044383,
+          "mean_realized_gross_bps": 4.283422556072995,
+          "mean_error_bps": 0.6882863429713886,
+          "mean_absolute_error_bps": 15.118760746079493,
+          "pearson": -0.8772701962148833,
+          "spearman": -0.7142857142857143,
+          "quintiles": [
+            {
+              "quintile": 1,
+              "n": 2,
+              "mean_predicted_bps": 0.9582754100625499,
+              "mean_realized_bps": 16.213250327884452
+            },
+            {
+              "quintile": 2,
+              "n": 1,
+              "mean_predicted_bps": 1.7370225154935068,
+              "mean_realized_bps": 4.797195460108927
+            },
+            {
+              "quintile": 3,
+              "n": 1,
+              "mean_predicted_bps": 3.506672864176891,
+              "mean_realized_bps": 20.443210494796027
+            },
+            {
+              "quintile": 4,
+              "n": 1,
+              "mean_predicted_bps": 4.280212542740631,
+              "mean_realized_bps": -2.4885635556393115
+            },
+            {
+              "quintile": 5,
+              "n": 2,
+              "mean_predicted_bps": 11.680751775387277,
+              "mean_realized_bps": -12.597192581261796
+            }
+          ],
+          "diagnostic_note": "At least 5 pairs for correlations/quintiles; legacy descriptive means retained below 5. Prediction ties remain together; empty quintiles are possible.",
+          "net_prediction_n": 7,
+          "mean_predicted_net_bps": -8.534970569108326,
+          "net_prediction_note": "Legacy v1/closed profiles clip net at zero; paper_probe_v2 preserves signed net predictions."
+        },
+        "cost_sensitivity": {
+          "status": "APPROXIMATION",
+          "assumed_net_at_9_bps": -4.717142857142857,
+          "approximated_net_at_15_bps": -10.717142857142857
+        },
+        "policy_probability": {
+          "n": 7,
+          "mean": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        }
+      }
+    },
+    "paper_source_learning_v1": {
+      "CONTROL": {
+        "status": "OK",
+        "n": 5313,
+        "outcomes": {
+          "WIN": 1616,
+          "LOSS": 2950,
+          "FLAT": 747
+        },
+        "exit_reasons": {
+          "DYNAMIC_TARGET_EXIT": {
+            "n": 992,
+            "mean_net_bps": 37.347006048387094,
+            "outcomes": {
+              "WIN": 992
+            }
+          },
+          "HARD_STOP_STRUCTURAL": {
+            "n": 1029,
+            "mean_net_bps": -1.3732361516034985,
+            "outcomes": {
+              "FLAT": 548,
+              "LOSS": 278,
+              "WIN": 203
+            }
+          },
+          "HARD_STOP_VOLATILITY": {
+            "n": 1437,
+            "mean_net_bps": -39.6637717466945,
+            "outcomes": {
+              "LOSS": 1437
+            }
+          },
+          "SL": {
+            "n": 350,
+            "mean_net_bps": -37.4386,
+            "outcomes": {
+              "LOSS": 350
+            }
+          },
+          "TIMEOUT": {
+            "n": 989,
+            "mean_net_bps": -8.461729019211324,
+            "outcomes": {
+              "LOSS": 634,
+              "WIN": 168,
+              "FLAT": 187
+            }
+          },
+          "TP": {
+            "n": 247,
+            "mean_net_bps": 31.089757085020242,
+            "outcomes": {
+              "WIN": 247
+            }
+          },
+          "TREND_INVALIDATED": {
+            "n": 269,
+            "mean_net_bps": -16.810483271375464,
+            "outcomes": {
+              "LOSS": 251,
+              "FLAT": 12,
+              "WIN": 6
+            }
+          }
+        },
+        "mean_net_bps": -7.467848673066064,
+        "sample_sd_bps": 32.12386569100022,
+        "bootstrap_95": {
+          "status": "OK",
+          "blocks": 18,
+          "seed": 20261002,
+          "replicates": 2000,
+          "lower_bps": -8.71930324566156,
+          "upper_bps": -6.101889206905871,
+          "limited_blocks": false
+        },
+        "evidence_budget": {
+          "allowed": false,
+          "code": "STOP_NO_EDGE",
+          "n": 5313,
+          "mean_net_bps": -7.467848673066064,
+          "upper_bound_bps": -6.742872395778665,
+          "lower_bound_bps": -8.192824950353463
+        },
+        "barriers": {
+          "tp_share": 0.4137353433835846,
+          "tp_n": 247,
+          "sl_n": 350,
+          "median_tp_mfe_bps": 35.5797,
+          "median_sl_abs_mae_bps": 25.618450000000003,
+          "tp_excursion_n": 247,
+          "sl_excursion_n": 350,
+          "driftless_tp_share": 0.4186147783879088,
+          "realized_breakeven_tp_share": 0.5463227427669324
+        },
+        "excursions": {
+          "mfe_gross_bps": {
+            "status": "OK",
+            "n": 5313,
+            "missing": 0,
+            "thresholds": {
+              "10": {
+                "count": 3286,
+                "fraction": 0.6184829663090533
+              },
+              "20": {
+                "count": 2135,
+                "fraction": 0.4018445322793149
+              },
+              "30": {
+                "count": 1472,
+                "fraction": 0.27705627705627706
+              },
+              "35": {
+                "count": 1239,
+                "fraction": 0.233201581027668
+              }
+            }
+          },
+          "mae_gross_bps": {
+            "status": "OK",
+            "n": 5313,
+            "missing": 0,
+            "thresholds": {
+              "10": {
+                "count": 3296,
+                "fraction": 0.6203651421042725
+              },
+              "20": {
+                "count": 2177,
+                "fraction": 0.40974967061923584
+              },
+              "30": {
+                "count": 485,
+                "fraction": 0.09128552606813477
+              },
+              "35": {
+                "count": 271,
+                "fraction": 0.05100696405044231
+              }
+            }
+          }
+        },
+        "calibration": {
+          "status": "OK",
+          "n": 5313,
+          "missing_pairs": 0,
+          "mean_predicted_gross_bps": 6.201021278988862,
+          "mean_realized_gross_bps": 1.532201420311723,
+          "mean_error_bps": 4.668819858677139,
+          "mean_absolute_error_bps": 25.664388385443306,
+          "pearson": 0.037396992556860284,
+          "spearman": -0.018647387647908204,
+          "quintiles": [
+            {
+              "quintile": 1,
+              "n": 1063,
+              "mean_predicted_bps": 0.76400385013938,
+              "mean_realized_bps": 1.700050509841723
+            },
+            {
+              "quintile": 2,
+              "n": 1062,
+              "mean_predicted_bps": 1.9197454639032707,
+              "mean_realized_bps": 0.6378038952627982
+            },
+            {
+              "quintile": 3,
+              "n": 1063,
+              "mean_predicted_bps": 3.467550127297281,
+              "mean_realized_bps": 0.9792834723714358
+            },
+            {
+              "quintile": 4,
+              "n": 1062,
+              "mean_predicted_bps": 6.308530951414024,
+              "mean_realized_bps": 0.9421216620774038
+            },
+            {
+              "quintile": 5,
+              "n": 1063,
+              "mean_predicted_bps": 18.541349599422094,
+              "mean_realized_bps": 3.4003510640905947
+            }
+          ],
+          "diagnostic_note": "At least 5 pairs for correlations/quintiles; legacy descriptive means retained below 5. Prediction ties remain together; empty quintiles are possible.",
+          "net_prediction_n": 5313,
+          "mean_predicted_net_bps": -8.979169050487592,
+          "net_prediction_note": "Legacy v1/closed profiles clip net at zero; paper_probe_v2 preserves signed net predictions."
+        },
+        "cost_sensitivity": {
+          "status": "APPROXIMATION",
+          "assumed_net_at_9_bps": -7.467848673066064,
+          "approximated_net_at_15_bps": -13.467848673066065
+        },
+        "policy_probability": {
+          "n": 5313,
+          "mean": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        }
+      }
+    }
+  },
+  "experiments": {
+    "paper_source_learning_stonkfly_v1": {
+      "verdict": {
+        "codes": [
+          "EFFECT_INSUFFICIENT_DATA"
+        ],
+        "adaptive": {
+          "n": 0,
+          "mean_bps": null,
+          "sd_bps": null,
+          "lower_bps": null,
+          "upper_bps": null
+        },
+        "control": {
+          "n": 7,
+          "mean_bps": -4.717142857142857,
+          "sd_bps": 15.778143864521068,
+          "lower_bps": -14.527228388837607,
+          "upper_bps": 5.092942674551892
+        },
+        "diff_bps": null,
+        "diff_low_bps": null,
+        "diff_high_bps": null
+      },
+      "bootstrap_difference_95": {
+        "status": "NO_DATA",
+        "blocks": 5,
+        "shared_blocks": 0,
+        "seed": 20261002,
+        "replicates": 2000,
+        "valid_replicates": 0,
+        "skipped_replicates": 0,
+        "lower_bps": null,
+        "upper_bps": null,
+        "limited_blocks": false,
+        "method": "paired UTC exit-day blocks; missing-arm resamples excluded"
+      }
+    },
+    "paper_source_learning_v1": {
+      "verdict": {
+        "codes": [
+          "CONTROL_NO_EDGE",
+          "EFFECT_INSUFFICIENT_DATA"
+        ],
+        "adaptive": {
+          "n": 0,
+          "mean_bps": null,
+          "sd_bps": null,
+          "lower_bps": null,
+          "upper_bps": null
+        },
+        "control": {
+          "n": 5313,
+          "mean_bps": -7.467848673066064,
+          "sd_bps": 32.12386569100022,
+          "lower_bps": -8.192824950353463,
+          "upper_bps": -6.742872395778665
+        },
+        "diff_bps": null,
+        "diff_low_bps": null,
+        "diff_high_bps": null
+      },
+      "bootstrap_difference_95": {
+        "status": "NO_DATA",
+        "blocks": 18,
+        "shared_blocks": 0,
+        "seed": 20261002,
+        "replicates": 2000,
+        "valid_replicates": 0,
+        "skipped_replicates": 0,
+        "lower_bps": null,
+        "upper_bps": null,
+        "limited_blocks": false,
+        "method": "paired UTC exit-day blocks; missing-arm resamples excluded"
+      }
+    }
+  },
+  "learning_diagnostics": {
+    "paper_source_learning_stonkfly_v1": {
+      "signal_gross": {
+        "n": 7,
+        "mean_bps": 4.283422556072995,
+        "half_width_bps": 11.687692628237285
+      },
+      "context_dispersion": null,
+      "context_persistence": null,
+      "estimate_vs_outcome": {
+        "n": 7,
+        "spearman": -0.31524416249564025,
+        "pearson": -0.5422657709218017
+      },
+      "adaptive_probability": null,
+      "learning_curve": [],
+      "reasons": [
+        "POSITIVE_GROSS_NOT_SHOWN",
+        "CONTEXT_DIFFERENCE_INSUFFICIENT_DATA",
+        "PERSISTENCE_INSUFFICIENT_DATA",
+        "RANKING_INSUFFICIENT_DATA"
+      ]
+    },
+    "paper_source_learning_v1": {
+      "signal_gross": {
+        "n": 5313,
+        "mean_bps": 1.532201420311723,
+        "half_width_bps": 0.8638020105314547
+      },
+      "context_dispersion": {
+        "contexts": 33,
+        "observed_sd_of_means_bps": 5.233683808286565,
+        "noise_sd_bps": 3.976726512001934,
+        "ratio": 1.3160783857001679,
+        "chi2": 53.27837992042822,
+        "dof": 32,
+        "p_value": 0.010554805289476747
+      },
+      "context_persistence": {
+        "contexts": 33,
+        "pearson": 0.3879342963485482,
+        "spearman": 0.3178475935828877
+      },
+      "estimate_vs_outcome": {
+        "n": 5313,
+        "spearman": -0.011585596010971975,
+        "pearson": 0.010581120193766717
+      },
+      "adaptive_probability": null,
+      "learning_curve": [
+        {
+          "from_ts": 1795441407.8344734,
+          "to_ts": 1795806328.699713,
+          "adaptive_n": 0,
+          "control_n": 1329,
+          "diff_bps": null
+        },
+        {
+          "from_ts": 1795806988.3558183,
+          "to_ts": 1796222490.4942098,
+          "adaptive_n": 0,
+          "control_n": 1329,
+          "diff_bps": null
+        },
+        {
+          "from_ts": 1796222847.8769515,
+          "to_ts": 1796532330.9822555,
+          "adaptive_n": 0,
+          "control_n": 1329,
+          "diff_bps": null
+        },
+        {
+          "from_ts": 1796533890.7615836,
+          "to_ts": 1796903612.2140775,
+          "adaptive_n": 0,
+          "control_n": 1326,
+          "diff_bps": null
+        }
+      ],
+      "reasons": [
+        "POSITIVE_GROSS_SHOWN",
+        "CONTEXT_DIFFERENCE_SHOWN",
+        "POSITIVE_PERSISTENCE_SHOWN",
+        "POSITIVE_RANKING_NOT_SHOWN"
+      ]
+    }
+  },
+  "daily": [
+    {
+      "day_utc": "2026-11-23",
+      "n": 152,
+      "mean_net_bps": -7.752828947368421,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 152,
+          "mean_net_bps": -7.752828947368421
+        }
+      }
+    },
+    {
+      "day_utc": "2026-11-24",
+      "n": 322,
+      "mean_net_bps": -9.439937888198758,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 321,
+          "mean_net_bps": -9.506760124610592
+        },
+        "NO_POLICY": {
+          "n": 1,
+          "mean_net_bps": 12.01
+        }
+      }
+    },
+    {
+      "day_utc": "2026-11-25",
+      "n": 322,
+      "mean_net_bps": -7.470031055900621,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 322,
+          "mean_net_bps": -7.470031055900621
+        }
+      }
+    },
+    {
+      "day_utc": "2026-11-26",
+      "n": 304,
+      "mean_net_bps": -9.140822368421052,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 304,
+          "mean_net_bps": -9.140822368421052
+        }
+      }
+    },
+    {
+      "day_utc": "2026-11-27",
+      "n": 292,
+      "mean_net_bps": -5.889931506849315,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 292,
+          "mean_net_bps": -5.889931506849315
+        }
+      }
+    },
+    {
+      "day_utc": "2026-11-28",
+      "n": 259,
+      "mean_net_bps": -11.758069498069498,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 259,
+          "mean_net_bps": -11.758069498069498
+        }
+      }
+    },
+    {
+      "day_utc": "2026-11-29",
+      "n": 293,
+      "mean_net_bps": -8.568054607508532,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 293,
+          "mean_net_bps": -8.568054607508532
+        }
+      }
+    },
+    {
+      "day_utc": "2026-11-30",
+      "n": 290,
+      "mean_net_bps": -8.392517241379311,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 290,
+          "mean_net_bps": -8.392517241379311
+        }
+      }
+    },
+    {
+      "day_utc": "2026-12-01",
+      "n": 267,
+      "mean_net_bps": -8.422808988764045,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 267,
+          "mean_net_bps": -8.422808988764045
+        }
+      }
+    },
+    {
+      "day_utc": "2026-12-02",
+      "n": 270,
+      "mean_net_bps": -10.404259259259259,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 270,
+          "mean_net_bps": -10.404259259259259
+        }
+      }
+    },
+    {
+      "day_utc": "2026-12-03",
+      "n": 376,
+      "mean_net_bps": -1.9146276595744682,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 376,
+          "mean_net_bps": -1.9146276595744682
+        }
+      }
+    },
+    {
+      "day_utc": "2026-12-04",
+      "n": 376,
+      "mean_net_bps": -3.0429521276595746,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 376,
+          "mean_net_bps": -3.0429521276595746
+        }
+      }
+    },
+    {
+      "day_utc": "2026-12-05",
+      "n": 397,
+      "mean_net_bps": -5.313299748110832,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 397,
+          "mean_net_bps": -5.313299748110832
+        }
+      }
+    },
+    {
+      "day_utc": "2026-12-06",
+      "n": 359,
+      "mean_net_bps": -4.134512534818942,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 323,
+          "mean_net_bps": -4.832445820433437
+        },
+        "NO_POLICY": {
+          "n": 36,
+          "mean_net_bps": 2.1274999999999995
+        }
+      }
+    },
+    {
+      "day_utc": "2026-12-07",
+      "n": 346,
+      "mean_net_bps": -9.845606936416186,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 344,
+          "mean_net_bps": -9.749418604651163
+        },
+        "NO_POLICY": {
+          "n": 2,
+          "mean_net_bps": -26.39
+        }
+      }
+    },
+    {
+      "day_utc": "2026-12-08",
+      "n": 280,
+      "mean_net_bps": -10.364071428571428,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 280,
+          "mean_net_bps": -10.364071428571428
+        }
+      }
+    },
+    {
+      "day_utc": "2026-12-09",
+      "n": 318,
+      "mean_net_bps": -8.544748427672957,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 318,
+          "mean_net_bps": -8.544748427672957
+        }
+      }
+    },
+    {
+      "day_utc": "2026-12-10",
+      "n": 136,
+      "mean_net_bps": -7.504779411764706,
+      "by_policy_action": {
+        "CONTROL": {
+          "n": 136,
+          "mean_net_bps": -7.504779411764706
+        }
+      }
+    }
+  ]
+}

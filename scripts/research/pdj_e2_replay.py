@@ -1,5 +1,6 @@
 """E2 replay driver, run by pdj_e2.py (step `replay`) inside the 3b isolation (own PID + mount namespace,
---net, every mount read-only except the run's own directory, /opt and /run/systemd hidden) with cwd = a
+--net, every mount read-only except the run's own directory and /opt = its fresh empty opt_sandbox, host
+/opt never visible, /run/systemd hidden) with cwd = a
 private test copy of the bot code plus the approved artifact, inside the test cgroup.
 
   python3 -I pdj_e2_replay.py <mode> <speed> <seconds> <capture.jsonl> <out.json> <heartbeat> <manifest> <prefix>
@@ -47,19 +48,68 @@ def nearest(vals, q):
     return s[max(1, math.ceil(q * len(s))) - 1] if s else None
 
 
-def isolation_ok():
-    """Every mount read-only except the bind mount of this run's directory; /opt an empty hidden tmpfs."""
-    rw = []
-    with open("/proc/self/mountinfo", encoding="utf-8") as fh:
-        for line in fh:
-            f = line.split()
-            mp, opts = f[4], f[5].split(",")
-            if "rw" in opts and mp != RUN_DIR:
-                rw.append(mp)
+OPT_SANDBOX = "opt_sandbox"
+OPT_FILES_MAX = 200
+
+
+def check_mountinfo(lines, run_dir):
+    """Exactly two rw mounts: the bind of the run directory and /opt, which must be a bind of
+    <run dir>/opt_sandbox (same device, root = the run dir's root + /opt_sandbox). Anything else -> Abort."""
+    rw, d_rec, opt_rec = [], [], []
+    for line in lines:
+        f = line.split()
+        # id parent major:minor root mountpoint options [optional...] - fstype source super_options
+        if len(f) < 10 or "-" not in f[6:] or len(f) - f.index("-", 6) != 4:
+            raise Abort("isolation_mountinfo_unparsable")
+        opts = f[5].split(",")
+        mode = {"ro", "rw"} & set(opts)
+        if len(mode) != 1:
+            raise Abort("isolation_mount_mode_unclear:%s" % f[4])
+        mode = mode.pop()
+        mp = f[4]
+        if mp == run_dir:
+            d_rec.append(mode == "rw" and f)
+        elif mp == "/opt":
+            opt_rec.append(mode == "rw" and f)
+        elif mode == "rw":
+            rw.append(mp)
     if rw:
         raise Abort("isolation_rw_mounts:%s" % rw[:10])
+    if len(d_rec) != 1 or len(opt_rec) != 1:
+        raise Abort("isolation_mount_ambiguous:run=%d,opt=%d" % (len(d_rec), len(opt_rec)))
+    d, o = d_rec[0], opt_rec[0]
+    if not d or not o:
+        raise Abort("isolation_sandbox_not_rw")
+    if o[2] != d[2]:
+        raise Abort("isolation_opt_device:%s!=%s" % (o[2], d[2]))
+    if o[3] != d[3].rstrip("/") + "/" + OPT_SANDBOX:
+        raise Abort("isolation_opt_root:%s" % o[3])
+
+
+def isolation_ok():
+    """Every mount read-only except this run's directory and /opt = its own empty opt_sandbox."""
+    with open("/proc/self/mountinfo", encoding="utf-8") as fh:
+        check_mountinfo(fh.read().splitlines(), RUN_DIR)
     if os.listdir("/opt"):
-        raise Abort("isolation_opt_visible")
+        raise Abort("isolation_opt_not_empty")
+
+
+def opt_files(root="/opt"):
+    """What the bot code wrote into the sandbox (relative path, size) - evidence it stayed there.
+    Never raises: an inventory problem is recorded in `errors` (the replay result is still written)."""
+    out, errors = [], []
+    try:
+        for base, _dirs, files in os.walk(root, onerror=lambda e: errors.append("walk:%s" % e)):
+            for name in files:
+                p = os.path.join(base, name)
+                try:
+                    out.append([os.path.relpath(p, root), os.lstat(p).st_size])
+                except OSError as exc:
+                    errors.append("%s:%s" % (os.path.relpath(p, root), type(exc).__name__))
+    except Exception as exc:                          # noqa: BLE001 - inventory must not lose the result
+        errors.append("inventory:%s" % type(exc).__name__)
+    out.sort()
+    return {"count": len(out), "files": out[:OPT_FILES_MAX], "errors": errors[:20]}
 
 
 def manifest_posts(path):
@@ -438,11 +488,18 @@ def main():
         json.loads(sys.argv[8]))
     try:
         isolation_ok()
-        if mode == "checkpoint":
+        if mode == "import_probe":                    # server self-test of the isolation: real imports only
+            posts = manifest_posts(manifest)
+            from src.services import market_stream as ms
+            from src.services import paper_decision_journal_v1 as pdj
+            res = {"market_stream": origin_ok(ms, "market_stream.py", posts)[0],
+                   "paper_decision_journal_v1": origin_ok(pdj, "paper_decision_journal_v1.py", posts)[0]}
+        elif mode == "checkpoint":
             res = {"batch_2MiB": checkpoint_case("batch_2MiB", hb),
                    "scattered_500": checkpoint_case("scattered_500", hb)}
         else:
             res = replay(mode, speed, seconds, capture, hb, manifest_posts(manifest), prefix)
+        res["opt_sandbox"] = opt_files()
     except Abort as exc:
         sys.stderr.write("ABORT %s\n" % exc)
         sys.exit(2)

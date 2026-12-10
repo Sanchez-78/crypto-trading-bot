@@ -1,0 +1,222 @@
+scripts/research/pdj_e2.py        |  8 +++--
+ scripts/research/pdj_e2_replay.py | 68 ++++++++++++++++++++++++++++++++-------
+ 2 files changed, 62 insertions(+), 14 deletions(-)
+
+diff --git a/scripts/research/pdj_e2.py b/scripts/research/pdj_e2.py
+index 232fdaa8..f0336916 100644
+--- a/scripts/research/pdj_e2.py
++++ b/scripts/research/pdj_e2.py
+@@ -745,9 +745,13 @@ D="$1"; shift
+ umount -l /proc
+ mount -t proc -o ro,nosuid,nodev,noexec proc /proc
+-mount -t tmpfs -o size=1m,mode=000 tmpfs /opt
++# 2026-12-10 (run 5): bot modules create /opt/cryptomaster/... at import (learning_storage_local mkdir ->
++# EROFS on the old hidden tmpfs). /opt is now this run's own fresh, empty $D/opt_sandbox (never the host
++# /opt); the driver checks device, root and emptiness before importing and lists what was written there.
++mkdir "$D/opt_sandbox"
+ mount -t tmpfs -o size=1m,mode=000 tmpfs /run/systemd
+ mount --bind "$D" "$D"
++mount --bind "$D/opt_sandbox" /opt
+ for m in $(awk '{print $5}' /proc/self/mountinfo | sort -r -u); do
+-  [ "$m" = "$D" ] || mount -o remount,bind,ro "$m" 2>/dev/null || true
++  [ "$m" = "$D" ] || [ "$m" = "/opt" ] || mount -o remount,bind,ro "$m" 2>/dev/null || true
+ done
+ cd "$D"
+diff --git a/scripts/research/pdj_e2_replay.py b/scripts/research/pdj_e2_replay.py
+index 83f5e8bf..a8abbcde 100644
+--- a/scripts/research/pdj_e2_replay.py
++++ b/scripts/research/pdj_e2_replay.py
+@@ -1,4 +1,5 @@
+ """E2 replay driver, run by pdj_e2.py (step `replay`) inside the 3b isolation (own PID + mount namespace,
+---net, every mount read-only except the run's own directory, /opt and /run/systemd hidden) with cwd = a
++--net, every mount read-only except the run's own directory and /opt = its fresh empty opt_sandbox, host
++/opt never visible, /run/systemd hidden) with cwd = a
+ private test copy of the bot code plus the approved artifact, inside the test cgroup.
+ 
+@@ -48,17 +49,53 @@ def nearest(vals, q):
+ 
+ 
+-def isolation_ok():
+-    """Every mount read-only except the bind mount of this run's directory; /opt an empty hidden tmpfs."""
+-    rw = []
+-    with open("/proc/self/mountinfo", encoding="utf-8") as fh:
+-        for line in fh:
+-            f = line.split()
+-            mp, opts = f[4], f[5].split(",")
+-            if "rw" in opts and mp != RUN_DIR:
+-                rw.append(mp)
++OPT_SANDBOX = "opt_sandbox"
++OPT_FILES_MAX = 200
++
++
++def check_mountinfo(lines, run_dir):
++    """Exactly two rw mounts: the bind of the run directory and /opt, which must be a bind of
++    <run dir>/opt_sandbox (same device, root = the run dir's root + /opt_sandbox). Anything else -> Abort."""
++    rw, d_rec, opt_rec = [], [], []
++    for line in lines:
++        f = line.split()
++        if len(f) < 6:
++            raise Abort("isolation_mountinfo_unparsable")
++        mp, opts = f[4], f[5].split(",")
++        if mp == run_dir:
++            d_rec.append(f)
++        elif mp == "/opt":
++            opt_rec.append(f)
++        elif "rw" in opts:
++            rw.append(mp)
+     if rw:
+         raise Abort("isolation_rw_mounts:%s" % rw[:10])
++    if len(d_rec) != 1 or len(opt_rec) != 1:
++        raise Abort("isolation_mount_ambiguous:run=%d,opt=%d" % (len(d_rec), len(opt_rec)))
++    d, o = d_rec[0], opt_rec[0]
++    if "rw" not in d[5].split(",") or "rw" not in o[5].split(","):
++        raise Abort("isolation_sandbox_not_rw")
++    if o[2] != d[2]:
++        raise Abort("isolation_opt_device:%s!=%s" % (o[2], d[2]))
++    if o[3] != d[3].rstrip("/") + "/" + OPT_SANDBOX:
++        raise Abort("isolation_opt_root:%s" % o[3])
++
++
++def isolation_ok():
++    """Every mount read-only except this run's directory and /opt = its own empty opt_sandbox."""
++    with open("/proc/self/mountinfo", encoding="utf-8") as fh:
++        check_mountinfo(fh.read().splitlines(), RUN_DIR)
+     if os.listdir("/opt"):
+-        raise Abort("isolation_opt_visible")
++        raise Abort("isolation_opt_not_empty")
++
++
++def opt_files(root="/opt"):
++    """What the bot code wrote into the sandbox (relative path, size) - evidence it stayed there."""
++    out = []
++    for base, _dirs, files in os.walk(root):
++        for name in files:
++            p = os.path.join(base, name)
++            out.append([os.path.relpath(p, root), os.path.getsize(p)])
++    out.sort()
++    return {"count": len(out), "files": out[:OPT_FILES_MAX]}
+ 
+ 
+@@ -439,9 +476,16 @@ def main():
+     try:
+         isolation_ok()
+-        if mode == "checkpoint":
++        if mode == "import_probe":                    # server self-test of the isolation: real imports only
++            posts = manifest_posts(manifest)
++            from src.services import market_stream as ms
++            from src.services import paper_decision_journal_v1 as pdj
++            res = {"market_stream": origin_ok(ms, "market_stream.py", posts)[0],
++                   "paper_decision_journal_v1": origin_ok(pdj, "paper_decision_journal_v1.py", posts)[0]}
++        elif mode == "checkpoint":
+             res = {"batch_2MiB": checkpoint_case("batch_2MiB", hb),
+                    "scattered_500": checkpoint_case("scattered_500", hb)}
+         else:
+             res = replay(mode, speed, seconds, capture, hb, manifest_posts(manifest), prefix)
++        res["opt_sandbox"] = opt_files()
+     except Abort as exc:
+         sys.stderr.write("ABORT %s\n" % exc)
+
+--- Changes ---
+
+scripts/research/pdj_e2.py
+  @@ -745,9 +745,13 @@ D="$1"; shift
+  -mount -t tmpfs -o size=1m,mode=000 tmpfs /opt
+  +# 2026-12-10 (run 5): bot modules create /opt/cryptomaster/... at import (learning_storage_local mkdir ->
+  +# EROFS on the old hidden tmpfs). /opt is now this run's own fresh, empty $D/opt_sandbox (never the host
+  +# /opt); the driver checks device, root and emptiness before importing and lists what was written there.
+  +mkdir "$D/opt_sandbox"
+   mount -t tmpfs -o size=1m,mode=000 tmpfs /run/systemd
+   mount --bind "$D" "$D"
+  +mount --bind "$D/opt_sandbox" /opt
+   for m in $(awk '{print $5}' /proc/self/mountinfo | sort -r -u); do
+  -  [ "$m" = "$D" ] || mount -o remount,bind,ro "$m" 2>/dev/null || true
+  +  [ "$m" = "$D" ] || [ "$m" = "/opt" ] || mount -o remount,bind,ro "$m" 2>/dev/null || true
+   done
+   cd "$D"
+  +6 -2
+
+scripts/research/pdj_e2_replay.py
+  @@ -1,4 +1,5 @@
+  +--net, every mount read-only except the run's own directory and /opt = its fresh empty opt_sandbox, host
+  +/opt never visible, /run/systemd hidden) with cwd = a
+   private test copy of the bot code plus the approved artifact, inside the test cgroup.
+   
+  @@ -48,17 +49,53 @@ def nearest(vals, q):
+  -def isolation_ok():
+  -    """Every mount read-only except the bind mount of this run's directory; /opt an empty hidden tmpfs."""
+  -    rw = []
+  -    with open("/proc/self/mountinfo", encoding="utf-8") as fh:
+  -        for line in fh:
+  -            f = line.split()
+  -            mp, opts = f[4], f[5].split(",")
+  -            if "rw" in opts and mp != RUN_DIR:
+  -                rw.append(mp)
+  +OPT_SANDBOX = "opt_sandbox"
+  +OPT_FILES_MAX = 200
+  +
+  +
+  +def check_mountinfo(lines, run_dir):
+  +    """Exactly two rw mounts: the bind of the run directory and /opt, which must be a bind of
+  +    <run dir>/opt_sandbox (same device, root = the run dir's root + /opt_sandbox). Anything else -> Abort."""
+  +    rw, d_rec, opt_rec = [], [], []
+  +    for line in lines:
+  +        f = line.split()
+  +        if len(f) < 6:
+  +            raise Abort("isolation_mountinfo_unparsable")
+  +        mp, opts = f[4], f[5].split(",")
+  +        if mp == run_dir:
+  +            d_rec.append(f)
+  +        elif mp == "/opt":
+  +            opt_rec.append(f)
+  +        elif "rw" in opts:
+  +            rw.append(mp)
+       if rw:
+           raise Abort("isolation_rw_mounts:%s" % rw[:10])
+  +    if len(d_rec) != 1 or len(opt_rec) != 1:
+  +        raise Abort("isolation_mount_ambiguous:run=%d,opt=%d" % (len(d_rec), len(opt_rec)))
+  +    d, o = d_rec[0], opt_rec[0]
+  +    if "rw" not in d[5].split(",") or "rw" not in o[5].split(","):
+  +        raise Abort("isolation_sandbox_not_rw")
+  +    if o[2] != d[2]:
+  +        raise Abort("isolation_opt_device:%s!=%s" % (o[2], d[2]))
+  +    if o[3] != d[3].rstrip("/") + "/" + OPT_SANDBOX:
+  +        raise Abort("isolation_opt_root:%s" % o[3])
+  +
+  +
+  +def isolation_ok():
+  +    """Every mount read-only except this run's directory and /opt = its own empty opt_sandbox."""
+  +    with open("/proc/self/mountinfo", encoding="utf-8") as fh:
+  +        check_mountinfo(fh.read().splitlines(), RUN_DIR)
+       if os.listdir("/opt"):
+  -        raise Abort("isolation_opt_visible")
+  +        raise Abort("isolation_opt_not_empty")
+  +
+  +
+  +def opt_files(root="/opt"):
+  +    """What the bot code wrote into the sandbox (relative path, size) - evidence it stayed there."""
+  +    out = []
+  +    for base, _dirs, files in os.walk(root):
+  +        for name in files:
+  +            p = os.path.join(base, name)
+  +            out.append([os.path.relpath(p, root), os.path.getsize(p)])
+  +    out.sort()
+  +    return {"count": len(out), "files": out[:OPT_FILES_MAX]}
+   
+   
+  @@ -439,9 +476,16 @@ def main():
+  -        if mode == "checkpoint":
+  +        if mode == "import_probe":                    # server self-test of the isolation: real imports only
+  +            posts = manifest_posts(manifest)
+  +            from src.services import market_stream as ms
+  +            from src.services import paper_decision_journal_v1 as pdj
+  +            res = {"market_stream": origin_ok(ms, "market_stream.py", posts)[0],
+  +                   "paper_decision_journal_v1": origin_ok(pdj, "paper_decision_journal_v1.py", posts)[0]}
+  +        elif mode == "checkpoint":
+               res = {"batch_2MiB": checkpoint_case("batch_2MiB", hb),
+                      "scattered_500": checkpoint_case("scattered_500", hb)}
+           else:
+               res = replay(mode, speed, seconds, capture, hb, manifest_posts(manifest), prefix)
+  +        res["opt_sandbox"] = opt_files()
+       except Abort as exc:
+           sys.stderr.write("ABORT %s\n" % exc)
+  +56 -11

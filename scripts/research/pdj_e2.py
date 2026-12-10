@@ -744,11 +744,15 @@ D="$1"; shift
 # binfmt_misc rw in mountinfo (isolation_rw_mounts). Detach the host /proc subtree, mount a read-only one.
 umount -l /proc
 mount -t proc -o ro,nosuid,nodev,noexec proc /proc
-mount -t tmpfs -o size=1m,mode=000 tmpfs /opt
+# 2026-12-10 (run 5): bot modules create /opt/cryptomaster/... at import (learning_storage_local mkdir ->
+# EROFS on the old hidden tmpfs). /opt is now this run's own fresh, empty $D/opt_sandbox (never the host
+# /opt); the driver checks device, root and emptiness before importing and lists what was written there.
+mkdir "$D/opt_sandbox"
 mount -t tmpfs -o size=1m,mode=000 tmpfs /run/systemd
 mount --bind "$D" "$D"
+mount --bind "$D/opt_sandbox" /opt
 for m in $(awk '{print $5}' /proc/self/mountinfo | sort -r -u); do
-  [ "$m" = "$D" ] || mount -o remount,bind,ro "$m" 2>/dev/null || true
+  [ "$m" = "$D" ] || [ "$m" = "/opt" ] || mount -o remount,bind,ro "$m" 2>/dev/null || true
 done
 cd "$D"
 export TMPDIR="$D" SQLITE_TMPDIR="$D"   # /tmp is read-only inside; temp files only in the run dir
