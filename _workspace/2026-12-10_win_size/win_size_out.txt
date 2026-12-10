@@ -1,0 +1,26 @@
+n=5320  win=1966 (37.0 %)  avg win 25.2  avg loss -26.6  payoff 0.95  mean -7.46 bps
+win net quantiles p25/p50/p75/p90: 8.2 / 26.2 / 29.8 / 45.5
+
+exit reason      n   mean_net  mean_mfe  captured(net+cost)/mfe  med_hold_min
+HARD_STOP_VOLATILITY    1437    -39.7      8.9     -35.12        3.9
+HARD_STOP_STRUCTURAL    1033     -1.3     20.1       0.35        6.1
+DYNAMIC_TARGET_EXIT      992     37.3     46.3       1.00        3.8
+TIMEOUT                  991     -8.5     13.8      -1.18       15.0
+SL                       351    -37.4      8.8     -10.32        5.7
+TREND_INVALIDATED        269    -16.8      6.5      -2.46        5.0
+TP                       247     31.1     40.1       1.00        6.1
+
+MFE bucket (gross bps)   n   ended<=0   mean_net   mean_mfe
+  10-20           1153      84.9%     -16.0      14.4
+  20-30            665      42.4%      -7.1      24.6
+  30-40           1023       6.6%      20.8      35.1
+  40-60            296       0.0%      38.4      47.4
+  60-              154       0.0%      78.8      87.8
+
+MFE  p50/p75/p90/p95: 14.7 / 33.0 / 38.1 / 48.0
+|MAE| p50/p75/p90/p95: 14.6 / 25.2 / 29.2 / 35.4
+MFE>= 40:   8.5 %   |MAE|>= 40:   3.5 %
+MFE>= 60:   2.9 %   |MAE|>= 60:   0.9 %
+MFE>= 80:   1.1 %   |MAE|>= 80:   0.3 %
+MFE>=100:   0.5 %   |MAE|>=100:   0.2 %
+MFE>=150:   0.1 %   |MAE|>=150:   0.0 %
