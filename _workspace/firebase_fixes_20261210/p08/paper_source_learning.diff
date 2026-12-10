@@ -1,0 +1,23 @@
+--- server/src/services/paper_source_learning.py
++++ artifact/src/services/paper_source_learning.py
+@@ -433,6 +433,7 @@
+     outcomes = read_outcomes(Path(cache.LOCAL_DB_PATH), context, as_of_ms=signal.generated_processing_time_ms)
+     decision = decide(context, outcomes, decision_id=signal.signal_id,
+                       as_of_ms=signal.generated_processing_time_ms, neural_metadata=neural)
++    budget_hold = None
+     if signal.learning_source in PROBE_SOURCES:
+         if not probe_signal_valid(signal):
+             raise ValueError("invalid_paper_probe_signal")
+@@ -441,4 +442,12 @@
+         if reason != "allow":
+             logging.getLogger(__name__).info("[PAPER_LEARNING_BUDGET] symbol=%s reason=%s", signal.symbol, reason)
+             decision = replace(decision, allowed=False, action="HOLD", probability=0.0)
++            budget_hold = reason
++    # 2026-12-10 (Codex design P3): read-only telemetry of what learning read and decided; in-memory,
++    # never raises, off unless PAPER_P08_LEARNING_FIREBASE_ENABLED. The decision above is final.
++    try:
++        from src.services import p08_learning_firebase
++        p08_learning_firebase.note_evaluation(context, outcomes, decision, budget_hold)
++    except Exception:
++        pass
+     return decision

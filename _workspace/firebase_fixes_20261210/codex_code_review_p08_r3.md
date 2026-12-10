@@ -1,0 +1,7 @@
+VERDIKT: CHANGES_REQUIRED
+
+1. **P1 — Obnova stavu může překročit 2 500 pokusů za den.** Po vyčerpání limitu a poškození JSON ve stejný den vrátí `_load()` současně `watermark=0` a `attempts_today=0`. Export tak dostane dalších 2 500 pokusů `create()`, i když všechny skončí jako `same`. Doplnění celé historie od `id=0` při navrženém stropu je podle dodaného odhadu přijatelné. Denní rozpočet ale musí přežít reset watermarku. Při ztrátě údaje o spotřebě lze export obnovit od nuly až následující den UTC. `p08_learning_firebase.py:231–244, 251–263`
+
+2. **P2 — Některá poškození stavového souboru zablokují export nebo obejdou limit.** Neplatný bajt UTF‑8 vyvolá `UnicodeDecodeError` už v `read_text()`, takže se inicializace opakuje nad stejným souborem bez obnovy. Naopak platný JSON se záporným `attempts_today` a dnešním datem projde kontrolou typů a zvýší dostupný rozpočet. Zachytit chybu dekódování jako poškozený obsah, ověřit rozsahy čítačů a platnost `day`. Testy nyní pokrývají vadný JSON a `PermissionError`. `p08_learning_firebase.py:233–254`, `tests/test_p08_learning_firebase.py:319–340`
+
+3. **P2 — Odmítnutí před odesláním spotřebuje pokus.** `attempts_today` se uloží dříve, než `_fc()` ověří dostupnost Firebase a sdílenou kvótu. Při `QuotaStop` tedy čítač vzroste bez volání `create()`. Test dokonce očekává čtyři pokusy po třech odesláních. Kontrolu dostupnosti a kvóty provést před rezervací pokusu a rezervaci uložit bezprostředně před `create()`. `p08_learning_firebase.py:178–185, 201–206, 259–266`, `tests/test_p08_learning_firebase.py:279–289`

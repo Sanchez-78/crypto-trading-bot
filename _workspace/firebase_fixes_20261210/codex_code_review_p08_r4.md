@@ -1,0 +1,5 @@
+VERDIKT: CHANGES_REQUIRED
+
+- **Ř. 249–250, 262–264 — restart může odkládat obnovu exportu o další den.** `_load()` vrátí opravený stav jen do paměti a `daily_cap` ukončí cyklus před uložením. Při nové inicializaci následující den exportér znovu načte poškozený soubor a vyčerpá rozpočet i pro tento den. Ověřeno pro dva po sobě jdoucí dny. Při obnově atomicky uložit nulový watermark a datum prvního resetu.
+- **Ř. 245–248, 258–260 — neplatné datum obnoví denní rozpočet.** Hodnota `day="xxxxxxxxxx"` projde kontrolou délky. I při `attempts_today=EXPORT_PER_DAY` pak `run_once()` vynuluje čítač a povolí další zápisy z původního watermarku. Ověřeno. Kontrolovat platné datum ve formátu `YYYY-MM-DD` a při chybě použít obnovu poškozeného stavu.
+- **Ř. 229–231, 257–267 — dávka přes půlnoc UTC může překročit denní limit.** Exportér kontroluje datum jen na začátku cyklu. Pokusy rezervované po půlnoci tak započte do včerejška a další cyklus otevře celý dnešní rozpočet. Při každé rezervaci znovu určit den UTC a ověřit zbývající rozpočet před `create()`.

@@ -1,0 +1,4 @@
+VERDIKT: CHANGES_REQUIRED
+
+- `p08_learning_firebase.py:263–266, 239–241` — `_load()` přijme uložený stav s chybějícím nebo `null` polem `day`, i když `attempts_today` už dosáhl denního stropu. `_roll_day()` pak čítač vynuluje a dovolí další pokusy tentýž den. U existujícího souboru vyžadujte platné datum. Přidejte regresní test pro obě varianty s vyčerpaným rozpočtem.
+- `p08_learning_firebase.py:259–262` — U hluboce vnořeného JSON může `json.loads()` vyvolat `RecursionError`. Konstruktor v takovém případě skončí před uložením opraveného stavu a každý restart znovu selže na stejném souboru. Zachyťte při dekódování také `RecursionError` a otestujte obnovu následující den.
