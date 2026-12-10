@@ -16,7 +16,9 @@ Every step is a separate process placed into the test cgroup by a shell wrapper 
     stall, writer stall, synthetic overload), checkpoint growth, export stress at 3x the peak close rate
   stop rules (watcher every 0.5 s, and before/after every step): a gap > 2 x p99 (judged per mark and against
     the last mark), a new error line, a service identity/activity change, watcher loss, memory.events
-    max/oom/oom_kill growth or unreadable, 4 GiB work dir, 2 h load. A stop kills the cgroup at once.
+    oom/oom_kill growth, memory.stat anon+kernel+shmem+file_dirty+file_writeback > 448 MiB, either file
+    unreadable (`max` growth is only recorded: page-cache reclaim, run 4), 4 GiB work dir, 2 h load. A stop
+    kills the cgroup at once.
   verdict after teardown: E2_PASS only when every measurement exists and meets its threshold AND the cgroup is
     gone, the root controllers equal the state before and the work dir is removed.
 
@@ -59,6 +61,12 @@ SYMBOLS = ("BTCUSDT", "ETHUSDT", "ADAUSDT", "BNBUSDT", "DOTUSDT", "SOLUSDT", "XR
 ARTIFACT_FILES = ("market_stream.py", "p0_8_plus_live_pipeline.py", "paper_trade_executor.py",
                   "p0_8_plus_shadow_evaluator.py", "paper_source_learning.py", "paper_decision_journal_v1.py")
 MEM_KEYS = ("max", "oom", "oom_kill")
+# 2026-12-10 (Codex decision after run 4): `max` also grows when the kernel reclaims page cache at
+# memory.max (a 0.5 GB capture file did that with oom 0). Only OOM counters stop; `max` is recorded.
+# Pressure is judged by memory that cannot simply be dropped: S > 448 MiB stops the run.
+MEM_STOP_KEYS = ("oom", "oom_kill")
+MEM_STAT_KEYS = ("anon", "kernel", "shmem", "file_dirty", "file_writeback")
+MEM_UNRECLAIMABLE_MAX = 448 * 1024 * 1024
 DISPATCH_MARGIN_NS = 5_000_000
 # (mode, speed, seconds of real time); x1 = first 600 s of the capture, x3 = first 1800 s in 600 s
 REPLAY_RUNS = (("off", 1, 600), ("on", 1, 600), ("off", 3, 600), ("on", 3, 600),
@@ -282,7 +290,24 @@ class TestCgroup:
         missing = [k for k in MEM_KEYS if k not in ev]
         if missing:
             raise OSError("memory.events missing %s" % missing)
+        bad = [k for k in MEM_KEYS if ev[k] < 0]
+        if bad:
+            raise ValueError("memory.events negative %s" % bad)
         return ev
+
+    def memory_stat(self) -> dict:
+        """The five pressure parts in bytes or an exception: missing, negative or non-integer is never zero."""
+        with open(os.path.join(self.path, "memory.stat"), encoding="ascii") as fh:
+            st = dict(line.split(None, 1) for line in fh if line.strip())
+        out = {}
+        for k in MEM_STAT_KEYS:
+            if k not in st:
+                raise OSError("memory.stat missing %s" % k)
+            v = st[k].strip()
+            if not v.isdigit():                        # rejects '-1', '1.5', '' (isdigit: ASCII digits only here)
+                raise ValueError("memory.stat bad %s=%r" % (k, v))
+            out[k] = int(v)
+        return out
 
     def stats(self) -> dict:
         out = {}
@@ -484,18 +509,45 @@ class Orchestrator:
         self.watch: Optional[Watcher] = None
         self.load_deadline: Optional[float] = None
         self.mem0: dict = {}
+        self.mem_last: dict = {}
+        self.mem_max_s: Optional[dict] = None          # {"S", "parts", "step"} of the highest S seen
+        self.current_step = "pre"
         self.last_size_check = 0.0
+
+    def memory_report(self) -> dict:
+        last = self.mem_last or self.mem0
+        return {"memory_max": MEM_MAX, "unreclaimable_max": MEM_UNRECLAIMABLE_MAX, "events_start": self.mem0,
+                "events_last": last, "events_delta": {k: last.get(k, 0) - self.mem0.get(k, 0) for k in MEM_KEYS},
+                "highest_unreclaimable": self.mem_max_s}
+
+    def check_memory(self, unreadable=None) -> None:
+        """oom/oom_kill growth or S > 448 MiB always stops with Fail; `max` growth is only recorded.
+        `unreadable` = exception type for missing/invalid data (NotRun in the pre-load check, Fail later)."""
+        unreadable = unreadable or Fail
+        try:
+            ev = self.cg.memory_events()
+        except (OSError, ValueError) as exc:
+            raise unreadable("memory_events_unreadable:%s" % exc)
+        self.mem_last = {k: ev[k] for k in MEM_KEYS}  # stored at once: a later memory.stat error keeps it
+        grown = [k for k in MEM_STOP_KEYS if ev[k] > self.mem0[k]]
+        try:
+            parts = self.cg.memory_stat()
+        except (OSError, ValueError) as exc:
+            if grown:                                  # the OOM stop wins; the stat error is kept in the reason
+                raise Fail("memory_limit_event:%s;memory_stat_unreadable:%s" % (grown[0], exc))
+            raise unreadable("memory_stat_unreadable:%s" % exc)
+        s = sum(parts.values())
+        if self.mem_max_s is None or s > self.mem_max_s["S"]:
+            self.mem_max_s = {"S": s, "parts": parts, "step": self.current_step}
+        if grown:
+            raise Fail("memory_limit_event:%s" % grown[0])
+        if s > MEM_UNRECLAIMABLE_MAX:
+            raise Fail("memory_unreclaimable_over_448MiB:%d" % s)
 
     def tick(self, full: bool = False) -> None:
         os.utime(self.hb, None)
         self.watch.check()
-        try:
-            ev = self.cg.memory_events()
-        except (OSError, ValueError) as exc:
-            raise Fail("memory_events_unreadable:%s" % exc)
-        for k in MEM_KEYS:
-            if ev[k] > self.mem0[k]:
-                raise Fail("memory_limit_event:%s" % k)
+        self.check_memory()
         if self.load_deadline is not None and time.monotonic() > self.load_deadline:
             raise Fail("load_over_2h")
         if shutil.disk_usage("/tmp").free < FREE_RESERVE:
@@ -519,6 +571,7 @@ class Orchestrator:
         for p in (out, log):
             if os.path.lexists(p):
                 os.remove(p)
+        self.current_step = name
         self.tick(full=True)
         proc = self.cg.spawn([sys.executable, "-I", os.path.join(self.work, "pdj_e2.py"), "step", name, out, self.hb]
                              + argv, cwd=self.work, stdout_path=log)
@@ -994,9 +1047,10 @@ def run(args) -> dict:
             raise NotRun("free_space_below_reserve")
         report["cgroup"] = o.cg.setup()
         try:
-            o.mem0 = o.cg.memory_events()
+            o.mem0 = {k: v for k, v in o.cg.memory_events().items() if k in MEM_KEYS}
         except (OSError, ValueError) as exc:
             raise NotRun("memory_events_unreadable:%s" % exc)
+        o.check_memory(NotRun)                        # bad data = NOT_RUN; a valid sample over a stop rule = E2_FAIL
         o.watch = Watcher(args.unit)
         report["baseline"] = o.watch.baseline(args.baseline_timeout)
         report["peak"] = o.step("peak", [args.unit], 1800)
@@ -1035,6 +1089,8 @@ def run(args) -> dict:
         report["verdict"], report["reason"] = "E2_FAIL", "%s: %s" % (type(exc).__name__, exc)
         o.cg.kill()
     finally:
+        if o.mem0:
+            report["memory"] = o.memory_report()      # last valid values, taken before teardown
         report["cgroup_stats"] = o.cg.stats() if o.cg.owned else None
         report["teardown"] = td = o.cg.teardown()
         if o.watch is not None:
