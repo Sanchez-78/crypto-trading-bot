@@ -1,0 +1,59 @@
+param(
+    [Parameter(Position = 0)]
+    [string]$Prompt,
+
+    # Text files appended to the prompt in order (UTF-8); their content never has to pass through Claude.
+    [string[]]$PromptFile = @(),
+
+    # Optional: write the answer here (UTF-8) instead of only printing it.
+    [string]$OutFile,
+
+    [string]$Model = "gemini-4-hydrogen"   # highest model that answers on this key (2026-12-11)
+)
+
+$ApiKey = $env:GEMINI_API_KEY
+if (-not $ApiKey) { $ApiKey = [Environment]::GetEnvironmentVariable('GEMINI_API_KEY', 'User') }
+if (-not $ApiKey) {
+    Write-Error "Chybi promenna prostredi GEMINI_API_KEY. Nastav ji pres: setx GEMINI_API_KEY `"TVUJ_KLIC`""
+    exit 1
+}
+
+$Text = if ($Prompt) { $Prompt } else { "" }
+foreach ($f in $PromptFile) {
+    $name = Split-Path $f -Leaf
+    if ($name -match '^\.env' -or $name -match 'settings\.local\.json$' -or $name -match '\.(sqlite|db|pem|key)$') {
+        Write-Error "Odmitnuto (mozne tajemstvi / binarka): $f"
+        exit 1
+    }
+    $Text += "`n`n===== FILE: $f =====`n" + [IO.File]::ReadAllText((Resolve-Path $f), [Text.Encoding]::UTF8)
+}
+if (-not $Text.Trim()) { Write-Error "Prazdny prompt"; exit 1 }
+
+$Uri = "https://generativelanguage.googleapis.com/v1beta/models/${Model}:generateContent"
+$Body = @{ contents = @(@{ parts = @(@{ text = $Text }) }) } | ConvertTo-Json -Depth 10
+$Bytes = [Text.Encoding]::UTF8.GetBytes($Body)
+
+try {
+    # Key in a header, not the URL, so it never lands in proxy/URL logs. Retry overload (503) / rate (429).
+    $Response = $null
+    foreach ($wait in 0, 20, 60, 120) {
+        if ($wait) { Start-Sleep -Seconds $wait }
+        try {
+            $Response = Invoke-RestMethod -Uri $Uri -Method Post -ContentType "application/json; charset=utf-8" `
+                -Headers @{ "x-goog-api-key" = $ApiKey } -Body $Bytes -TimeoutSec 900
+            break
+        } catch {
+            $code = $_.Exception.Response.StatusCode.value__
+            if ($code -ne 503 -and $code -ne 429) { throw }
+            if ($wait -eq 120) { throw }
+        }
+    }
+    $Answer = ($Response.candidates[0].content.parts | ForEach-Object { $_.text }) -join ""
+    if ($OutFile) { [IO.File]::WriteAllText($OutFile, $Answer, (New-Object Text.UTF8Encoding $false)) }
+    Write-Output $Answer
+}
+catch {
+    Write-Error "Volani Gemini API selhalo: $($_.Exception.Message)"
+    if ($_.ErrorDetails.Message) { Write-Output $_.ErrorDetails.Message }
+    exit 1
+}
