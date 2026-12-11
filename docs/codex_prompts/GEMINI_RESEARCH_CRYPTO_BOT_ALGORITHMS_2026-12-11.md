@@ -1,6 +1,6 @@
 # Gemini: hloubkový výzkum algoritmů krypto botů a jak je zapojit (2026-12-11)
 
-Česky, ~2 500–3 500 slov. **Použij vyhledávání na internetu důkladně** (více dotazů, anglicky i jinak): akademické práce (SSRN, arXiv, Journal of Financial Economics apod.), open-source boty (Freqtrade, Hummingbot, Jesse, NautilusTrader, Lean…), veřejné výsledky a post-mortemy. Ke každému tvrzení o výkonnosti uveď zdroj a rok; odliš **doložený čistý edge po nákladech** od marketingu/backtestů bez nákladů. Co nelze doložit, označ `NEJISTE`.
+Česky, ~2 500–3 500 slov. **Pozn.: živé vyhledávání Google je na našem klíči nedostupné (kvóta) – odpovídej z vlastních znalostí; každý zdroj uveď co nejpřesněji (autoři, název, rok, místo publikace) a označ `NEOVĚŘENO`; tvrzení a zdroje pak ověří Codex s webovým vyhledáváním.** Pokud bys vyhledávat mohl, použij ho důkladně (více dotazů, anglicky i jinak): akademické práce (SSRN, arXiv, Journal of Financial Economics apod.), open-source boty (Freqtrade, Hummingbot, Jesse, NautilusTrader, Lean…), veřejné výsledky a post-mortemy. Ke každému tvrzení o výkonnosti uveď zdroj a rok; odliš **doložený čistý edge po nákladech** od marketingu/backtestů bez nákladů. Co nelze doložit, označ `NEJISTE`.
 
 ## Náš kontext (stručně)
 - PAPER bot (bez reálných peněz), Binance USDⓈ-M perpetual futures, 7 likvidních symbolů (BTC, ETH, SOL, …), Python, 1 server.

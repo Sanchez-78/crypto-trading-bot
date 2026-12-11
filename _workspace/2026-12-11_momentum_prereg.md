@@ -28,3 +28,9 @@ K 00:00 UTC prvního dne měsíce vezmeme sjednocení úplných denních a měs�
 Při delistingu během držení použijeme doloženou oficiální cenu a čas vypořádání. Samotná mezera může znamenat také výpadek dat. Chybějící vypořádání nebo nevyřešená mezera v potřebných hodinách znamená `INSUFFICIENT`.
 
 Pro funding má přednost `markPrice` události, potom mark open z Vision a REST. Pokud mark chybí, použijeme trade close bezprostředně předchozí dokončené UTC hodiny. Zdroj a čas náhrady zapíšeme do `deviations`. Chybějící cena znamená `INSUFFICIENT`. Ostatní ustanovení preregistrace platí.
+
+## Dodatek 2 (2026-12-11, před prvním výpočtem výsledků; Codex `_workspace/2026-12-11_codex_decision_gemini_review.md`, podnět Gemini `_workspace/2026-12-11_gemini_review_learning_profit_plan.md`)
+
+Původní čtyři testovací půlroky vyhodnotíme podle dosavadní preregistrace. K postupu musí původní posloupnost i následné potvrzení samostatně projít. Potvrzovací období má šest bloků od 2024-01-01 do 2026-12-01 UTC, s hranicemi 1. ledna a 1. července. Poslední blok má pět měsíců. Před každým blokem zopakujeme původní vnořený výběr pouze z předchozích dat, včetně původního pořadí při shodě. Použijeme stejný vesmír, embargo, funding, jednotku obchodu a plné náklady za každé obnovení. Bootstrap zachová skutečnou délku každého bloku. Pro potvrzení platí všechny původní brány, s požadavkem kladného čistého průměru alespoň v pěti ze šesti bloků při každé nákladové sazbě. Jedinou potvrzovací hypotézou je vybraná posloupnost. `GO_FILL_MODEL` vyžaduje průchod oběma obdobími. Selhání ekonomické brány znamená `STOP`, neúplné podklady `INSUFFICIENT`. Hold-until-flip se v tomto experimentu nevyhodnotí.
+
+Jde o jednu společnou podmínku pro postup. Druhé období nemůže zachránit neúspěch prvního. Data: rozšířený sběr do 2026-11 (`momentum_data.py::main`, stop=71); vyhodnocení `momentum_test.py::run_confirmed`.

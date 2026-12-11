@@ -459,50 +459,54 @@ def collect(i, catalogue, delivery):
 
 
 def main():
+    stop = 71  # month(71) == 2026-12-01, exclusive
+    M.clear()
     M.update(version=1, files={}, gaps=[], errors=[], duplicates=[], deviations=[],
              symbols_without_data=[], months={}, symbols=[])
     try:
         try:
-            info = json.loads(C.get(API+"exchangeInfo", cache=False))
+            info = json.loads(C.get(API + "exchangeInfo", cache=False))
             M["current_metadata_count"] = len(info["symbols"])
-        except (OSError, ValueError, KeyError) as e:
-            M["current_metadata_note"] = str(e)
+        except (OSError, ValueError, KeyError) as exc:
+            M["current_metadata_note"] = str(exc)
 
-        catalogue = {p.rstrip("/").rsplit("/", 1)[1]
-                     for period in ("monthly", "daily")
-                     for p in C.listing(f"data/futures/um/{period}/klines/", True)}
+        catalogue = {
+            prefix.rstrip("/").rsplit("/", 1)[1]
+            for period in ("monthly", "daily")
+            for prefix in C.listing(f"data/futures/um/{period}/klines/", True)
+        }
         need(catalogue, "Prázdný historický index")
         M["symbols"] = sorted(catalogue)
-        for s in sorted(catalogue):
-            if not s.endswith("USDT"):
+        for symbol in M["symbols"]:
+            if not symbol.endswith("USDT"):
                 continue
-            count = 0
             previous = None
-            for i in range(-1, 36):
-                for t in sorted(bars(s, "1d", i)):
+            for i in range(-1, stop):
+                for t in sorted(bars(symbol, "1d", i)):
                     if previous is not None and t > previous + D:
-                        M["gaps"].append([s, "1d", previous+D, t, "archiv před doplněním"])
+                        M["gaps"].append([symbol, "1d", previous + D, t,
+                                          "archiv před doplněním"])
                     previous = t
-                    count += 1
-            if count == 0:
-                M["symbols_without_data"].append(["2020-12/2023-12", s])
+            if previous is None:
+                M["symbols_without_data"].append(["2020-12/2026-11", symbol])
 
         delivery = settlements()
-        for i in range(36):
+        for i in range(stop):
             ym = label(month(i))
             try:
                 collect(i, catalogue, delivery)
                 M["months"][ym] = "OK"
-            except (OSError, ValueError, KeyError, TypeError, IndexError, ArithmeticError,
-                    zipfile.BadZipFile, ElementTree.ParseError, HTTPException) as e:
+            except (OSError, ValueError, KeyError, TypeError, IndexError,
+                    ArithmeticError, zipfile.BadZipFile, ElementTree.ParseError,
+                    HTTPException) as exc:
                 M["months"][ym] = "INSUFFICIENT"
-                M["errors"].append(f"{ym}: {e}")
+                M["errors"].append(f"{ym}: {exc}")
             print(ym, M["months"][ym], flush=True)
-    except Exception as e:
-        M["errors"].append(f"{type(e).__name__}: {e}")
-    M["status"] = "OK" if not M["errors"] and len(M["months"]) == 36 else "INSUFFICIENT"
-    put(ROOT/"manifest.json", encode(M))
-    print(M["status"], ROOT/"manifest.json")
+    except Exception as exc:
+        M["errors"].append(f"{type(exc).__name__}: {exc}")
+    M["status"] = "OK" if not M["errors"] and len(M["months"]) == stop else "INSUFFICIENT"
+    put(ROOT / "manifest.json", encode(M))
+    print(M["status"], ROOT / "manifest.json")
     return int(M["status"] != "OK")
 
 

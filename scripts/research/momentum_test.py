@@ -363,6 +363,62 @@ def selftest():
     print("SELFTEST_OK")
 
 
+def run_confirmed():
+    man, sha = verify()
+    need(all(man["months"].get(label(month(i))) == "OK" for i in range(71)),
+         "Neúplné měsíční podklady dodatku 2")
+    result = run()
+    need(result["manifest_sha256"] == sha, "Manifest se během testu změnil")
+    original = result["verdikt"]
+    selected = Book()
+    blocks, halves, details = [], [], []
+
+    for k in range(4, 10):
+        variant, detail = validate(man, k)
+        left, right = windows(k)[2]
+        right = min(right, 71)
+        a, b = month(left), month(right)
+        days = [[0, 0., 0.] for _ in range((b - a) // D)]
+        half = Stats()
+        for i in range(left, right):
+            universe, markets = monthly(man, i)
+            for t, end, symbol, regime, gross, net in trades(
+                    universe, markets, month(i), month(i + 1), variant):
+                if allowed(t, end, a, b):
+                    selected.add(symbol, regime, gross, net)
+                    half.add(gross, net)
+                    day = days[(t - a) // D]
+                    day[0] += 1
+                    day[1] += gross
+                    day[2] += net
+        blocks.append(days)
+        halves.append(half)
+        details.append(dict(detail, od=label(a), do_exkl=label(b), výsledek=half.report()))
+
+    ci = bootstrap(blocks, selected.total, .05)
+    checks, base_verdict = gates(selected, halves, ci)
+    passed = base_verdict == "GO_FILL_MODEL"
+    for j, name in enumerate(("čisté_9", "čisté_15"), 1):
+        enough = sum(half.s[j] > 0 for half in halves) >= 5
+        checks[name]["půlroky"] = enough
+        passed = passed and enough
+
+    confirmation = "GO_FILL_MODEL" if passed else "STOP"
+    result["původní_verdikt"] = original
+    result["potvrzení"] = {
+        "verdikt": confirmation, "výsledek": selected.total.report(),
+        "intervaly": ci, "brány": checks, "bloky": details,
+        "symboly": {s: st.report() for s, st in sorted(selected.symbols.items())},
+        "režimy_BTC": {r: st.report() for r, st in selected.regimes.items()},
+    }
+    result["verdikt"] = "GO_FILL_MODEL" if original == "GO_FILL_MODEL" and passed else "STOP"
+    result["metoda"] += (
+        f" Původní období {original}. Potvrzení 2024-01 až 2026-11 {confirmation}."
+        " Podrobné výsledky potvrzení obsahuje report.json."
+    )
+    return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--selftest", action="store_true")
@@ -370,7 +426,7 @@ if __name__ == "__main__":
         selftest()
     else:
         try:
-            result = run()
+            result = run_confirmed()
         except (OSError, ValueError, TypeError, ArithmeticError, IndexError, KeyError) as e:
             result = {"verdikt": "INSUFFICIENT", "důvod": f"{type(e).__name__}: {e}"}
         report(result)
