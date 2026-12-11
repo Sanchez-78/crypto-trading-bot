@@ -71,6 +71,7 @@ try {
     }
     if ($OutFile) { [IO.File]::WriteAllText($OutFile, $Answer, (New-Object Text.UTF8Encoding $false)) }
     Write-Output $Answer
+    exit 0
 }
 catch {
     Write-Error "Volani Gemini API selhalo: $($_.Exception.Message)"
