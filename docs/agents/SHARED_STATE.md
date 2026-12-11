@@ -26,11 +26,11 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
 - **Nasazeno 2026-12-10:** Firebase/učení opravy A–C (`LEARNING_STALL` 0×); D/E (export P0.8+ do Firebase) odloženo do přestavby žurnálu.
 - **Žurnál rozhodnutí (filtr B):** E2 běh 6 FAIL; projekce 6,45 GB/60 d > 3 GiB → běh 7 neschválen; nejdřív kompaktní replay + offline měření růstu, jinak redesign `path_parts`. Nové předobrazy: `p0_8_plus_live_pipeline.py` 7839958e…, `paper_neural_context.py` 6bce4313….
 - **Momentum test (offline):** preregistrace uzamčena (`_workspace/2026-12-11_momentum_prereg.md` + dodatek 1); stahování dat běží (`C:/Projects/_data/binance_um/`). **`momentum_test.py` NESPOUŠTĚT, dokud Codex nerozhodne dodatek 2** (Gemini: OOS jen 2022–2023, chybí 2024–2026; poplatek za každou svíčku vs hold-until-flip).
-- **Úklid git stromu:** probíhá; Gemini názor `_workspace/2026-12-11_gemini_decision_dirty_tree.md`, Codex čeká na obnovu limitu.
+- **Úklid git stromu (hotovo 2026-12-11):** 5 commitů podle Codexu (17e0f23…24d839b); runtime DB a `.claude/settings.local.json` odsledovány + `.gitignore`; 92 vyřazených souborů (`src/clean_core`, `src/v5_bot`, testy) + 2 spouštěče smazány; 7 souborů = přesné bajty serveru (`-text`); smazán `audit_pytest/` a 16 fixture adresářů `decision-rollback-*`. Unikátní `_workspace/*-before*` snímky zůstávají lokálně (nejsou v historii). Otevřené: 7 testů selhává už před úklidem (`test_p11ap_o1a_completion` ×6, `test_paper_mode::test_strict_take_disabled_for_training`); plný běh testů stále zapisuje lokální `src/runtime/v5_trade_outbox.sqlite` (chybí izolace v jiném testu).
 
 ## Otevřené úkoly (pořadí)
 0. Codex posoudí oponenturu Gemini (`_workspace/2026-12-11_gemini_review_learning_profit_plan.md`): dodatek 2 momenta (před výsledky!), offline test variant odhadu učení (okno/shrinkage/gross cíl, metrika OOS IC), Stonkfly jen přes spojité výstupy.
-1. Úklid + commit necommitovaného stromu (shoda Codex+Gemini).
+1. Izolace testů (zápis do lokálního outboxu) + 7 dříve selhávajících testů – posoudí Codex.
 2. 24h ověření cooldownu a tagu Stonkfly → další stupeň objemu + preregistrace spárovaného testu bez/frozen/plastic.
 3. Momentum test → verdikt `INSUFFICIENT`/`STOP`/`GO_FILL_MODEL`.
 4. Žurnál: kompaktní replay + měření růstu SQLite.
@@ -46,3 +46,5 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
 - 2026-12-11 · Codex · Cooldown 300→180 s; tag Stonkfly (APPROVE_TO_DEPLOY r2) · `_workspace/2026-12-11_codex_review_learning_stonkfly.md`, `_workspace/2026-12-11_stonkfly_tag/`
 - 2026-12-11 · Uživatel · Zapojit Gemini (nejvyšší model) jako druhého poradce; sdílená paměť v tomto souboru · —
 - 2026-12-11 · Gemini · Oponentura: momentum prereg jen 2022–2023 (doplnit 2024–2026, hold-until-flip); diagnostikovat rozpor kontexty p=0,011 vs odhad ρ=−0,01; Stonkfly jen spojité výstupy; metrika učení = OOS IC; nezapínat ADAPTIVE, neladit exity · `_workspace/2026-12-11_gemini_review_learning_profit_plan.md`
+- 2026-12-11 · Codex (+Gemini shoda na jádru) · Úklid stromu: odsledovat runtime/tajemství, potvrdit 92 vyřazení, převzít bajty Firebase oprav, snímky `*-before` ponechat lokálně · `_workspace/2026-12-11_codex_decision_dirty_tree.md`
+- 2026-12-11 · Uživatel · Gemini má dělat webový výzkum algoritmů krypto botů + rovnou doporučení k implementaci (`-Search`, čeká na kvótu) · `docs/codex_prompts/GEMINI_RESEARCH_CRYPTO_BOT_ALGORITHMS_2026-12-11.md`

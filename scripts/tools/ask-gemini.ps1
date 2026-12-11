@@ -10,6 +10,9 @@
 
     [switch]$NoShared,
 
+    # Enable Google Search grounding (web research); sources are appended to the answer.
+    [switch]$Search,
+
     [string]$Model = "gemini-4-hydrogen"   # highest model that answers on this key (2026-12-11)
 )
 
@@ -38,7 +41,9 @@ foreach ($f in $PromptFile) {
 if (-not $Text.Trim()) { Write-Error "Prazdny prompt"; exit 1 }
 
 $Uri = "https://generativelanguage.googleapis.com/v1beta/models/${Model}:generateContent"
-$Body = @{ contents = @(@{ parts = @(@{ text = $Text }) }) } | ConvertTo-Json -Depth 10
+$Req = @{ contents = @(@{ parts = @(@{ text = $Text }) }) }
+if ($Search) { $Req.tools = @(@{ google_search = @{} }) }
+$Body = $Req | ConvertTo-Json -Depth 10
 $Bytes = [Text.Encoding]::UTF8.GetBytes($Body)
 
 try {
@@ -57,6 +62,13 @@ try {
         }
     }
     $Answer = ($Response.candidates[0].content.parts | ForEach-Object { $_.text }) -join ""
+    $gm = $Response.candidates[0].groundingMetadata
+    if ($gm -and $gm.groundingChunks) {
+        $Answer += "`n`n## Zdroje (Google Search grounding)`n"
+        $i = 0
+        foreach ($c in $gm.groundingChunks) { $i++; if ($c.web) { $Answer += "$i. $($c.web.title) - $($c.web.uri)`n" } }
+        if ($gm.webSearchQueries) { $Answer += "`nDotazy: " + ($gm.webSearchQueries -join " | ") + "`n" }
+    }
     if ($OutFile) { [IO.File]::WriteAllText($OutFile, $Answer, (New-Object Text.UTF8Encoding $false)) }
     Write-Output $Answer
 }
