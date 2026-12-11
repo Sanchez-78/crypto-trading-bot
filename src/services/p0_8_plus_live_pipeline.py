@@ -74,6 +74,7 @@ What is NOT wired by this module (disclosed gaps, not oversights):
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
@@ -109,7 +110,7 @@ def _normalize_side(side: str) -> str:
     return s
 
 
-def _map_to_legacy_signal(candidate: CandidateEvaluation, booked_price: float) -> Tuple[dict, dict]:
+def _map_entry_fields(candidate: CandidateEvaluation, booked_price: float) -> Tuple[dict, dict]:
     """Map a CandidateEvaluation (StrategySignal + SignalEvaluation) into
     the (signal, extra) dict pair open_paper_position() expects. Explicit
     field-by-field mapping, not a **kwargs passthrough, so any future
@@ -149,6 +150,9 @@ def _map_to_legacy_signal(candidate: CandidateEvaluation, booked_price: float) -
     sig = candidate.signal
     ev = candidate.evaluation
     side = _normalize_side(sig.side)
+    from src.services import paper_source_learning as learning, cost_model
+    is_probe = sig.learning_source in learning.PROBE_SOURCES
+    cost_ok = bool(ev.net_expected_edge_bps > max(cost_model.MINIMUM_NET_EDGE_BPS, cost_model.MINIMUM_EDGE_BUFFER_BPS))
 
     signal_dict = {
         "symbol": candidate.symbol,
@@ -173,7 +177,7 @@ def _map_to_legacy_signal(candidate: CandidateEvaluation, booked_price: float) -
         # the smallest 0.3x multiplier. Conservative, not unsafe, but
         # deliberate and disclosed here rather than an accidental side
         # effect of the unit conversion.
-        "ev": max(0.0, ev.net_expected_edge_bps / 10000.0),
+        "ev": ev.net_expected_edge_bps / 10000.0 if is_probe else max(0.0, ev.net_expected_edge_bps / 10000.0),
         "score": sig.confidence,
         "learning_source": sig.learning_source,
         "strict_ev": ev.p0_strict_ev,
@@ -197,6 +201,12 @@ def _map_to_legacy_signal(candidate: CandidateEvaluation, booked_price: float) -
         "strategy_version": sig.strategy_version,
         "quote_source": candidate.quote_source,
     }
+    if is_probe:
+        extra.update(cost_edge_ok=cost_ok, cost_edge_bypassed=not cost_ok,
+                     cost_edge_bypass_reason="bounded_paper_cost_learning" if not cost_ok else "none")
+    if ev.learning_metadata:
+        from src.services.paper_source_learning import encode_tag
+        extra["tags"] = [encode_tag(ev.learning_metadata)]
     # Only pass strategy-supplied TP/SL through when BOTH are present --
     # open_paper_position() only honors this pair when both keys exist
     # together (paper_trade_executor.py); a lone target with no stop (or
@@ -211,6 +221,56 @@ def _map_to_legacy_signal(candidate: CandidateEvaluation, booked_price: float) -
         extra["sl_from_executor"] = booked_price + sl_offset
 
     return signal_dict, extra
+
+
+def _map_to_legacy_signal(candidate: CandidateEvaluation, booked_price: float) -> Tuple[dict, dict]:
+    signal, extra = _map_entry_fields(candidate, booked_price)
+    if candidate.symbol == "BTCUSDT":
+        try:
+            from src.services.paper_neural_context import research_tag
+            tag = research_tag(candidate.signal)
+            if tag:
+                extra.setdefault("tags", []).append(tag)
+        except Exception as exc:
+            log.warning("[STONKFLY_RESEARCH_TAG] failed type=%s", type(exc).__name__)
+    return signal, extra
+
+
+def _revalidate_paper_probe(candidate, quote, *, now_ms: int):
+    """Final budget/cost check in the sole entry owner, immediately before open."""
+    from dataclasses import replace
+    import math
+    from src.services import paper_source_learning as learning, paper_learning_budget, cost_model
+    signal = candidate.signal
+    if signal.learning_source not in learning.PROBE_SOURCES:
+        return candidate
+    started = time.monotonic()
+    if (not learning.probe_signal_valid(signal) or not candidate.evaluation.admitted
+            or candidate.evaluation.p0_strict_ev or candidate.evaluation.p0_readiness_eligible
+            or not candidate.evaluation.learning_metadata
+            or not 0 <= now_ms - signal.market_data_event_time_ms <= live_evaluator.SHADOW_MAX_DATA_AGE_MS):
+        raise ValueError("paper_probe_final_invariant")
+    reason = paper_learning_budget.current_reason(signal.symbol, now_ms=now_ms)
+    if reason != "allow":
+        raise ValueError("paper_probe_" + reason)
+    checked_ms = now_ms + int(max(0.0, time.monotonic() - started) * 1000)
+    quote_time = getattr(quote, "received_at_s", None)
+    if (type(quote_time) not in (float, int) or not math.isfinite(quote_time)
+            or not 0 <= checked_ms - quote_time * 1000 <= 5000
+            or not 0 <= checked_ms - signal.market_data_event_time_ms <= live_evaluator.SHADOW_MAX_DATA_AGE_MS):
+        raise ValueError("paper_probe_final_freshness")
+    edge = cost_model.evaluate_edge(
+        side=signal.side, gross_expected_move_bps=signal.gross_expected_move_bps,
+        best_bid=quote.bid, best_ask=quote.ask, requested_notional=25.0,
+        visible_top_notional=1000.0, realized_volatility_bps=10.0,
+        realized_volatility_bps_per_second=0.1, decision_latency_ms=50.0,
+        expected_horizon_seconds=float(signal.expected_horizon_seconds),
+        uncertainty_buffer_bps=signal.uncertainty_buffer_bps,
+    )
+    if not learning.probe_cost_allowed(signal, edge):
+        raise ValueError("paper_probe_final_cost_budget")
+    return replace(candidate, evaluation=replace(candidate.evaluation,
+        expected_cost_bps=edge.all_in_cost_bps, net_expected_edge_bps=edge.net_expected_edge_bps))
 
 
 def run_live_tick(
@@ -251,9 +311,10 @@ def run_live_tick(
             continue
         for r in results:
             log.info(
-                "[P0_8_PLUS_LIVE] %s %s %s regime=%s quote=%s admitted=%s code=%s net_edge=%.2fbps",
+                "[P0_8_PLUS_LIVE] %s %s %s regime=%s quote=%s admitted=%s code=%s net_edge=%.2fbps data_age_ms=%d",
                 r.symbol, r.strategy_id, r.side, r.regime, r.quote_source,
                 r.evaluation.admitted, r.evaluation.decision_code, r.evaluation.net_expected_edge_bps,
+                r.evaluation.evaluated_at_ms - r.signal.market_data_event_time_ms,
             )
             if not r.evaluation.admitted:
                 continue
@@ -291,6 +352,11 @@ def run_live_tick(
                 continue
             price = live_quote.ask if _normalize_side(r.side) == "BUY" else live_quote.bid
             try:
+                if r.evaluation.learning_metadata.get("neural_version"):
+                    from src.services.paper_neural_context import FIELDS, revalidate
+                    revalidate({key: r.evaluation.learning_metadata[key] for key in FIELDS},
+                               quote=live_quote, now_ms=int(time.time() * 1000))
+                r = _revalidate_paper_probe(r, live_quote, now_ms=int(time.time() * 1000))
                 signal_dict, extra = _map_to_legacy_signal(r, price)
                 result = open_paper_position(
                     signal_dict, price, time.time(),
@@ -328,6 +394,46 @@ def run_live_tick(
     return opened
 
 
+def _run_neural_scheduler(symbols, interval_s: float, *, run_tick=run_live_tick,
+                          monotonic=time.monotonic, sleep=time.sleep, wait_fn=None) -> None:
+    """One entry owner, fixed regular deadlines, coalesced BTC notifications."""
+    if not math.isfinite(interval_s) or interval_s <= 0:
+        raise ValueError("invalid_paper_scheduler_interval")
+    from src.services.paper_neural_context import wait
+    wait_fn = wait_fn or wait
+    deadline = monotonic()
+    last_neural = -float("inf")
+    while True:
+        now = monotonic()
+        if now >= deadline:
+            try:
+                run_tick(symbols=symbols)
+            except Exception as exc:
+                log.warning("[P0_8_PLUS_LIVE] tick failed type=%s", type(exc).__name__)
+            now = monotonic()
+            # Skip missed slots without a backlog; neural wakes never defer other symbols.
+            deadline += (math.floor(max(0, now - deadline) / interval_s) + 1) * interval_s
+        try:
+            awakened = wait_fn(max(0, deadline - monotonic()))
+        except Exception as exc:
+            log.warning("[STONKFLY_CONTEXT] wake unavailable type=%s", type(exc).__name__)
+            sleep(max(0, deadline - monotonic()))
+            continue
+        now = monotonic()
+        if not awakened or now >= deadline:
+            continue
+        if now - last_neural < 1:
+            sleep(min(1 - (now - last_neural), max(0, deadline - now)))
+            continue
+        if "BTCUSDT" not in (tuple(symbols) if symbols is not None else _env_symbols()):
+            continue
+        last_neural = now
+        try:
+            run_tick(symbols=("BTCUSDT",))
+        except Exception as exc:
+            log.warning("[STONKFLY_CONTEXT] decision tick failed type=%s", type(exc).__name__)
+
+
 def start_live_pipeline_thread(
     interval_s: float = 60.0,
     symbols: Optional[Sequence[str]] = None,
@@ -350,6 +456,14 @@ def start_live_pipeline_thread(
         return None
 
     def _loop() -> None:
+        from src.services import paper_neural_context
+        if paper_neural_context.enabled():
+            try:
+                paper_neural_context.initialize()
+            except Exception as exc:
+                log.warning("[STONKFLY_CONTEXT] startup unavailable type=%s", type(exc).__name__)
+            else:
+                return _run_neural_scheduler(symbols, interval_s)
         while True:
             try:
                 run_live_tick(symbols=symbols)

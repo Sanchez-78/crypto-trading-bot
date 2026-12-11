@@ -35,16 +35,81 @@ does not check.
 """
 from __future__ import annotations
 
+import math
+import os
+import threading
 import time
+from numbers import Real
 from typing import Callable, Optional, Sequence
 
 from src.services import cost_model
 from src.services import strategy_contracts as sc
+from src.services.evidence_budget import EvidenceBudgetDecision
+from src.services.paper_source_learning import LearningDecision
 from src.services.p0_risk_guard_v1 import RiskGuardResult, evaluate_risk_guard
 from src.services.p0_segment_ev_gate import P0SegmentEVGate
 from src.services.strategy_registry import StrategyRegistry, get_default_registry
+from src.services.strategy_safety import shadow_execution_forbidden
 
 DEFAULT_MAX_DATA_AGE_MS = 5_000
+_metrics_lock = threading.Lock()
+_source_metrics: dict[str, dict] = {}
+_MAX_METRIC_SOURCES = 16
+
+
+def get_decision_metrics() -> dict:
+    """Bounded process-lifetime aggregates for the existing Firebase publisher."""
+    from src.services.paper_neural_context import metrics as neural_metrics
+    with _metrics_lock:
+        return {
+            "engine": "central_p0",
+            "counter_scope": "since_start",
+            "unified_scheduler_enabled": all(os.getenv(key, "false").strip().lower() in ("1", "true", "yes", "on")
+                                             for key in ("PAPER_UNIFIED_ENGINE_ENABLED", "PAPER_P0_8_PLUS_LIVE_ENABLED")),
+            "evidence_stop_rule_enabled": os.getenv("PAPER_EVIDENCE_STOP_RULE_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"),
+            "adaptive_exploration_enabled": os.getenv("PAPER_ADAPTIVE_EXPLORATION_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"),
+            "neural_context": neural_metrics(),
+            "sources": {key: dict(value) for key, value in _source_metrics.items()},
+        }
+
+
+def _record_evaluation(signal: sc.StrategySignal, result: sc.SignalEvaluation,
+                       registry: StrategyRegistry, budget: Optional[EvidenceBudgetDecision]) -> None:
+    # Unknown inputs cannot add arbitrary labels or payloads to cloud telemetry.
+    registered = registry.get(signal.strategy_id)
+    source = signal.strategy_id if registered is not None else "unregistered"
+    if len(source) > 80 or not source.isascii():
+        source = "other"
+    with _metrics_lock:
+        if source not in _source_metrics and len(_source_metrics) >= _MAX_METRIC_SOURCES - 1:
+            source = "other"
+        row = _source_metrics.setdefault(source, {
+            "evaluated": 0, "admitted": 0, "rejected": 0, "strict_ev": 0,
+            "shadow_rejected": 0, "evidence_budget_rejected": 0,
+        })
+        row["evaluated"] += 1
+        row["admitted" if result.admitted else "rejected"] += 1
+        row["strict_ev"] += int(result.p0_strict_ev)
+        row["shadow_rejected"] += int(result.decision_code == sc.REJECT_SHADOW_ONLY)
+        row["evidence_budget_rejected"] += int(result.decision_code == sc.P0_REJECT_EVIDENCE_BUDGET)
+        row["last_code"] = result.decision_code
+        row["last_evaluated_at_ms"] = result.evaluated_at_ms
+        if result.learning_metadata:
+            # Per-source bounded aggregates; provenance hashes stay on the trade.
+            for key in ("policy_version", "policy_action", "policy_n", "policy_context_n",
+                        "policy_mean_net_bps", "policy_probability", "policy_last_close_ms"):
+                row[key] = result.learning_metadata[key]
+            row["policy_evaluated_at_ms"] = result.evaluated_at_ms
+            for key in ("neural_source", "neural_bucket"):
+                row.pop(key, None)
+                if key in result.learning_metadata:
+                    row[key] = result.learning_metadata[key]
+        if budget is not None:
+            row.update(budget_evaluated_at_ms=result.evaluated_at_ms,
+                       budget_code=budget.code, budget_n=budget.n,
+                       budget_mean_net_bps=budget.mean_net_bps,
+                       budget_upper_bound_bps=budget.upper_bound_bps,
+                       budget_lower_bound_bps=budget.lower_bound_bps)
 
 
 def evaluate_signal_for_paper_entry(
@@ -66,6 +131,8 @@ def evaluate_signal_for_paper_entry(
     risk_guard_fn: Optional[Callable[..., RiskGuardResult]] = None,
     quarantine_fn: Optional[Callable[[str, str], "tuple[bool, str]"]] = None,
     evidence_eligibility_fn: Optional[Callable[[str, str], "tuple[bool, str]"]] = None,
+    evidence_budget_fn: Optional[Callable[[str], EvidenceBudgetDecision]] = None,
+    paper_learning_fn: Optional[Callable[[sc.StrategySignal], LearningDecision]] = None,
 ) -> sc.SignalEvaluation:
     """Evaluate one StrategySignal for paper-entry admission.
 
@@ -98,9 +165,16 @@ def evaluate_signal_for_paper_entry(
     )
     now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     reg = registry if registry is not None else get_default_registry()
+    budget = None
+    learning_metadata = {}
+
+    def _evaluation(**fields) -> sc.SignalEvaluation:
+        result = sc.SignalEvaluation(**fields, learning_metadata=dict(learning_metadata))
+        _record_evaluation(signal, result, reg, budget)
+        return result
 
     def _reject(code: str, reason: str) -> sc.SignalEvaluation:
-        return sc.SignalEvaluation(
+        return _evaluation(
             signal_id=signal.signal_id,
             admitted=False,
             decision_code=code,
@@ -118,9 +192,13 @@ def evaluate_signal_for_paper_entry(
         )
 
     # 1-2. Strategy registration (§16 steps 1,3; §16.3 unknown-strategy reject)
+    if shadow_execution_forbidden(signal):
+        return _reject(sc.REJECT_SHADOW_ONLY, "research_shadow_only")
     registration = reg.get(signal.strategy_id)
     if registration is None:
         return _reject(sc.REJECT_UNKNOWN_STRATEGY, f"strategy_id {signal.strategy_id!r} is not registered")
+    if registration.shadow_only:
+        return _reject(sc.REJECT_SHADOW_ONLY, "registered_shadow_only")
     if not registration.enabled:
         return _reject(sc.REJECT_STRATEGY_DISABLED, f"strategy_id {signal.strategy_id!r} is disabled")
     if signal.strategy_version != registration.current_version:
@@ -141,6 +219,17 @@ def evaluate_signal_for_paper_entry(
             f"feature_schema_version {signal.feature_schema_version!r} != required "
             f"{registration.required_feature_schema_version!r}",
         )
+
+    from src.services import paper_source_learning as paper_policy
+    is_probe = (signal.learning_source in paper_policy.PROBE_SOURCES
+                or signal.strategy_version == paper_policy.PROBE_VERSION)
+    if is_probe:
+        try:
+            if (not paper_policy.probe_signal_valid(signal) or not registration.evidence_only
+                    or paper_learning_fn is not paper_policy.evaluate):
+                return _reject(sc.REJECT_SIGNAL_SCHEMA, "paper_probe_requires_central_learning_and_evidence_scope")
+        except ValueError:
+            return _reject(sc.REJECT_SIGNAL_SCHEMA, "invalid_paper_probe_config")
 
     # 2b. Freshness (§2.5 "stale market data")
     data_age_ms = now_ms - signal.market_data_event_time_ms
@@ -169,15 +258,19 @@ def evaluate_signal_for_paper_entry(
     except ValueError as exc:
         return _reject(sc.REJECT_COST_UNAVAILABLE, f"cost model rejected inputs: {exc}")
 
-    if not edge.admitted:
+    cost_allowed = paper_policy.probe_cost_allowed(signal, edge) if is_probe else edge.admitted
+    if not cost_allowed:
         code = sc.REJECT_NEGATIVE_NET_EDGE if edge.net_expected_edge_bps <= 0 else sc.REJECT_EDGE_BELOW_BUFFER
-        return sc.SignalEvaluation(
+        return _evaluation(
             signal_id=signal.signal_id,
             admitted=False,
             decision_code=code,
             decision_reasons=(
+                ("paper_probe_cost_budget_rejected " if is_probe else "") +
                 f"net_expected_edge_bps={edge.net_expected_edge_bps:.2f} <= "
-                f"minimum_net_edge_bps={edge.minimum_net_edge_bps:.2f}",
+                f"required_net_edge_bps={max(edge.minimum_net_edge_bps, edge.minimum_edge_buffer_bps):.2f} "
+                f"(minimum_net_edge_bps={edge.minimum_net_edge_bps:.2f}, "
+                f"minimum_edge_buffer_bps={edge.minimum_edge_buffer_bps:.2f})",
             ),
             gross_expected_move_bps=edge.gross_expected_move_bps,
             expected_cost_bps=edge.all_in_cost_bps,
@@ -235,6 +328,45 @@ def evaluate_signal_for_paper_entry(
         p0_code = sc.P0_ADMIT_STRICT_EV if strict_ev else sc.P0_ADMIT_EVIDENCE_COLLECTION
         admitted_by_p0 = True
 
+    if p0_code == sc.P0_ADMIT_EVIDENCE_COLLECTION and evidence_budget_fn is not None:
+        try:
+            budget = evidence_budget_fn(signal.learning_source)
+            if (not isinstance(budget, EvidenceBudgetDecision)
+                    or type(budget.allowed) is not bool
+                    or type(budget.n) is not int or budget.n < 0
+                    or budget.code not in {"CONTINUE", "STOP_NO_EDGE", "STOP_BUDGET_EXHAUSTED", "INVALID_HISTORY"}
+                    or budget.allowed != (budget.code == "CONTINUE")
+                    or any(value is not None and (isinstance(value, bool)
+                           or not isinstance(value, Real) or not math.isfinite(value))
+                           for value in (budget.mean_net_bps, budget.upper_bound_bps, budget.lower_bound_bps))):
+                raise ValueError("Invalid evidence budget decision")
+            budget_reason = (f"code={budget.code} n={budget.n} mean_bps={budget.mean_net_bps} "
+                             f"upper_bps={budget.upper_bound_bps} lower_bps={budget.lower_bound_bps}")
+        except Exception as exc:
+            budget = EvidenceBudgetDecision(False, "INVALID_HISTORY", 0, None, None, None)
+            budget_reason = ("code=INVALID_HISTORY n=0 mean_bps=None upper_bps=None lower_bps=None "
+                             f"error={type(exc).__name__}")
+        if not budget.allowed:
+            p0_code = sc.P0_REJECT_EVIDENCE_BUDGET
+            p0_reason = budget_reason
+            admitted_by_p0 = False
+
+    if admitted_by_p0 and p0_code == sc.P0_ADMIT_EVIDENCE_COLLECTION and paper_learning_fn is not None:
+        try:
+            learning = paper_learning_fn(signal)
+            if not isinstance(learning, LearningDecision):
+                raise ValueError("invalid_paper_learning_decision_type")
+            learning.__post_init__()
+            learning_metadata = learning.metadata()
+            p0_reason = f"paper_learning action={learning.action} n={learning.n} p={learning.probability:.4f}"
+            if not learning.allowed:
+                admitted_by_p0 = False
+                p0_code = sc.P0_REJECT_PAPER_LEARNING
+        except Exception as exc:
+            admitted_by_p0 = False
+            p0_code = sc.P0_REJECT_PAPER_LEARNING
+            p0_reason = f"paper_learning invalid_history_or_config error={type(exc).__name__}"
+
     # 9. Risk guard (§16 step 9). Only actually evaluated if P0 would
     # otherwise admit -- an already-rejected signal has no need to touch
     # live risk state (position lists, daily-DD tracker, Firebase health),
@@ -260,7 +392,7 @@ def evaluate_signal_for_paper_entry(
 
     admitted = admitted_by_p0 and risk_allowed
 
-    return sc.SignalEvaluation(
+    return _evaluation(
         signal_id=signal.signal_id,
         admitted=admitted,
         decision_code=p0_code if not admitted_by_p0 else (risk_code if not risk_allowed else p0_code),

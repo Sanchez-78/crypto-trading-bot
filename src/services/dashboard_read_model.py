@@ -7,6 +7,7 @@ Authoritative sources (and nothing else):
   * cache.sqlite `closed_trades`  — recent window + session detail (read-only, ephemeral)
   * server_local_backups/paper_adaptive_learning_state.json — lifetime + durable fallback
   * data/paper_open_positions.json — open positions
+  * local_learning_storage/decision_engine_snapshot.json — last recorded bot decisions
 
 Explicitly NOT read (audit 8.2): the dead `learning_database.sqlite`/`trades` table,
 `journalctl`/`os.system`/subprocess trade scraping, and the port-5000 network fallback.
@@ -24,11 +25,13 @@ and machine-readable `errors` — never a stack trace or server path.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import time
 from datetime import datetime, timezone
 
+from src.services.exit_taxonomy import add_exit, describe_trade, empty_distribution, group_labels
 from src.core.trade_metrics_contract import (
     OUTCOME_POLICY_VERSION,
     TradeOutcome,
@@ -80,6 +83,21 @@ def _ts_iso(ts):
 
 
 # ── source loaders (each records an error code instead of raising) ────────────
+
+def _load_decision_status() -> dict:
+    """Read bot-owned telemetry; this Flask process has no live router state."""
+    try:
+        from src.services.decision_metrics_snapshot import read_snapshot
+        path = os.path.join(os.path.dirname(_paths()[0]), "decision_engine_snapshot.json")
+        return read_snapshot(path)
+    except Exception:
+        # Optional observability must not erase valid financial metrics.
+        return {
+            "known": False, "stale": True, "snapshot_age_s": None,
+            "generated_at_epoch": None, "writer_pid": None,
+            "decision_engine": {}, "stonkfly": {},
+        }
+
 
 def _load_firebase_quota_status() -> dict:
     """Reads the quota-attribution snapshot the BOT process itself persists
@@ -170,7 +188,7 @@ def _load_learning_state(errors):
     return {}
 
 
-def _read_recent_rows(errors, limit=RECENT_WINDOW):
+def _read_recent_rows(errors, limit=RECENT_WINDOW, since=None):
     """Newest <=limit closed_trades rows, read-only. Returns list of dicts."""
     cache_path = _paths()[0]
     if not cache_path or not os.path.exists(cache_path):
@@ -197,7 +215,11 @@ def _read_recent_rows(errors, limit=RECENT_WINDOW):
         rows = None
         for q in select_variants:
             try:
-                rows = list(conn.execute(q, (int(limit),)))
+                parameters = (int(limit),)
+                if since is not None:
+                    q = q.replace("FROM closed_trades ORDER BY", "FROM closed_trades WHERE entry_ts>=? ORDER BY")
+                    parameters = (float(since), int(limit))
+                rows = list(conn.execute(q, parameters))
                 break
             except sqlite3.OperationalError:
                 continue
@@ -213,6 +235,14 @@ def _read_recent_rows(errors, limit=RECENT_WINDOW):
     out = []
     for r in rows:
         tid, sym, ep, xp, pu, pp, reason, ets, xts, regime, win, side, outcome = r
+        if since is not None:
+            try:
+                if (not all(math.isfinite(float(value)) for value in (pu, pp, ets, xts))
+                        or float(ets) < since or float(xts) < float(ets)):
+                    raise ValueError("Invalid period row")
+            except (TypeError, ValueError, OverflowError):
+                errors.append("performance_epoch_row_invalid")
+                return []
         out.append({
             "trade_id": tid, "symbol": sym,
             "entry_price": _f(ep), "exit_price": _f(xp),
@@ -231,39 +261,34 @@ def _f(x):
 
 
 def _session_aggregate(errors):
-    """COUNT + SUM(pnl_usd) + exit-reason distribution over the full cache."""
+    """COUNT + SUM(pnl_usd) + exit-reason distribution over the full cache.
+
+    Returns (n, net, exits, exits_by_reason). Every reason is counted (exit_taxonomy);
+    the groups always add up to exits["total"].
+    """
     cache_path = _paths()[0]
-    exits = {"tp": 0, "sl": 0, "scratch": 0, "stagnation": 0, "timeout": 0}
+    exits, by_reason = empty_distribution(), {}
     if not cache_path or not os.path.exists(cache_path):
-        return 0, 0.0, exits
+        return 0, 0.0, exits, by_reason
     try:
         conn = sqlite3.connect(f"file:{cache_path}?mode=ro", uri=True, timeout=2)
     except sqlite3.Error:
         errors.append("cache_unopenable")
-        return 0, 0.0, exits
+        return 0, 0.0, exits, by_reason
     try:
         row = conn.execute(
             "SELECT COUNT(*), SUM(COALESCE(pnl_usd,0)) FROM closed_trades").fetchone() or (0, 0)
         session_n = int(row[0] or 0)
         session_net = float(row[1] or 0)
         for reason, cnt in conn.execute(
-            "SELECT LOWER(COALESCE(exit_reason,'')), COUNT(*) "
-            "FROM closed_trades GROUP BY LOWER(COALESCE(exit_reason,''))"
+            "SELECT UPPER(COALESCE(exit_reason,'')), COUNT(*) "
+            "FROM closed_trades GROUP BY UPPER(COALESCE(exit_reason,''))"
         ):
-            if reason == "tp":
-                exits["tp"] = cnt
-            elif reason == "sl":
-                exits["sl"] = cnt
-            elif "scratch" in reason:
-                exits["scratch"] += cnt
-            elif "stag" in reason:
-                exits["stagnation"] += cnt
-            elif "timeout" in reason:
-                exits["timeout"] += cnt
-        return session_n, session_net, exits
+            add_exit(exits, by_reason, reason, int(cnt))
+        return session_n, session_net, exits, dict(sorted(by_reason.items()))
     except sqlite3.Error:
         errors.append("cache_locked")
-        return 0, 0.0, exits
+        return 0, 0.0, empty_distribution(), {}
     finally:
         conn.close()
 
@@ -339,6 +364,9 @@ def _closed_trades_list(rows, limit=30):
             "entry_price": ep, "exit_price": xp,
             "pnl_pct": pp, "pnl_usd": pu,
             "reason": r["exit_reason"], "exit_reason": r["exit_reason"],
+            # Plain-language fields: direction (a SHORT profits when exit < entry),
+            # the raw market move and a Czech exit label (exit_taxonomy).
+            **describe_trade(side, ep, xp, r["exit_reason"]),
             "hold_s": int(xts - ets) if (xts and ets) else 0,
             "regime": r["regime"] or "UNKNOWN", "win": r["win"],
             "outcome": _row_outcome(r).value,
@@ -363,12 +391,16 @@ def _closed_trades_from_rolling(rolling, limit=30):
         parts = seg.split(":")
         ts = next((x for x in e if isinstance(x, (int, float)) and x > 1e9), 0)
         exit_iso = _ts_iso(ts)
+        stored_side = parts[2] if len(parts) > 2 and parts[2] else None
         out.append({
             "trade_id": "", "symbol": parts[0] if parts and parts[0] else "?",
-            "side": parts[2] if len(parts) > 2 else "BUY",
+            "side": stored_side or "BUY",   # documented contract default; `direction` says UNKNOWN
             "entry_price": 0, "exit_price": 0,
             "pnl_pct": round(float(pnl), 4), "pnl_usd": 0.0,
             "reason": outcome, "exit_reason": outcome, "outcome": outcome,
+            # Same plain-language fields as the cache path; the rolling window has no prices
+            # and no exit reason, so the move is null and the reason unknown (review #3).
+            **describe_trade(stored_side, None, None, None),
             "hold_s": 0, "regime": parts[1] if len(parts) > 1 else "UNKNOWN",
             "win": 1 if outcome == "WIN" else 0, "exit_time": int(ts),
             "entry_ts": "", "entry_timestamp": "",
@@ -452,7 +484,7 @@ def get_metrics() -> dict:
 
         rows = _read_recent_rows(errors, RECENT_WINDOW)
         headline = _recent_headline(rows)
-        session_n, session_net, exits = _session_aggregate(errors)
+        session_n, session_net, exits, exits_by_reason = _session_aggregate(errors)
 
         rolling = state.get("rolling100") or state.get("rolling50") or []
         closed_list = _closed_trades_list(rows) if rows else _closed_trades_from_rolling(rolling)
@@ -467,7 +499,7 @@ def get_metrics() -> dict:
 
         positions = _open_positions(errors)
 
-        return {
+        payload = {
             "closed_trades": lifetime_n,
             "total_trades": lifetime_n,
             **_android_status_fields(state),
@@ -517,6 +549,8 @@ def get_metrics() -> dict:
                          "source": "learning_state.json", "generated_at": iso},
             "session_n": session_n,
             "exit_distribution": exits,
+            "exit_distribution_by_reason": exits_by_reason,
+            "exit_group_labels": group_labels(),
             "timestamp": iso, "last_update": iso, "last_update_utc": iso,
             "data_source": "learning_state+cache.sqlite",
             "lifetime_metrics": {"lifetime_n": lifetime_n, "lifetime_pf": lifetime_pf,
@@ -527,9 +561,17 @@ def get_metrics() -> dict:
             # signal as `degraded` above -- this reflects the bot process's
             # own Firebase/quota state, not this module's read health.
             "firebase_quota": _load_firebase_quota_status(),
+            "decision_status": _load_decision_status(),
         }
+        return _apply_performance_epoch(payload)
     except Exception:
-        return _degraded_envelope(["internal_error"], iso)
+        # Historical learning metadata cannot erase the explicit new scope.
+        # Its independent cache query may still provide valid period metrics.
+        payload = _degraded_envelope(["internal_error"], iso)
+        try:
+            return _apply_performance_epoch(payload)
+        except Exception:
+            return payload
 
 
 def get_enhanced_metrics() -> dict:
@@ -539,7 +581,7 @@ def get_enhanced_metrics() -> dict:
         tp_zone = os.getenv("PAPER_TP_ZONE_BPS", "")
         sl_zone = os.getenv("PAPER_SL_ZONE_BPS", "")
         recent = base.get("recent", {})
-        pf = recent.get("recent_profit_factor", base.get("profit_factor", 0.0))
+        pf = base.get("profit_factor", 0.0)
         base["enhanced"] = {
             "cost_floor_bps": COST_FLOOR_BPS,
             "tp_zone_bps": tp_zone, "sl_zone_bps": sl_zone,
@@ -560,9 +602,14 @@ def get_recent_trades(limit=30) -> list:
     """
     errors: list[str] = []
     try:
-        rows = _read_recent_rows(errors, max(limit, RECENT_WINDOW))
+        from src.services.performance_epoch import load_epoch
+        epoch = load_epoch(_paths()[0])
+        rows = _read_recent_rows(errors, max(limit, RECENT_WINDOW),
+                                 since=epoch["started_at"] if epoch else None)
         if rows:
             return _closed_trades_list(rows, limit)
+        if epoch:
+            return []
         state = _load_learning_state(errors)
         rolling = state.get("rolling100") or state.get("rolling50") or []
         return _closed_trades_from_rolling(rolling, limit)
@@ -602,13 +649,74 @@ def _degraded_envelope(errors, iso):
             "net_pnl_pct": 0.0, "net_pnl_usd": 0.0,
             "source": "degraded", "generated_at": iso,
         },
-        "exit_distribution": {"tp": 0, "sl": 0, "scratch": 0, "stagnation": 0, "timeout": 0},
+        "exit_distribution": empty_distribution(),
+        "exit_distribution_by_reason": {},
+        "exit_group_labels": group_labels(),
         "timestamp": iso, "last_update": iso, "last_update_utc": iso,
         "data_source": "degraded",
         "lifetime_metrics": {"lifetime_n": 0, "lifetime_pf": 0.0, "lifetime_expectancy": 0.0},
         "degraded": True, "errors": errors,
+        "performance_epoch": None,
         # Independent of the failure that produced this envelope -- the
         # quota snapshot lives on its own file and _load_firebase_quota_status()
         # never raises, so it's worth trying even when everything else failed.
         "firebase_quota": _load_firebase_quota_status(),
+        "decision_status": _load_decision_status(),
     }
+
+
+def _apply_performance_epoch(payload):
+    """One reporting scope for WR, PF, counts and P/L after an operator reset."""
+    from src.services.performance_epoch import load_epoch, epoch_metrics
+    payload["performance_epoch"] = None
+    try:
+        epoch = load_epoch(_paths()[0])
+    except Exception:
+        epoch = {"epoch_id": "unavailable"}
+    if epoch is None:
+        return payload
+    historical_valid = (math.isfinite(float(payload["net_pnl"]))
+                        and "internal_error" not in payload["errors"]
+                        and not any(error.startswith("cache_") for error in payload["errors"]))
+    payload["historical"] = {"closed_trades": payload["session_closed_trades"],
+                             "net_pnl_usd": payload["net_pnl"] if historical_valid else None,
+                             "scope": "all_stored_closed_trades", "available": historical_valid}
+    if not historical_valid:
+        payload["errors"].append("historical_aggregate_unavailable")
+    summary = {**epoch, "n": 0, "wins": 0, "losses": 0, "flats": 0,
+               "win_rate_pct": 0.0, "net_pnl_usd": 0.0, "net_pnl_pct": 0.0,
+               "profit_factor_usd_basis": 0.0, "profit_factor_pct_basis": 0.0,
+               "closed_today": 0, "exit_distribution": empty_distribution(),
+               "exit_distribution_by_reason": {}, "available": False,
+               "observed_goal_met": False, "statistical_wr_above_50": False,
+               "wr_lower_95_pct": 0.0}
+    rows = []
+    try:
+        summary.update(epoch_metrics(_paths()[0], epoch), available=True)
+        rows = _read_recent_rows(payload["errors"], RECENT_WINDOW, since=epoch["started_at"])
+    except Exception:
+        payload["errors"].append("performance_epoch_unavailable")
+    n = summary["n"]
+    payload.update({
+        "performance_epoch": summary, "closed_trades": n, "total_trades": n,
+        "session_closed_trades": n, "session_n": n, "closed_today": summary["closed_today"],
+        "net_pnl": summary["net_pnl_usd"], "net_pnl_window": summary["net_pnl_usd"],
+        "win_rate_pct": summary["win_rate_pct"], "win_rate_window": n,
+        "profit_factor": summary["profit_factor_usd_basis"], "profit_factor_window": n,
+        "closed_trades_scope": "performance_epoch", "win_rate_scope": "performance_epoch",
+        "profit_factor_scope": "performance_epoch", "exit_distribution": summary["exit_distribution"],
+        "exit_distribution_by_reason": summary.get("exit_distribution_by_reason", {}),
+        "closed_trades_list": _closed_trades_list(rows),
+        "recent": {**_recent_headline(rows), "source": "cache.sqlite:closed_trades",
+                   "unit": "pct_points+usd", "generated_at": payload["timestamp"]},
+        "headline": {"schema_version": 1, "window": "performance_epoch", "n": n,
+                     "wins": summary["wins"], "losses": summary["losses"], "flats": summary["flats"],
+                     "win_rate_pct": summary["win_rate_pct"],
+                     "profit_factor_pct_basis": summary["profit_factor_pct_basis"],
+                     "profit_factor_usd_basis": summary["profit_factor_usd_basis"],
+                     "profit_factor_default_basis": "usd", "net_pnl_pct": summary["net_pnl_pct"],
+                     "net_pnl_usd": summary["net_pnl_usd"], "source": "cache.sqlite:closed_trades",
+                     "generated_at": payload["timestamp"]},
+    })
+    payload["degraded"] = bool(payload["errors"])
+    return payload

@@ -7,6 +7,7 @@ Includes: service status, quota state, trading stats, learning metrics, readines
 """
 
 import logging
+import os
 from datetime import datetime
 from typing import Optional, Dict, List
 
@@ -15,6 +16,9 @@ from .quota import V5LegacyQuotaGuard
 from .outbox import DurableOutbox
 
 logger = logging.getLogger(__name__)
+
+# 2026-12-10: which flow the learning/readiness metrics describe (Codex Firebase review, bod 3).
+LEARNING_METRICS_SCOPE = "legacy_paper_adaptive"
 
 
 class V5MetricsPublisher:
@@ -32,6 +36,8 @@ class V5MetricsPublisher:
         """
         self.quota_guard = quota_guard or V5LegacyQuotaGuard()
         self.outbox = outbox
+        from src.services.decision_metrics_snapshot import SnapshotWriter
+        self._decision_snapshot_writer = SnapshotWriter()
 
     def build_dashboard_metrics(
         self,
@@ -63,9 +69,19 @@ class V5MetricsPublisher:
                 "real_orders_allowed": False,
                 "legacy_runtime": True,
                 "v5_bridge_enabled": True,
+                # 2026-12-10: closed_today / paper_* / learning_updates / readiness count only the legacy
+                # PaperAdaptiveLearning flow; the P0.8+ flow learns from local SQLite and is not in them.
+                "learning_metrics_scope": LEARNING_METRICS_SCOPE,
             }
 
             # Quota metrics
+            # Bounded scalar summary rides the existing coalesced quota/outbox path.
+            # This adds no document and no writer; decisions stay in the local DB.
+            from src.services.stonkfly.runtime import get_metrics as get_stonkfly_metrics
+            dashboard["stonkfly"] = get_stonkfly_metrics()
+            from src.services.signal_router import get_decision_metrics
+            dashboard["decision_engine"] = get_decision_metrics()
+
             if quota_snapshot:
                 dashboard.update({
                     "internal_reads_cap": quota_snapshot.get("internal_reads_cap", 20000),
@@ -151,7 +167,8 @@ class V5MetricsPublisher:
                 f"learning_updates={dashboard.get('paper_learning_updates_1h', 0)} "
                 f"open={dashboard.get('open_positions', 0)} "
                 f"quota_state={dashboard.get('quota_state', 'unknown')} "
-                f"source={'paper_metrics' if paper_metrics else 'fallback'}"
+                f"source={'paper_metrics' if paper_metrics else 'fallback'} "
+                f"scope={LEARNING_METRICS_SCOPE}"
             )
 
             # V10.13y: PF-first metrics log
@@ -207,6 +224,7 @@ class V5MetricsPublisher:
                 "learning_updates": 0,
                 "min_trades_required": config.MIN_TRADES_FOR_READINESS,
                 "readiness_status": "NOT_READY",
+                "learning_metrics_scope": LEARNING_METRICS_SCOPE,
             }
 
             if learning_stats or paper_metrics:
@@ -266,7 +284,8 @@ class V5MetricsPublisher:
                 f"readiness_status={readiness.get('readiness_status', 'unknown')} "
                 f"learning_updates={readiness.get('learning_updates', 0)} "
                 f"learning_source={readiness.get('learning_source', 'unknown')} "
-                f"reason={readiness.get('reason', 'unknown')}"
+                f"reason={readiness.get('reason', 'unknown')} "
+                f"scope={LEARNING_METRICS_SCOPE}"
             )
 
             return readiness
@@ -405,6 +424,14 @@ class V5MetricsPublisher:
                 "readiness": readiness,
                 "quota": quota,
             }
+
+            # The separate web process reads the same captured decision values.
+            # Disk telemetry failure cannot interrupt this existing cloud payload.
+            if os.getenv("PAPER_DECISION_SNAPSHOT_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"):
+                try:
+                    self._decision_snapshot_writer.write(dashboard.get("decision_engine"), dashboard.get("stonkfly"))
+                except Exception as exc:
+                    logger.warning("[DECISION_SNAPSHOT_ERROR] type=%s", type(exc).__name__)
 
             return payload
 

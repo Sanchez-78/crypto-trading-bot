@@ -1163,8 +1163,7 @@ def on_price(data):
     from src.services.realtime_decision_engine import evaluate_signal
     result = evaluate_signal(signal)
 
-    # Always publish signal for subscriber routing (P0 gate handler)
-    publish("signal_created", signal)
+    dispatch_signal(signal, result)
 
     if not result:
         try:
@@ -1172,6 +1171,17 @@ def on_price(data):
             track_symbol_block_reason(s, "RDE_REJECTED", "Rejected by realtime_decision_engine")
         except (ImportError, Exception):
             pass
+
+
+def dispatch_signal(signal: dict, decision: dict | None) -> None:
+    """Only an admitted RDE decision reaches the execution subscribers.
+
+    Rejected signals remain observable, but cannot open a fallback position.
+    """
+    if decision is not None:
+        publish("signal_created", decision)
+    else:
+        publish("signal_rejected", signal)
 
 
 def warmup(symbols=None, candles=120):

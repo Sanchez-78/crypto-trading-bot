@@ -1,44 +1,35 @@
 import numpy as np
 
+from src.core.trade_metrics_contract import (
+    compute_profit_factor, compute_win_rate, extract_trade_profit,
+    classify_trade_outcome,
+)
+
 class MetricsEngine:
 
-    @staticmethod
-    def _trade_profit(trade):
-        """
-        Read profit from both legacy replay payloads and live Firestore history.
-
-        Priority: profit → pnl → net_pnl → evaluation.profit
-        """
-        for field in ("profit", "pnl", "net_pnl"):
-            if field in trade:
-                try:
-                    return float(trade[field] or 0.0)
-                except (ValueError, TypeError):
-                    pass
-        try:
-            return float(trade.get("evaluation", {}).get("profit", 0.0) or 0.0)
-        except (ValueError, TypeError):
-            return 0.0
+    _trade_profit = staticmethod(extract_trade_profit)
 
     def compute(self, trades):
         if not trades:
             return {}
 
         profits = [self._trade_profit(t) for t in trades]
-        wins = [p for p in profits if p > 0]
+        outcomes = [self._classify_outcome(t, p) for t, p in zip(trades, profits)]
 
         # -------------------------
         # Performance
         # -------------------------
-        winrate = len(wins)/len(profits)
+        winrate = compute_win_rate(outcomes)
         avg_profit = np.mean(profits)
-        profit_factor = (sum([p for p in profits if p>0])/abs(sum([p for p in profits if p<0]))) if any([p<0 for p in profits]) else np.mean(profits)
-        expectancy = (winrate * np.mean(wins or [0])) + ((1-winrate) * np.mean([p for p in profits if p<0] or [0]))
+        profit_factor = compute_profit_factor(profits)
+        # Flat trades contribute zero, not the mean loss. The sample mean
+        # already weights wins, losses and flats by their actual counts.
+        expectancy = avg_profit
 
         # -------------------------
         # Risk
         # -------------------------
-        equity = np.cumsum(profits)
+        equity = np.concatenate(([0.0], np.cumsum(profits)))
         peak = np.maximum.accumulate(equity)
         drawdown = equity - peak
         max_dd = np.min(drawdown)
@@ -47,7 +38,7 @@ class MetricsEngine:
         # Learning trend
         # -------------------------
         mid = len(profits)//2
-        improvement = np.mean(profits[mid:]) - np.mean(profits[:mid])
+        improvement = np.mean(profits[mid:]) - np.mean(profits[:mid]) if mid else 0.0
         if improvement > 0.001:
             trend = "IMPROVING"
         elif improvement < -0.001:
@@ -61,17 +52,17 @@ class MetricsEngine:
         strategy_perf = {}
         for t in trades:
             s = t.get("strategy","UNKNOWN")
-            strategy_perf.setdefault(s, []).append(self._trade_profit(t))
-        strategy_stats = {s: {"winrate":sum(1 for x in v if x>0)/len(v),
-                              "avg_profit":np.mean(v),
+            strategy_perf.setdefault(s, []).append(t)
+        strategy_stats = {s: {"winrate":compute_win_rate([self._classify_outcome(t, self._trade_profit(t)) for t in v]),
+                              "avg_profit":np.mean([self._trade_profit(t) for t in v]),
                               "trades":len(v)} for s,v in strategy_perf.items()}
 
         regime_perf = {}
         for t in trades:
             r = t.get("regime","UNKNOWN")
-            regime_perf.setdefault(r, []).append(self._trade_profit(t))
-        regime_stats = {r: {"winrate":sum(1 for x in v if x>0)/len(v),
-                            "avg_profit":np.mean(v),
+            regime_perf.setdefault(r, []).append(t)
+        regime_stats = {r: {"winrate":compute_win_rate([self._classify_outcome(t, self._trade_profit(t)) for t in v]),
+                            "avg_profit":np.mean([self._trade_profit(t) for t in v]),
                             "trades":len(v)} for r,v in regime_perf.items()}
 
         # -------------------------
@@ -118,42 +109,12 @@ class MetricsEngine:
                 current = 0
         return max_streak
 
-    # Reasons classified as neutral exits (not WIN/LOSS in WR denominator)
-    _NEUTRAL_REASONS = frozenset({
-        "timeout", "TIMEOUT_PROFIT", "TIMEOUT_FLAT", "TIMEOUT_LOSS",
-        "SCRATCH_EXIT", "STAGNATION_EXIT",
-    })
-
-    def _classify_outcome(self, trade, profit):
-        """Classify a closed trade as WIN / LOSS / FLAT.
-
-        For trades with a result field (authoritative Firestore records): apply
-        neutral-timeout exclusion first, then honour the stored result.
-        For trades without a result field (legacy/backfill records): classify
-        purely by profit direction — no neutral check (matches bootstrap_from_history
-        which skips result-less trades entirely).
-        """
-        result = trade.get("result", "")
-        if result:
-            close_reason = trade.get("close_reason", "")
-            if close_reason in self._NEUTRAL_REASONS and abs(profit) < 0.001:
-                return "FLAT"
-            if result == "WIN":
-                return "WIN"
-            if result == "LOSS":
-                return "LOSS"
-        # Fallback for trades without result field: classify by profit direction
-        if profit > 0:
-            return "WIN"
-        if profit < 0:
-            return "LOSS"
-        return "FLAT"
+    _classify_outcome = staticmethod(classify_trade_outcome)
 
     def compute_canonical_trade_stats(self, trades):
         """Single canonical source of truth for all dashboard metrics.
 
-        Outcome classification uses the stored result field + neutral-timeout
-        detection (matching learning_event logic) instead of an eps threshold.
+        Uses the shared paper outcome contract, with legacy-row compatibility.
         Returns comprehensive stats with reconciliation validation.
         """
         if not trades:
@@ -185,16 +146,10 @@ class MetricsEngine:
         best_trade   = max(profits) if profits else 0.0
         worst_trade  = min(profits) if profits else 0.0
 
-        decisive = wins + losses
-        winrate  = wins / decisive if decisive > 0 else 0.0
+        winrate = compute_win_rate(outcomes)
 
-        loss_sum      = abs(sum(p for p in profits if p < 0))
-        profit_factor = gross_pnl / loss_sum if loss_sum > 0 else (gross_pnl if gross_pnl > 0 else 1.0)
-
-        win_profits  = [p for p, o in zip(profits, outcomes) if o == "WIN"]
-        loss_profits = [p for p, o in zip(profits, outcomes) if o == "LOSS"]
-        expectancy   = (winrate * np.mean(win_profits or [0])) + \
-                       ((1 - winrate) * np.mean(loss_profits or [0]))
+        profit_factor = compute_profit_factor(profits)
+        expectancy = avg_profit
 
         per_symbol = {}
         per_regime = {}
@@ -221,7 +176,7 @@ class MetricsEngine:
             per_regime[reg]["net_pnl"] += p
             per_regime[reg][ok]        += 1
 
-            et = trade.get("close_reason", "UNKNOWN")
+            et = trade.get("exit_reason") or trade.get("close_reason", "UNKNOWN")
             if et not in per_exit_type:
                 per_exit_type[et] = {"count": 0, "wins": 0, "losses": 0, "flats": 0,
                                      "net_pnl": 0.0, "avg_pnl": 0.0,
@@ -272,25 +227,13 @@ class MetricsEngine:
         }
 
     def compute_recent_window_stats(self, closed_trades, window=24):
-        """Compute recent-window WR from canonical closed trades.
-
-        Returns a dict with 'known' flag — callers must check known before
-        rendering any metric to avoid printing fake zeros.
-        """
-        decisive = [
-            t for t in closed_trades
-            if t.get("result") in ("WIN", "LOSS")
-            and not (t.get("close_reason", "") in self._NEUTRAL_REASONS
-                     and abs(self._trade_profit(t)) < 0.001)
-        ]
-        recent = decisive[-window:]
+        """Recent closed-trade WR using the same denominator as full history."""
+        recent = closed_trades[-window:] if window > 0 else []
         if not recent:
             return {"known": False, "window": 0, "wr": None, "avg_ev": None}
-        wins   = sum(1 for t in recent if t.get("result") == "WIN")
-        avg_ev = sum(float(t.get("ev") or 0.0) for t in recent) / len(recent)
+        outcomes = [self._classify_outcome(t, self._trade_profit(t)) for t in recent]
         return {
-            "known": True,
-            "window": len(recent),
-            "wr":     wins / len(recent),
-            "avg_ev": avg_ev,
+            "known": True, "window": len(recent),
+            "wr": compute_win_rate(outcomes),
+            "avg_ev": sum(float(t.get("ev") or 0.0) for t in recent) / len(recent),
         }

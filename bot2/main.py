@@ -1311,7 +1311,8 @@ def main():
     # exist) and before market_stream/signal generation can start.
     print("  [1/7] Initializing paper trade executor (state load + event subscription)...", file=sys.stderr, flush=True)
     from src.services.paper_trade_executor import initialize_paper_trade_executor
-    initialize_paper_trade_executor()
+    if not initialize_paper_trade_executor():
+        raise RuntimeError("Paper executor initialization failed; refusing to start trading")
 
     # Initialize self-healing system (Autonomous Failure Detection)
     # V10.12i: Declare global last_trade_ts to avoid UnboundLocalError
@@ -1719,8 +1720,14 @@ def main():
     except Exception as e:
         logging.warning(f"[STARTUP] P0.8+ live pipeline failed to start: {e}")
 
+    # Experimental source shares this runtime; startup errors disable only Stonkfly.
+    from src.services.stonkfly.runtime import initialize as initialize_stonkfly
+    initialize_stonkfly()
+
     while True:
         time.sleep(10)
+        from src.services.firebase_client import refresh_quota_snapshot
+        refresh_quota_snapshot()
 
         # V10.14.b: Execution gate — block all operations when system is HALTED.
         # This ensures a HARD failure in any module (guard, auditor, invariants)

@@ -26,6 +26,7 @@ Everything here is a pure function with no I/O and no global state.
 from __future__ import annotations
 
 from enum import Enum
+import math
 from typing import Sequence
 
 # Bump only when the outcome/units *definition* changes (not on code moves).
@@ -41,6 +42,55 @@ WIN_THRESHOLD_PCT = 0.05
 # JSON-safe finite cap instead so the value survives serialization; callers that
 # need to disclose the clamp should pair this with a ``profit_factor_capped`` flag.
 PROFIT_FACTOR_CAP = 999.0
+
+# Compatibility for old Firestore records without the paper outcome contract.
+LEGACY_NEUTRAL_REASONS = frozenset({
+    "timeout", "TIMEOUT_PROFIT", "TIMEOUT_FLAT", "TIMEOUT_LOSS",
+    "SCRATCH_EXIT", "STAGNATION_EXIT",
+})
+
+
+def _finite_metric(value) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite trade metric")
+    return number
+
+
+def extract_trade_profit(trade: dict) -> float:
+    """Read explicit USD amounts first; preserve legacy profit field semantics.
+
+    Percentage-point PnL requires the position's USD size. It must never be
+    summed directly with dollar amounts. Missing legacy values remain zero.
+    """
+    for field in ("net_pnl_usd", "pnl_usd", "unit_pnl"):
+        if trade.get(field) is not None:
+            return _finite_metric(trade[field])
+    for field in ("profit", "pnl", "net_pnl"):
+        if field in trade:
+            return _finite_metric(trade[field] or 0.0)
+    if trade.get("net_pnl_pct") is not None:
+        size = trade.get("size_usd", trade.get("final_size_usd"))
+        if size is None or _finite_metric(size) <= 0:
+            raise ValueError("Percentage-point PnL requires positive size_usd")
+        return _finite_metric(pct_to_usd(_finite_metric(trade["net_pnl_pct"]), float(size)))
+    evaluation = trade.get("evaluation") or {}
+    return _finite_metric(evaluation.get("profit") or 0.0)
+
+
+def classify_trade_outcome(trade: dict, profit: float) -> str:
+    """Honor persisted paper outcomes (including FLAT); adapt legacy rows."""
+    outcome = str(trade.get("outcome") or "").upper()
+    if outcome in {"WIN", "LOSS", "FLAT"}:
+        return outcome
+    if trade.get("net_pnl_pct") is not None:
+        return classify_outcome(_finite_metric(trade["net_pnl_pct"])).value
+    result = str(trade.get("result") or "").upper()
+    if result in {"WIN", "LOSS", "FLAT"}:
+        if trade.get("close_reason") in LEGACY_NEUTRAL_REASONS and abs(profit) < 0.001:
+            return "FLAT"
+        return result
+    return "WIN" if profit > 0 else "LOSS" if profit < 0 else "FLAT"
 
 
 class TradeOutcome(str, Enum):

@@ -50,10 +50,10 @@ SEED = 12345
 
 class Observation:
     __slots__ = ("oid", "symbol", "side", "regime", "signal_ts_ms", "hour",
-                 "first_cross", "final_close_bps", "data_quality")
+                 "first_cross", "final_close_bps", "data_quality", "horizon_ms")
 
     def __init__(self, oid, symbol, side, regime, signal_ts_ms, first_cross,
-                 final_close_bps, data_quality):
+                 final_close_bps, data_quality, horizon_ms=None):
         self.oid = oid
         self.symbol = symbol
         self.side = side
@@ -63,35 +63,58 @@ class Observation:
         self.first_cross = first_cross          # {("fav"|"adv", level_bps): ms}
         self.final_close_bps = final_close_bps
         self.data_quality = data_quality
+        # Older exports did not preserve this metadata. Do not infer a horizon
+        # from the last tick: that would conceal sparse or truncated paths.
+        self.horizon_ms = horizon_ms
 
 
-def load_observations(db_path: str, require_quality_ok: bool = True) -> List[Observation]:
+def load_observations(db_path: str, require_quality_ok: bool = True,
+                      source: str = "dev_fade_shadow") -> List[Observation]:
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
     try:
         c = conn.cursor()
+        columns = {row[1] for row in c.execute("PRAGMA table_info(shadow_excursion_observations)")}
+        # Old exports lacked source. They are legacy evidence only; never classify
+        # them as a new experimental source. New sources must be explicitly selected.
+        if "source" not in columns and source != "dev_fade_shadow":
+            raise ValueError("source_identity_missing")
+        source_clause = " AND source=?" if "source" in columns else ""
+        horizon_column = "horizon_ms" if "horizon_ms" in columns else "NULL"
         obs_rows = c.execute(
-            "SELECT observation_id, symbol, side, regime, signal_ts_ms, data_quality "
-            "FROM shadow_excursion_observations WHERE completed=1").fetchall()
+            "SELECT observation_id, symbol, side, regime, signal_ts_ms, data_quality, "
+            + horizon_column + " "
+            "FROM shadow_excursion_observations WHERE completed=1" + source_clause,
+            (source,) if source_clause else ()).fetchall()
+        if require_quality_ok:
+            obs_rows = [row for row in obs_rows if row[5] == "ok"]
         crossings: Dict[str, Dict[Tuple[str, int], int]] = defaultdict(dict)
-        for oid, d, lvl, ms in c.execute(
-                "SELECT observation_id, direction, level_bps, first_cross_ms "
-                "FROM shadow_first_crossing"):
-            crossings[oid][(d, int(lvl))] = int(ms)
         finals: Dict[str, float] = {}
-        for oid, close_bps in c.execute(
-                "SELECT observation_id, close_bps FROM shadow_path_1s p1 "
-                "WHERE second_offset = (SELECT MAX(second_offset) FROM shadow_path_1s p2 "
-                "WHERE p2.observation_id = p1.observation_id)"):
-            finals[oid] = float(close_bps)
+        # Both tables have observation_id as their first PK column. Query only
+        # selected observations, releasing each small cursor before Python work.
+        # The previous correlated MAX scanned every second of every source and
+        # held a read lock over the multi-GB historical path table.
+        for row in obs_rows:
+            oid = row[0]
+            crossing_rows = c.execute(
+                "SELECT direction, level_bps, first_cross_ms "
+                "FROM shadow_first_crossing WHERE observation_id=?", (oid,)).fetchall()
+            for d, lvl, ms in crossing_rows:
+                crossings[oid][(d, int(lvl))] = int(ms)
+            final = c.execute(
+                "SELECT close_bps FROM shadow_path_1s WHERE observation_id=? "
+                "ORDER BY second_offset DESC LIMIT 1", (oid,)).fetchone()
+            if final is not None:
+                finals[oid] = float(final[0])
     finally:
         conn.close()
 
     out: List[Observation] = []
-    for oid, symbol, side, regime, ts, dq in obs_rows:
+    for oid, symbol, side, regime, ts, dq, horizon_ms in obs_rows:
         if require_quality_ok and dq != "ok":
             continue
         out.append(Observation(oid, symbol, side or "?", regime or "?", int(ts),
-                               crossings.get(oid, {}), finals.get(oid, 0.0), dq))
+                               crossings.get(oid, {}), finals.get(oid, 0.0), dq,
+                               horizon_ms=horizon_ms))
     out.sort(key=lambda o: o.signal_ts_ms)   # chronological for walk-forward
     return out
 

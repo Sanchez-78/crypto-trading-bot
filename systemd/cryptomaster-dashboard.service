@@ -12,26 +12,24 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-# SHIP-DARK OPEN posture (default). This unit must start on a STOCK server with
-# no extra provisioning — that is what keeps the Android API reachable after an
-# autodeploy. The audit PR5 hardening (dedicated non-root user + bearer-token
-# credential + read-only mount) is OPT-IN and is applied only by
-# hetzner-one-time-install once the user/group, credential file, and read-grants
-# exist. Installing the hardened form on an unprovisioned server makes systemd
-# refuse to start (User= missing, LoadCredential= source absent) and takes the
-# API down — this happened on 2026-07-19; do NOT re-add User=/LoadCredential=
-# here without also provisioning them on the server.
-#
-# Runs as root (same as cryptomaster.service) so it can read the root-owned
-# state files (cache.sqlite, learning-state JSON, open-positions JSON).
+# Install through scripts/dashboard_service.py: it validates credentials,
+# client ingress, file access and a sandboxed candidate before replacing this
+# unit. A bare copy is not a deployment procedure (2026-07-19 incident).
+User=cryptomaster-dashboard
+Group=cryptomaster-dashboard
+DynamicUser=true
 WorkingDirectory=/opt/cryptomaster
 Environment="PYTHONUNBUFFERED=1"
-# Bind 0.0.0.0 so the external Android app can reach the API. Auth is opt-in via
-# DASHBOARD_SECURITY_ENABLED (default off = open); when it is enabled the app
-# also flips its default bind to localhost. Public exposure should ultimately go
-# through a VPN or authenticated HTTPS reverse proxy (audit 9.2).
-Environment="DASHBOARD_BIND_HOST=0.0.0.0"
+Environment="PYTHONDONTWRITEBYTECODE=1"
+# Consolidated from the reviewed host zz-paper-learning.conf. The dashboard is
+# a reader; its imports must still use the same paper mode as the trading bot.
+Environment="TRADING_MODE=paper_train"
+Environment="ENABLE_REAL_ORDERS=false"
+Environment="LIVE_TRADING_CONFIRMED=false"
+Environment="DASHBOARD_SECURITY_ENABLED=1"
+Environment="DASHBOARD_BIND_HOST=127.0.0.1"
 Environment="DASHBOARD_PORT=5001"
+LoadCredential=dashboard_api_token
 
 # PERMANENT FIX (CLAUDE.md 2026-06-11 + commit 78a564c 2026-07-03):
 # - Direct python (no Gunicorn/WSGI wrappers).
@@ -45,14 +43,16 @@ RestartSec=10
 # (start-rate limiting is disabled via StartLimitIntervalSec=0 in [Unit] above,
 # so the API always keeps retrying and never stays down after a crash burst.)
 
-# Light, provisioning-free hardening only. The dashboard opens sqlite read-only
-# (mode=ro) and reads JSON — it never writes under /opt. These directives do not
-# require a dedicated user or credential and do not block root reads, so the unit
-# still starts on a stock server. Heavier sandboxing (non-root User=,
-# ProtectSystem=strict, ReadOnlyPaths, dropped capabilities, LoadCredential) is
-# opt-in via hetzner-one-time-install after the user/credential are provisioned.
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictSUIDSGID=true
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadOnlyPaths=/opt/cryptomaster /opt/dashboard_venv
+InaccessiblePaths=-/opt/cryptomaster/.env -/opt/cryptomaster/.git
 
 StandardOutput=journal
 StandardError=journal

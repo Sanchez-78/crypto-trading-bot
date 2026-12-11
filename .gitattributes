@@ -11,3 +11,11 @@ _workspace/post_c1_remediation_*/server_copies/* -text
 _workspace/econ_bad_deploy_*/artifact/* -text
 _workspace/econ_bad_deploy_*/server_copy/* -text
 _workspace/econ_bad_journal_*/realtime_decision_engine.before.py -text
+# Byte-exact copies of deployed server files (2026-12-11 dirty-tree reconcile)
+/src/services/emergency_health_monitor.py -text
+/src/services/trade_executor.py -text
+/src/services/firebase_learning_persistence.py -text
+/src/services/v5_legacy_bridge/metrics_publisher.py -text
+/src/services/dashboard_read_model.py -text
+/src/services/dashboard_web.py -text
+/src/services/paper_trade_executor.py -text

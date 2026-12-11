@@ -11,6 +11,7 @@ import time
 import uuid
 
 from src.core.trade_metrics_contract import classify_trade_outcome, compute_profit_factor
+from src.services.exit_taxonomy import add_exit, empty_distribution
 
 
 def epoch_path(cache_path: str) -> Path:
@@ -76,7 +77,8 @@ def epoch_metrics(cache_path: str, epoch: dict) -> dict:
     counts = {"WIN": 0, "LOSS": 0, "FLAT": 0}
     gains = losses = net_pct = net_usd = 0.0
     pct_gains = pct_losses = 0.0
-    exits = {"tp": 0, "sl": 0, "scratch": 0, "stagnation": 0, "timeout": 0}
+    exits = empty_distribution()   # every exit reason counted; groups always add up to n
+    exits_by_reason: dict = {}
     day_start = time.time() // 86400 * 86400
     today = 0
     conn = sqlite3.connect(Path(cache_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
@@ -103,10 +105,7 @@ def epoch_metrics(cache_path: str, epoch: dict) -> dict:
             pct_gains += max(pct, 0.0)
             pct_losses += min(pct, 0.0)
             today += int(float(exit_ts) >= day_start)
-            reason = str(reason or "").lower()
-            key = "timeout" if "timeout" in reason else "scratch" if "scratch" in reason else "stagnation" if "stag" in reason else reason
-            if key in exits:
-                exits[key] += 1
+            add_exit(exits, exits_by_reason, reason)
     finally:
         conn.close()
     if not all(math.isfinite(value) for value in (gains, losses, net_pct, net_usd, pct_gains, pct_losses)):
@@ -124,5 +123,6 @@ def epoch_metrics(cache_path: str, epoch: dict) -> dict:
             "profit_factor_usd_basis": compute_profit_factor([gains, losses]),
             "profit_factor_pct_basis": compute_profit_factor([pct_gains, pct_losses]),
             "closed_today": today, "exit_distribution": exits,
+            "exit_distribution_by_reason": dict(sorted(exits_by_reason.items())),
             "observed_goal_met": bool(n and wr > 0.5 and net_usd > 0),
             "statistical_wr_above_50": lower > 0.5}

@@ -273,3 +273,29 @@ do té doby `PENDING` bez výsledků; potvrzení vyžaduje Welch i blokový boot
 (6h okna, ≥ 16 bloků). Během slepé fáze report (`--until`) i exploratorní replay
 používají jen obchody vstoupené do cutoffu; první závěrečný výsledek se zmrazí
 (`--prereg-result`).
+
+## Obnova dokončených svíček podle UTC minuty (2026-11-09, pouze lokální oprava)
+
+`candle_cache_v1.CandleCache` čte při vytvoření příznak
+`PAPER_COMPLETED_CANDLE_PHASE_REFRESH_ENABLED` (výchozí `false`). Při zapnutí
+a `completed_only=True` rozhoduje o obnově změna `floor(now / 60)` vůči času
+posledního pokusu téhož symbolu. Po úspěchu tedy jde o nejvýše jeden běžný
+REST pokus za UTC minutu i při jitteru symbolů nebo BTC neuronových probuzeních.
+Příznak vypnutý a legacy pohled zachovávají původní klouzavé `refresh_seconds`.
+
+V zapnutém completed režimu `refresh_seconds` již není TTL úspěšných dat;
+po výjimce, prázdné odpovědi nebo `None` se další pokus povolí až po
+`max(60, refresh_seconds)` sekundách a v nové minutě. Nepřebírá se nový cutoff
+bez úspěšného fetch. Filtrace dokončených svíček stále používá minimum aktuálního
+času a času zahájení posledního úspěšného požadavku. Částečná svíčka se tedy
+nepovýší pouhým plynutím času ani při překročení hranice minuty během požadavku.
+`force_refresh=True` je stávající explicitní výjimka; živý evaluátor ji nepoužívá.
+Přes hranici minuty mohou být dva úspěšné požadavky blízko sebe, dlouhodobě
+nejvýše jeden na minutu a symbol. Při výpadku zůstává ochrana stáří 90 000 ms.
+
+`[P0_8_PLUS_LIVE]` doplňuje `data_age_ms` z času skutečného vyhodnocení routerem
+minus čas market inputu (nikoli čas pozdějšího logování); platí i pro záporné
+stáří při timestampu z budoucnosti. Rozhodnutí se nemění a nepřidává se další
+řádek na kandidáta. Zapnutí mění dostupnou populaci kandidátů, nikoli prahy nebo
+ekonomiku strategií. Během C1 nezapínat ani nenasazovat: až po zmrazeném výsledku
+a nezávislém review, viz `docs/OPERATING_STATE.md`.

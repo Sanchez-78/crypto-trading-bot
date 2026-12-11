@@ -3,7 +3,7 @@ PRIORITY 1: Canonical Metrics Unification — Single Source of Truth for Perform
 
 Provides unified, consistent functions for:
   - Profit Factor (PF) — gross_wins / gross_losses
-  - Win Rate (WR) — won / (won + lost)
+  - Win Rate (WR) — wins / all closed trades, including flats
   - Expectancy — mean pnl per trade
   - Exit breakdown — scratch %, TP %, timeout % of trade volume
   - Overall health — composite score across metrics
@@ -22,65 +22,21 @@ Usage:
 import logging
 from typing import Optional, Dict
 from dataclasses import dataclass
+from src.core.trade_metrics_contract import (
+    extract_trade_profit as _extract_trade_profit,
+    classify_trade_outcome as _classify_outcome,
+    compute_profit_factor, compute_win_rate,
+)
 
 log = logging.getLogger(__name__)
-
-# V10.13u+5: Match dashboard MetricsEngine neutral-reason classification
-_NEUTRAL_REASONS = frozenset({
-    "timeout", "TIMEOUT_PROFIT", "TIMEOUT_FLAT", "TIMEOUT_LOSS",
-    "SCRATCH_EXIT", "STAGNATION_EXIT",
-})
 
 EPS = 1e-12
 
 
-def _extract_trade_profit(trade: dict) -> float:
-    """
-    V10.13u+5: Extract profit from trade using consistent field priority.
-
-    Priority order:
-    1. profit (top-level, Firestore live trades)
-    2. pnl (top-level, Firestore alternative)
-    3. net_pnl (paper trades store unit_pnl / net_pnl)
-    4. evaluation.profit (nested, legacy replay payloads)
-    """
-    for field in ("profit", "pnl", "net_pnl"):
-        if field in trade:
-            try:
-                return float(trade[field] or 0.0)
-            except (ValueError, TypeError):
-                pass
-    try:
-        return float(trade.get("evaluation", {}).get("profit", 0.0) or 0.0)
-    except (ValueError, TypeError):
-        return 0.0
 
 
-def _classify_outcome(trade: dict, profit: float) -> str:
-    """
-    V10.13u+5: Classify trade outcome using dashboard MetricsEngine logic.
 
-    Matches dashboard _classify_outcome():
-    - Uses stored result field if present
-    - Applies neutral-reason exclusion (timeout, scratch, stagnation)
-    - Falls back to profit direction for legacy trades without result field
-    """
-    result = trade.get("result", "")
-    if result:
-        close_reason = trade.get("close_reason", "")
-        if close_reason in _NEUTRAL_REASONS and abs(profit) < 0.001:
-            return "FLAT"
-        if result == "WIN":
-            return "WIN"
-        if result == "LOSS":
-            return "LOSS"
 
-    # Fallback for trades without result field
-    if profit > EPS:
-        return "WIN"
-    if profit < -EPS:
-        return "LOSS"
-    return "FLAT"
 
 
 @dataclass
@@ -101,35 +57,8 @@ class MetricsSnapshot:
 
 
 def canonical_profit_factor(closed_trades: list[dict] = None) -> float:
-    """
-    Canonical profit factor: gross_wins / gross_losses.
-
-    Matches dashboard MetricsEngine.compute_canonical_trade_stats() exactly.
-    - If closed_trades provided: compute from those trades only.
-    - If None: returns 0.0 (caller must provide trades for accurate PF).
-
-    Args:
-        closed_trades: List of trade dicts. Required for accuracy.
-
-    Returns:
-        float: PF ratio. Uses MetricsEngine logic: gross_pnl / loss_sum.
-    """
-    if closed_trades is None or not closed_trades:
-        return 0.0
-
-    # V10.13u+5: Use exact dashboard extraction and classification logic
-    profits = [_extract_trade_profit(t) for t in closed_trades]
-    outcomes = [_classify_outcome(t, p) for t, p in zip(closed_trades, profits)]
-
-    gross_pnl = sum(p for p in profits if p > EPS)
-    loss_sum = abs(sum(p for p in profits if p < -EPS))
-
-    if loss_sum > 0:
-        return gross_pnl / loss_sum
-    elif gross_pnl > 0:
-        return float("inf")
-    else:
-        return 1.0
+    """Net-PnL profit factor; zero without data, finite cap without losses."""
+    return compute_profit_factor([_extract_trade_profit(t) for t in (closed_trades or [])])
 
 
 def canonical_profit_factor_with_meta(closed_trades: list[dict] = None) -> dict:
@@ -166,16 +95,11 @@ def canonical_profit_factor_with_meta(closed_trades: list[dict] = None) -> dict:
     losses = outcomes.count("LOSS")
     flats = outcomes.count("FLAT")
 
-    gross_pnl = sum(p for p in profits if p > EPS)
-    loss_sum = abs(sum(p for p in profits if p < -EPS))
+    gross_pnl = sum(p for p in profits if p > 0)
+    loss_sum = abs(sum(p for p in profits if p < 0))
     net_pnl = sum(profits)
 
-    if loss_sum > 0:
-        pf = gross_pnl / loss_sum
-    elif gross_pnl > 0:
-        pf = float("inf")
-    else:
-        pf = 1.0
+    pf = compute_profit_factor(profits)
 
     # V10.13u+5: Add parser diagnostics if parsing fails on large sets
     if len(closed_trades) >= 100 and wins == 0 and losses == 0:
@@ -200,37 +124,19 @@ def canonical_profit_factor_with_meta(closed_trades: list[dict] = None) -> dict:
 
 
 def canonical_win_rate(closed_trades: list[dict] = None) -> float:
-    """
-    Canonical win rate: won / (won + lost).
-
-    V10.27 PRAGMATIC: Counts profitable TIMEOUT exits as wins.
-    In consolidation periods, TIMEOUT with profit >= 0 is optimal behavior.
-
-    Uses canonical state (canonical_state.py) if available for authoritative counts.
-
-    Args:
-        closed_trades: List of trade dicts. If None, uses canonical_state.
-
-    Returns:
-        float: WR ratio (0.0 to 1.0). 0.5 if no data.
-    """
-    if closed_trades is None:
-        try:
-            from src.services.canonical_state import get_canonical_state
-            state = get_canonical_state()
-            trades_won = state.get("trades_won", 0)
-            trades_lost = state.get("trades_lost", 0)
-        except Exception:
-            return 0.5
-    else:
-        # V10.27: Count profitable exits (including TIMEOUT with profit >= 0) as wins
-        trades_won = sum(1 for t in closed_trades if t.get("net_pnl", 0) >= 0.0001)
-        trades_lost = sum(1 for t in closed_trades if t.get("net_pnl", 0) < 0.0001)
-
-    total = trades_won + trades_lost
-    if total == 0:
-        return 0.5
-    return trades_won / total
+    """WIN / all closed trades, including FLAT; zero when no data exists."""
+    if closed_trades is not None:
+        return compute_win_rate([
+            _classify_outcome(t, _extract_trade_profit(t)) for t in closed_trades
+        ])
+    try:
+        from src.services.canonical_state import get_canonical_state
+        state = get_canonical_state()
+        won = state.get("trades_won", 0)
+        total = won + state.get("trades_lost", 0) + state.get("trades_flat", 0)
+        return won / total if total else 0.0
+    except Exception:
+        return 0.0
 
 
 def canonical_expectancy(closed_trades: list[dict] = None) -> float:
@@ -251,7 +157,7 @@ def canonical_expectancy(closed_trades: list[dict] = None) -> float:
         except Exception:
             return 0.0
     else:
-        total_pnl = sum(t.get("net_pnl", 0.0) for t in closed_trades)
+        total_pnl = sum(_extract_trade_profit(t) for t in closed_trades)
         num_trades = len(closed_trades)
 
     if num_trades == 0:

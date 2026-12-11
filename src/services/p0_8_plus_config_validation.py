@@ -64,6 +64,14 @@ def assert_p0_8_plus_config_valid() -> None:
     once; duplicating it here would be two competing sources of truth
     for the same real-order prohibition.
     """
+    from src.services.paper_source_learning import validate_config
+    try:
+        validate_config()
+        from src.services.paper_neural_context import validate_config as validate_neural_config
+        validate_neural_config()
+    except ValueError as exc:
+        raise P0_8_PlusConfigError(str(exc)) from exc
+
     # PAPER_FEE_PCT / PAPER_SLIPPAGE_PCT: document's own explicit example
     # ("negative fee value -> startup error"). A negative fee/slippage
     # would mean the cost model REWARDS a strategy for trading, silently

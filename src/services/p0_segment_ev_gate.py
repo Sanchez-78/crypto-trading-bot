@@ -15,6 +15,13 @@ Key split:
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
 import math
+from src.services.strategy_safety import is_research_source
+
+from src.core.trade_metrics_contract import (
+    classify_trade_outcome,
+    compute_profit_factor,
+    extract_trade_profit,
+)
 
 
 @dataclass(frozen=True)
@@ -44,15 +51,16 @@ class SegmentStats:
     """Realized statistics for a segment (from closed trade history)."""
     key: SegmentKey
     n: int                      # Total trades in segment
-    wins: int                   # Trades with pnl_usd > 0
-    losses: int                 # Trades with pnl_usd <= 0
+    wins: int                   # Canonical WIN outcomes
+    losses: int                 # Canonical LOSS outcomes
     gross_win_usd: float       # Sum of all winning trades
     gross_loss_usd: float      # Absolute sum of all losing trades
     net_pnl_usd: float         # Total profit/loss
     avg_pnl_usd: float         # Average per trade
-    profit_factor: float       # gross_win / gross_loss (0 if no losses)
+    profit_factor: float       # Shared finite PF convention (999 if only gains)
     timeout_count: int         # Trades that exited on TIMEOUT
     timeout_rate: float        # timeout_count / n
+    flats: int = 0              # Canonical FLAT outcomes remain in WR denominator
 
     def win_rate(self) -> float:
         """Win rate as percentage (0-100)."""
@@ -135,6 +143,8 @@ class P0SegmentEVGate:
         # Filter trades matching segment key
         segment_trades = []
         for trade in closed_trades:
+            if not isinstance(trade, dict):
+                raise ValueError("Segment history rows must be dictionaries")
             if (trade.get("symbol") == key.symbol and
                 trade.get("side") == key.side and
                 trade.get("regime") == key.regime and
@@ -149,27 +159,36 @@ class P0SegmentEVGate:
         # Compute stats
         wins = 0
         losses = 0
-        gross_win = 0.0
-        gross_loss = 0.0
-        net_pnl = 0.0
+        flats = 0
+        pnl_values = []
         timeout_count = 0
 
         for trade in segment_trades:
-            pnl = trade.get("pnl_usd", 0.0)
-            net_pnl += pnl
-
-            if pnl > 0:
+            # Missing money is unknown evidence, never a fabricated flat trade.
+            if not any(trade.get(field) is not None for field in ("net_pnl_usd", "pnl_usd", "unit_pnl")):
+                raise ValueError("Segment history requires explicit USD P/L")
+            pnl = extract_trade_profit(trade)
+            for field in ("net_pnl_pct", "pnl_pct"):
+                if trade.get(field) is not None and not math.isfinite(float(trade[field])):
+                    raise ValueError("Non-finite segment percentage P/L")
+            pnl_values.append(pnl)
+            outcome = classify_trade_outcome(trade, pnl)
+            if outcome == "WIN":
                 wins += 1
-                gross_win += pnl
-            else:
+            elif outcome == "LOSS":
                 losses += 1
-                gross_loss += abs(pnl)
+            else:
+                flats += 1
 
-            if trade.get("exit_reason") == "TIMEOUT":
+            if str(trade.get("exit_reason", "")).upper() == "TIMEOUT":
                 timeout_count += 1
 
+        # Financial PF includes positive/negative FLAT amounts too.
+        gross_win = math.fsum(value for value in pnl_values if value > 0)
+        gross_loss = -math.fsum(value for value in pnl_values if value < 0)
+        net_pnl = math.fsum(pnl_values)
         avg_pnl = net_pnl / n if n > 0 else 0.0
-        pf = gross_win / max(gross_loss, 1e-9)  # Avoid division by zero
+        pf = compute_profit_factor(pnl_values)
         timeout_rate = timeout_count / n if n > 0 else 0.0
 
         return SegmentStats(
@@ -184,6 +203,7 @@ class P0SegmentEVGate:
             profit_factor=pf,
             timeout_count=timeout_count,
             timeout_rate=timeout_rate,
+            flats=flats,
         )
 
     @staticmethod
@@ -232,6 +252,24 @@ class P0SegmentEVGate:
         Returns:
             SegmentGateDecision with strict_ev_allowed=True only if ALL pass
         """
+        if is_research_source(stats.key.source):
+            return SegmentGateDecision(False, "research_shadow_only", False, stats=stats)
+        # NaN compares false to every normal threshold; validate before gates.
+        try:
+            counts = (stats.n, stats.wins, stats.losses, stats.flats, stats.timeout_count)
+            valid = all(isinstance(value, int) and not isinstance(value, bool) and value >= 0 for value in counts)
+            valid = valid and stats.wins + stats.losses + stats.flats == stats.n and stats.timeout_count <= stats.n
+            valid = valid and all(math.isfinite(value) for value in (
+                stats.gross_win_usd, stats.gross_loss_usd, stats.net_pnl_usd,
+                stats.avg_pnl_usd, stats.profit_factor, stats.timeout_rate,
+            ))
+            valid = valid and stats.gross_win_usd >= 0 and stats.gross_loss_usd >= 0
+            valid = valid and stats.profit_factor >= 0 and 0 <= stats.timeout_rate <= 1
+        except (TypeError, ValueError, OverflowError):
+            valid = False
+        if not valid:
+            return SegmentGateDecision(False, "invalid_history", False)
+
         # Check minimum sample size
         if stats.n < P0SegmentEVGate.MIN_SAMPLE_SIZE:
             return SegmentGateDecision(
@@ -305,6 +343,8 @@ class P0SegmentEVGate:
         Returns:
             SegmentGateDecision with full reasoning
         """
+        if is_research_source(source):
+            return SegmentGateDecision(False, "research_shadow_only", False)
         # Step 1: Check quarantine
         is_quar, quar_reason = P0SegmentEVGate.is_quarantined_for_strict_ev(symbol, regime)
         if is_quar:
@@ -318,7 +358,10 @@ class P0SegmentEVGate:
         key = P0SegmentEVGate.build_segment_key(symbol, side, regime, source, tp_sl_profile)
 
         # Step 3: Compute segment stats
-        stats = P0SegmentEVGate.compute_segment_stats(closed_trades, key)
+        try:
+            stats = P0SegmentEVGate.compute_segment_stats(closed_trades, key)
+        except (TypeError, ValueError, OverflowError):
+            return SegmentGateDecision(False, "invalid_history", False)
         if stats is None:
             return SegmentGateDecision(
                 strict_ev_allowed=False,

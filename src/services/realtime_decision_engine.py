@@ -620,11 +620,14 @@ def _trace_econ_bad_entry_return(
     signal: dict = None,
     ctx: dict = None,
     override: dict = None,
+    emit_detail: bool = True,
 ) -> None:
     """V10.13u+19c/19e: Trace actual production return path for ECON BAD entry rejection.
 
     Observability only. Never raises. No Firebase writes. Captures full decision context.
     V10.13u+19e: Accepts override dict to derive checked/allowed/reason from resolver.
+    2026-11-23: emit_detail=False skips only the [ECON_BAD_ENTRY_RETURN_TRACE] line; the resolver
+    call and the [ECON_BAD_READY_BUT_REJECTED] invariant still run.
     """
     try:
         # Derive values from signal/ctx if not provided
@@ -684,56 +687,36 @@ def _trace_econ_bad_entry_return(
         snapshot_ready = snap.get("probe_ready")
         snapshot_block_reason = snap.get("probe_block_reason")
 
-        log.warning(
-            "[ECON_BAD_ENTRY_RETURN_TRACE] "
-            "symbol=%s ev=%.4f score=%.3f p=%.3f coh=%.3f af=%.3f "
-            "pf=%s econ_status=%s entry_reason=%s "
-            "snapshot_probe_ready=%s snapshot_probe_block=%s "
-            "actual_recovery_checked=%s actual_recovery_allowed=%s "
-            "actual_recovery_reason=%s open_positions=%s idle_s=%.0f forced=%s "
-            "final_decision=%s",
-            symbol or "UNKNOWN",
-            float(ev or 0.0),
-            float(score or 0.0),
-            float(p or 0.0),
-            float(coh or 0.0),
-            float(af or 0.0),
-            pf,
-            econ_status,
-            entry_reason or "unknown",
-            snapshot_ready,
-            snapshot_block_reason,
-            actual_recovery_checked,
-            actual_recovery_allowed,
-            actual_recovery_reason,
-            open_positions,
-            float(idle_s or 0.0),
-            forced,
-            final_decision or "UNKNOWN",
-        )
+        if emit_detail:
+            log.warning(
+                "[ECON_BAD_ENTRY_RETURN_TRACE] "
+                "symbol=%s ev=%.4f score=%.3f p=%.3f coh=%.3f af=%.3f "
+                "pf=%s econ_status=%s entry_reason=%s "
+                "snapshot_probe_ready=%s snapshot_probe_block=%s "
+                "actual_recovery_checked=%s actual_recovery_allowed=%s "
+                "actual_recovery_reason=%s open_positions=%s idle_s=%.0f forced=%s "
+                "final_decision=%s",
+                symbol or "UNKNOWN",
+                float(ev or 0.0),
+                float(score or 0.0),
+                float(p or 0.0),
+                float(coh or 0.0),
+                float(af or 0.0),
+                pf,
+                econ_status,
+                entry_reason or "unknown",
+                snapshot_ready,
+                snapshot_block_reason,
+                actual_recovery_checked,
+                actual_recovery_allowed,
+                actual_recovery_reason,
+                open_positions,
+                float(idle_s or 0.0),
+                forced,
+                final_decision or "UNKNOWN",
+            )
 
         # V10.13u+20 P1.1b: Try paper exploration for ECON_BAD reject
-        try:
-            from src.services.paper_exploration import maybe_open_paper_exploration_from_reject
-
-            if str(final_decision).startswith("REJECT"):
-                maybe_open_paper_exploration_from_reject(
-                    signal=signal or {
-                        "symbol": symbol,
-                        "ev": ev,
-                        "score": score,
-                        "p": p,
-                        "coh": coh,
-                        "af": af,
-                        "regime": signal.get("regime", "NEUTRAL") if signal else "NEUTRAL",
-                    },
-                    ctx=ctx or {},
-                    original_decision=final_decision or "REJECT_ECON_BAD_ENTRY",
-                    reject_reason=entry_reason or "econ_bad",
-                    current_price=signal.get("price") if signal else None,
-                )
-        except Exception:
-            pass  # Graceful degrade if exploration unavailable
 
         # Ready-but-rejected invariant: actual recovery was checked, allowed, but final reject still happened
         # V10.13u+19d/19e: Use actual_recovery_allowed from override, not snapshot_probe_ready (snapshot may be stale)
@@ -764,6 +747,154 @@ def _trace_econ_bad_entry_return(
             log.warning("[ECON_BAD_ENTRY_RETURN_TRACE_ERROR] err=%s", str(exc)[:160])
         except Exception:
             pass
+
+
+# ── 2026-11-23: rate-limit the per-reject DETAIL output of REJECT_ECON_BAD_ENTRY (observability only)
+# The reject branch printed a line and a [ECON_BAD_ENTRY_RETURN_TRACE] warning for every rejected
+# signal (~48k journal lines / ~16 min reported), leaving ~15 min of journal history. This only
+# decides whether one reject's detail lines are written; decisions, track_blocked(), near-miss,
+# diagnostics and the [ECON_BAD_READY_BUT_REJECTED] invariant are untouched. Off by default: unless
+# RDE_ECON_BAD_REJECT_LOG_LIMIT_ENABLED is true/1/yes/on, every detail is written exactly as before.
+# When on, per window: the first reject of each category is written in full, the rest are counted,
+# and the first reject after the window writes one summary line. Categories are the leading [a-z_]
+# token of the reason, capped at 16 (overflow -> "other"). Kept in this module so a deploy stays
+# one file.
+#
+# Loss contract (review 2026-11-23 R1/R2): a write cannot be confirmed from Python (StreamHandler
+# swallows stream errors; journald may rate-limit), so nothing waits for an acknowledgement. Each
+# summary carries a sequence number and CUMULATIVE totals since process start next to the window
+# counts. A lost summary line is visible as a gap in seq, and its counts are contained in the
+# totals of the next line that arrives. A process restart starts again at seq=1.
+import os as _ecl_os
+import re as _ecl_re
+import threading as _ecl_threading
+
+ECON_BAD_REJECT_LOG_LIMIT_FLAG = "RDE_ECON_BAD_REJECT_LOG_LIMIT_ENABLED"
+_ECL_CATEGORY_RE = _ecl_re.compile(r"[a-z_]{1,40}")
+
+
+def _econ_bad_reject_log_limit_enabled(env=None) -> bool:
+    raw = (_ecl_os.environ if env is None else env).get(ECON_BAD_REJECT_LOG_LIMIT_FLAG, "")
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _econ_bad_reject_category(reason) -> str:
+    match = _ECL_CATEGORY_RE.match(str(reason or "").strip().lower())
+    return match.group(0) if match else "unknown"
+
+
+def _ecl_add(target: dict, cat: str, rejects: int, suppressed: int, cap: int) -> None:
+    if cat not in target and len(target) >= cap:
+        cat = "other"
+    entry = target.setdefault(cat, [0, 0])
+    entry[0] += rejects
+    entry[1] += suppressed
+
+
+class EconBadRejectLogLimiter:
+    def __init__(self, window_s: float = 60.0, max_categories: int = 16, clock=_time.monotonic):
+        self._window_s = float(window_s)
+        self._max = int(max_categories)
+        self._clock = clock
+        self._lock = _ecl_threading.Lock()
+        self._started = None
+        self._window_start = None
+        self._counts = {}  # current window: category -> [rejects, suppressed]
+        self._totals = {}  # since process start, same category cap
+        self._seq = 0
+
+    def observe(self, reason):
+        """Record one reject; returns (emit_detail, summary_line_or_None)."""
+        cat = _econ_bad_reject_category(reason)
+        with self._lock:
+            now = self._clock()
+            summary = None
+            if self._window_start is None:
+                self._started = self._window_start = now
+            elif now - self._window_start >= self._window_s:
+                for k, (r, s) in self._counts.items():
+                    _ecl_add(self._totals, k, r, s, self._max)
+                self._seq += 1
+                w_rej = sum(v[0] for v in self._counts.values())
+                w_sup = sum(v[1] for v in self._counts.values())
+                t_rej = sum(v[0] for v in self._totals.values())
+                t_sup = sum(v[1] for v in self._totals.values())
+                by_cat = ",".join(f"{k}={v[0]}/{v[1]}" for k, v in sorted(self._totals.items()))
+                summary = (f"[ECON_BAD_REJECT_LOG_SUMMARY] seq={self._seq} "
+                           f"window_s={now - self._window_start:.0f} window_rejects={w_rej} "
+                           f"window_suppressed={w_sup} total_rejects={t_rej} total_suppressed={t_sup} "
+                           f"since_s={now - self._started:.0f} "
+                           f"by_category_total(rejects/suppressed)={by_cat}")
+                self._counts = {}
+                self._window_start = now
+            if cat not in self._counts and len(self._counts) >= self._max:
+                cat = "other"
+            entry = self._counts.setdefault(cat, [0, 0])
+            entry[0] += 1
+            emit = entry[0] == 1
+            if not emit:
+                entry[1] += 1
+            return emit, summary
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {k: tuple(v) for k, v in self._counts.items()}
+
+    def totals_snapshot(self) -> dict:
+        with self._lock:
+            return {k: tuple(v) for k, v in self._totals.items()}
+
+
+_ECON_BAD_REJECT_LOG_LIMITER = EconBadRejectLogLimiter()
+
+
+def _econ_bad_should_emit_reject_detail(reason, env=None, limiter=None) -> bool:
+    """True = write this reject's detail lines. Never raises; on an internal error it returns True
+    (old behaviour: more output rather than lost diagnostics). A failed summary write loses no
+    counts: the next summary's cumulative totals contain them (see the loss contract above)."""
+    try:
+        if not _econ_bad_reject_log_limit_enabled(env):
+            return True
+        emit, summary = (limiter or _ECON_BAD_REJECT_LOG_LIMITER).observe(reason)
+        if summary:
+            try:
+                log.warning(summary)
+            except Exception:
+                pass
+        return emit
+    except Exception:
+        return True
+
+
+def _econ_bad_reject_outputs(*, signal, ctx, sym, regime, ev, score, win_prob, coherence,
+                             auditor_factor, reason, override) -> None:
+    """Side effects of a REJECT_ECON_BAD_ENTRY, in the original order (moved out of evaluate_signal).
+
+    Everything here runs on every reject; only the trace line and the print are subject to
+    _econ_bad_should_emit_reject_detail().
+    """
+    # V10.13u+18: Track near-miss for diagnostics
+    _update_econ_bad_near_miss(
+        symbol=sym, regime=regime, ev=ev, score=score, win_prob=win_prob,
+        coherence=coherence, auditor_factor=auditor_factor, block_reason=reason
+    )
+    emit_detail = _econ_bad_should_emit_reject_detail(reason)
+    # V10.13u+19e: Trace actual return path using normalized override dict
+    _trace_econ_bad_entry_return(
+        signal=signal,
+        ctx=ctx,
+        entry_reason=reason,
+        override=override,
+        final_decision="REJECT_ECON_BAD_ENTRY",
+        emit_detail=emit_detail,
+    )
+    track_blocked(reason="ECON_BAD_ENTRY")
+    if emit_detail:
+        print(f"    decision=REJECT_ECON_BAD_ENTRY  {reason}")
+    # V10.13u+18b: Flush diagnostics before early return
+    _maybe_flush_econ_bad_diagnostics()
+    # V10.13u+18g: Emit from rejection path as production-safe fallback
+    _maybe_emit_econ_bad_diag_from_reject(source="rde_reject")
 
 
 def _get_cached_history():
@@ -2863,215 +2994,8 @@ def economic_gate(symbol: str, regime: str) -> tuple[bool, str, float]:
         return True, "", 1.00
 
 
-def _route_training_sample_through_p0_rde(signal, route_reason, score_before_adj, score_adj, closed_trades=None):
-    """P0.4: Route RDE training sampler through P0 gate BEFORE maybe_open_training_sample().
-
-    All RDE paths that call maybe_open_training_sample() must route through P0 first.
-    This ensures paper_training_sampler paths don't bypass P0 metadata requirements.
-
-    Args:
-        signal: RDE signal dict
-        route_reason: Why this signal is being routed (e.g., "REJECT_NEGATIVE_EV")
-        score_before_adj: Signal score before adjustments
-        score_adj: Signal score after adjustments
-        closed_trades: Optional closed trade history (loaded if not provided)
-
-    Returns:
-        Updated signal dict with P0 metadata, or None if blocked
-    """
-    try:
-        from src.services.p0_segment_ev_gate import P0SegmentEVGate
-
-        symbol = signal.get("symbol", "UNKNOWN")
-        side = signal.get("action", signal.get("side", "BUY"))
-        regime = signal.get("regime", "NEUTRAL")
-        source = "rde_training_sampler"
-        tp_sl_profile = "unknown"  # RDE doesn't have this
-
-        # Load closed trades if not provided
-        if closed_trades is None:
-            try:
-                closed_trades = _get_cached_history() or []
-            except:
-                closed_trades = []
-
-        # Call P0 gate
-        decision = P0SegmentEVGate.decide_segment_gate(
-            symbol=symbol,
-            side=side,
-            regime=regime,
-            source=source,
-            tp_sl_profile=tp_sl_profile,
-            closed_trades=closed_trades,
-        )
-
-        # P1.1AS FIX (2026-08-19, forensic pass): this call site used to hardcode
-        # `symbol in {"ETHUSDT"}` here -- a local, single-symbol allowlist that
-        # silently ignored the shared, already-used-elsewhere (signal_router.py)
-        # is_eligible_for_evidence_collection() method. That method itself checks
-        # ONLY regime, not symbol -- its own symbol gate was deliberately removed
-        # in commit bfce62f ("HOTFIX: Remove P0 symbol gate - allow ALL symbols"),
-        # so switching to it widens this route from ETHUSDT-only to effectively
-        # ALL symbols (regime-gated only), not just the 9 named in
-        # EVIDENCE_COLLECTION_SYMBOLS (that constant is unused dead config here --
-        # see the class docstring history). Strict-EV quarantine
-        # (QUARANTINED_SYMBOLS/QUARANTINED_REGIMES, a separate, independent gate)
-        # is completely unaffected: BTCUSDT/SOLUSDT/BEAR_TREND remain quarantined
-        # for strict EV even though they are now admitted to evidence collection --
-        # this is the same intentional split the shared method already applied
-        # everywhere else it's called. Root cause of a total admission deadlock
-        # observed live: ETHUSDT was the ONLY symbol this route would ever admit
-        # into evidence collection; once starvation-discovery's own "already
-        # confirmed bad segment" protection (2026-08-14 fix) correctly
-        # stopped admitting into ETHUSDT's two exhausted segments
-        # (ETHUSDT:BEAR_TREND:SELL, ETHUSDT:BULL_TREND:BUY, both segment_n=21,
-        # segment_weight=0.25), there was no other symbol left anywhere in the
-        # system this route would ever admit -- zero paper entries succeeded for
-        # ~17.5h despite thousands of signal evaluations per minute. Fixed by
-        # using the shared, already-tested method instead of a local duplicate
-        # that had drifted out of sync with it.
-        can_admit_evidence, evidence_reason = P0SegmentEVGate.is_eligible_for_evidence_collection(
-            symbol, regime
-        )
-
-        log.info(
-            "[P0_RDE_TRAINING_ROUTE] symbol=%s side=%s regime=%s route_reason=%s "
-            "strict_ev_allowed=%s reason=%s evidence_allowed_check=%s",
-            symbol, side, regime, route_reason,
-            decision.strict_ev_allowed, decision.reason,
-            can_admit_evidence,
-        )
-
-        if not can_admit_evidence:
-            # Not in evidence scope -> block
-            log.info(
-                "[P0_RDE_TRAINING_ROUTE_BLOCKED] symbol=%s regime=%s "
-                "reason=%s",
-                symbol, regime, evidence_reason,
-            )
-            return None
-
-        # Admitted to evidence collection -> set metadata and return
-        signal["strict_ev"] = False
-        signal["readiness_eligible"] = False
-        signal["learning_source"] = "paper_evidence_collection"
-        signal["paper_source"] = "paper_evidence_collection"
-        signal["p0_gate_reason"] = decision.reason
-        signal["segment_key"] = f"{symbol}_{side}_{regime}_{source}_{tp_sl_profile}"
-
-        log.info(
-            "[P0_RDE_TRAINING_ROUTE_ADMIT] symbol=%s side=%s regime=%s "
-            "learning_source=paper_evidence_collection strict_ev=false readiness_eligible=false",
-            symbol, side, regime,
-        )
-
-        return signal
-
-    except Exception as e:
-        log.error(f"[P0_RDE_TRAINING_ROUTE_ERROR] Failed to route through P0: {e}")
-        # Fail-closed: if P0 unavailable, don't open sampler
-        return None
 
 
-def _try_discovery_admission(
-    signal, route_reason, reject_reason, score_before_adj, score_adj
-):
-    """Route a rejected candidate through the P0-gated 'starvation
-    discovery' exploration mechanism (bounded, learning-only paper
-    admission) -- shared by every rejection path that should still get a
-    chance at it.
-
-    2026-08-17 (_workspace/28_hard_score_reject_bypasses_discovery_
-    entirely.md, then _workspace/30_...): extracted out of the
-    REJECT_NEGATIVE_EV branch, where this exact logic was previously
-    inlined and reachable ONLY from there. The SKIP_SCORE_HARD branch
-    above has its own unconditional `return None` and never reached this
-    code at all -- confirmed live: a persistently negative EV/score (no
-    amount of adaptive threshold relaxation can rescue a negative score
-    against a positive floor) silently stalled ALL trading for 66+ hours
-    with the service reporting perfectly healthy the whole time, because
-    nothing downstream of SKIP_SCORE_HARD ever got a chance to admit even
-    a bounded exploration trade. Extracting into a shared function (rather
-    than duplicating the block) means both callers can never drift out of
-    sync with each other.
-
-    Never raises -- every internal step already independently
-    exception-guarded, matching the original inline block's behavior.
-    """
-    try:
-        from src.services.paper_exploration import maybe_open_paper_exploration_from_reject
-
-        maybe_open_paper_exploration_from_reject(
-            signal=signal,
-            ctx={},
-            original_decision=route_reason,
-            reject_reason=reject_reason,
-            current_price=signal.get("price") if signal else None,
-        )
-    except Exception:
-        pass  # Graceful degrade if exploration unavailable
-
-    # P0.4: Route RDE training sampler through P0 gate BEFORE maybe_open_training_sample()
-    routed_signal = _route_training_sample_through_p0_rde(
-        signal=signal,
-        route_reason=route_reason,
-        score_before_adj=score_before_adj,
-        score_adj=score_adj,
-    )
-
-    if routed_signal is None:
-        return
-
-    # P0 approved: proceed to sampler with routed metadata
-    try:
-        from src.services.paper_training_sampler import maybe_open_training_sample
-        from src.services.paper_trade_executor import open_paper_position
-
-        sampler_result = maybe_open_training_sample(
-            signal=routed_signal,
-            ctx={},
-            reason=route_reason,
-            current_price=routed_signal.get("price") if routed_signal else None,
-        )
-
-        if sampler_result.get("allowed"):
-            # Open paper training position with P0-routed metadata
-            extra = {
-                "paper_source": routed_signal.get("paper_source", "paper_evidence_collection"),
-                "training_bucket": sampler_result.get("bucket"),
-                "explore_bucket": sampler_result.get("bucket"),
-                "original_decision": route_reason,
-                "reject_reason": reject_reason,
-                "side_inferred": sampler_result.get("side_inferred", False),
-                "cost_edge_ok": sampler_result.get("cost_edge_ok", False),
-                "expected_move_pct": sampler_result.get("expected_move_pct", 0.0),
-                "expected_move_src": sampler_result.get("expected_move_src", ""),
-                "required_move_pct": sampler_result.get("required_move_pct", 0.0),
-                "size_mult": sampler_result.get("size_mult", 1.0),
-                "max_hold_s": sampler_result.get("max_hold_s", 300),
-                "tags": sampler_result.get("tags", []),
-                "score_raw": round(score_before_adj, 6),
-                "score_final": round(score_adj, 6),
-                "decision_score": round(score_adj, 6),
-                "recovery_admission": sampler_result.get("recovery_admission", False),
-                "learning_source": routed_signal.get("learning_source", "paper_evidence_collection"),
-                "admission_reason": sampler_result.get("admission_reason"),
-                "historical_health": sampler_result.get("historical_health"),
-                "cost_edge_bypassed": sampler_result.get("cost_edge_bypassed", False),
-                "cost_edge_bypass_reason": sampler_result.get("cost_edge_bypass_reason", "none"),
-                "segment_key": routed_signal.get("segment_key"),
-                "p0_gate_reason": routed_signal.get("p0_gate_reason"),
-            }
-
-            open_paper_position(
-                signal=routed_signal,
-                price=routed_signal.get("price", 0),
-                ts=_time.time(),
-                reason="PAPER_TRAINING",
-                extra=extra,
-            )
-    except Exception:
-        pass  # Graceful degrade if training sampler unavailable
 
 
 def evaluate_signal(signal):
@@ -3713,27 +3637,7 @@ def evaluate_signal(signal):
             _timing_str = f" timing×{_timing_mult:.2f}" if _timing_mult < 1.0 else ""
             print(f"    decision=SKIP_SCORE_HARD  ev={_ev_adj:.3f}{_timing_str}  score={_score_adj:.3f}<{_score_hard_floor:.3f}")
 
-            # 2026-08-17 fix (_workspace/28_hard_score_reject_bypasses_
-            # discovery_entirely.md, _workspace/30_...): this branch used to
-            # `return None` unconditionally here, which meant the discovery
-            # fallback below (shared with REJECT_NEGATIVE_EV, see
-            # _try_discovery_admission) never ran for a score-based hard
-            # reject -- confirmed live: a persistently negative EV/score
-            # (no threshold relaxation, however lenient, can admit a
-            # negative score against a positive floor) silently stalled
-            # ALL trading for 66+ hours, service reporting healthy the
-            # whole time. Deliberately a MUCH more conservative bar than
-            # the 900s "critical idle" used elsewhere in this same
-            # function/hardblock_adapter -- this is a last-resort escape
-            # hatch for a more central gate, not a routine relaxation.
-            _hard_reject_idle_s = (
-                max(0.0, _time.time() - _last_trade_ts[0]) if _last_trade_ts[0] > 0 else 0.0
-            )
-            if _hard_reject_idle_s >= 1800.0:
-                _try_discovery_admission(
-                    signal, "SKIP_SCORE_HARD", "score_hard_floor",
-                    _score_before_adj, _score_adj,
-                )
+            # A hard rejection is terminal; the observer still receives the signal.
             return None
 
         # Check fallback unblock path (only if not already soft-penalized)
@@ -3937,15 +3841,6 @@ def evaluate_signal(signal):
             # V10.13u+18g: Emit from rejection path as production-safe fallback
             _maybe_emit_econ_bad_diag_from_reject(source="rde_reject")
 
-        # V10.13u+20 P1.1b / 2026-08-17 refactor: try the shared discovery
-        # fallback (paper exploration + P0-routed sampler admission) for
-        # this negative-EV reject. See _try_discovery_admission's docstring
-        # for why this is now a shared helper instead of inlined here.
-        _try_discovery_admission(
-            signal, "REJECT_NEGATIVE_EV", "negative_ev",
-            _score_before_adj, _score_adj,
-        )
-
         return None
 
     # ════════════════════════════════════════════════════════════════════════════════
@@ -4073,87 +3968,14 @@ def evaluate_signal(signal):
             print(f"    [ECON_BAD_RECOVERY_PROBE] {sym} ev={ev:.4f} size×{override['size_mult']:.2f}")
             # Continue to TAKE with probe metadata attached
         else:
-            # Recovery/deadlock override not allowed — reject with trace
-            # V10.13u+18: Track near-miss for diagnostics
-            _update_econ_bad_near_miss(
-                symbol=sym, regime=regime, ev=ev, score=_score_adj, win_prob=win_prob,
-                coherence=_coh, auditor_factor=auditor_factor, block_reason=_econ_bad_reason
+            # Recovery/deadlock override not allowed — reject with trace.
+            # 2026-11-23: the side effects moved verbatim (same order) into _econ_bad_reject_outputs()
+            # so they can be tested; only its detail lines may be rate-limited (flag, default off).
+            _econ_bad_reject_outputs(
+                signal=signal, ctx=_probe_ctx, sym=sym, regime=regime, ev=ev, score=_score_adj,
+                win_prob=win_prob, coherence=_coh, auditor_factor=auditor_factor,
+                reason=_econ_bad_reason, override=override,
             )
-            # V10.13u+19e: Trace actual return path using normalized override dict
-            _trace_econ_bad_entry_return(
-                signal=signal,
-                ctx=_probe_ctx,
-                entry_reason=_econ_bad_reason,
-                override=override,
-                final_decision="REJECT_ECON_BAD_ENTRY",
-            )
-            track_blocked(reason="ECON_BAD_ENTRY")
-            print(f"    decision=REJECT_ECON_BAD_ENTRY  {_econ_bad_reason}")
-            # V10.13u+18b: Flush diagnostics before early return
-            _maybe_flush_econ_bad_diagnostics()
-            # V10.13u+18g: Emit from rejection path as production-safe fallback
-            _maybe_emit_econ_bad_diag_from_reject(source="rde_reject")
-
-            # P0.4: Route RDE training sampler through P0 gate BEFORE maybe_open_training_sample()
-            routed_signal = _route_training_sample_through_p0_rde(
-                signal=signal,
-                route_reason="REJECT_ECON_BAD_ENTRY",
-                score_before_adj=_score_before_adj,
-                score_adj=_score_adj,
-            )
-
-            if routed_signal is not None:
-                # P0 approved: proceed to sampler with routed metadata
-                try:
-                    from src.services.paper_training_sampler import maybe_open_training_sample
-                    from src.services.paper_trade_executor import open_paper_position
-
-                    sampler_result = maybe_open_training_sample(
-                        signal=routed_signal,
-                        ctx=_probe_ctx,
-                        reason="REJECT_ECON_BAD_ENTRY",
-                        current_price=routed_signal.get("price") if routed_signal else None,
-                    )
-
-                    if sampler_result.get("allowed"):
-                        # Open paper training position with P0-routed metadata
-                        extra = {
-                            "paper_source": routed_signal.get("paper_source", "paper_evidence_collection"),
-                            "training_bucket": sampler_result.get("bucket"),
-                            "explore_bucket": sampler_result.get("bucket"),
-                            "original_decision": "REJECT_ECON_BAD_ENTRY",
-                            "reject_reason": _econ_bad_reason,
-                            "side_inferred": sampler_result.get("side_inferred", False),
-                            "cost_edge_ok": sampler_result.get("cost_edge_ok", False),
-                            "expected_move_pct": sampler_result.get("expected_move_pct", 0.0),
-                            "expected_move_src": sampler_result.get("expected_move_src", ""),
-                            "required_move_pct": sampler_result.get("required_move_pct", 0.0),
-                            "size_mult": sampler_result.get("size_mult", 1.0),
-                            "max_hold_s": sampler_result.get("max_hold_s", 300),
-                            "tags": sampler_result.get("tags", []),
-                            "score_raw": round(_score_before_adj, 6),
-                            "score_final": round(_score_adj, 6),
-                            "decision_score": round(_score_adj, 6),
-                            "recovery_admission": sampler_result.get("recovery_admission", False),
-                            "learning_source": routed_signal.get("learning_source", "paper_evidence_collection"),  # P0.4: from routed signal
-                            "admission_reason": sampler_result.get("admission_reason"),
-                            "historical_health": sampler_result.get("historical_health"),
-                            "cost_edge_bypassed": sampler_result.get("cost_edge_bypassed", False),
-                            "cost_edge_bypass_reason": sampler_result.get("cost_edge_bypass_reason", "none"),
-                            "segment_key": routed_signal.get("segment_key"),  # P0.4: segment tracking
-                            "p0_gate_reason": routed_signal.get("p0_gate_reason"),  # P0.4: audit trail
-                        }
-
-                        open_paper_position(
-                            signal=routed_signal,
-                            price=routed_signal.get("price", 0),
-                            ts=_time.time(),
-                            reason="PAPER_TRAINING",
-                            extra=extra,
-                        )
-                except Exception:
-                    pass  # Graceful degrade if training sampler unavailable
-
             return None
 
     # V10.13u+16: Forced exploration gate during ECON BAD
@@ -4176,65 +3998,6 @@ def evaluate_signal(signal):
         # V10.13u+18g: Emit from rejection path as production-safe fallback
         _maybe_emit_econ_bad_diag_from_reject(source="rde_reject")
 
-        # P0.4: Route RDE training sampler through P0 gate BEFORE maybe_open_training_sample()
-        routed_signal = _route_training_sample_through_p0_rde(
-            signal=signal,
-            route_reason="REJECT_ECON_BAD_FORCED",
-            score_before_adj=_score_before_adj,
-            score_adj=_score_adj,
-        )
-
-        if routed_signal is not None:
-            # P0 approved: proceed to sampler with routed metadata
-            try:
-                from src.services.paper_training_sampler import maybe_open_training_sample
-                from src.services.paper_trade_executor import open_paper_position
-
-                sampler_result = maybe_open_training_sample(
-                    signal=routed_signal,
-                    ctx={},
-                    reason="REJECT_ECON_BAD_FORCED",
-                    current_price=routed_signal.get("price") if routed_signal else None,
-                )
-
-                if sampler_result.get("allowed"):
-                    # Open paper training position with P0-routed metadata
-                    extra = {
-                        "paper_source": routed_signal.get("paper_source", "paper_evidence_collection"),
-                        "training_bucket": sampler_result.get("bucket"),
-                        "explore_bucket": sampler_result.get("bucket"),
-                        "original_decision": "REJECT_ECON_BAD_FORCED",
-                        "reject_reason": _forced_reason,
-                        "side_inferred": sampler_result.get("side_inferred", False),
-                        "cost_edge_ok": sampler_result.get("cost_edge_ok", False),
-                        "expected_move_pct": sampler_result.get("expected_move_pct", 0.0),
-                        "expected_move_src": sampler_result.get("expected_move_src", ""),
-                        "recovery_admission": sampler_result.get("recovery_admission", False),
-                        "learning_source": routed_signal.get("learning_source", "paper_evidence_collection"),  # P0.4: from routed signal
-                        "admission_reason": sampler_result.get("admission_reason"),
-                        "historical_health": sampler_result.get("historical_health"),
-                        "cost_edge_bypassed": sampler_result.get("cost_edge_bypassed", False),
-                        "cost_edge_bypass_reason": sampler_result.get("cost_edge_bypass_reason", "none"),
-                        "required_move_pct": sampler_result.get("required_move_pct", 0.0),
-                        "size_mult": sampler_result.get("size_mult", 1.0),
-                        "max_hold_s": sampler_result.get("max_hold_s", int(os.getenv("PAPER_MAX_POSITION_AGE_S", "600"))),
-                        "tags": sampler_result.get("tags", []),
-                        "score_raw": round(_score_before_adj, 6),
-                        "score_final": round(_score_adj, 6),
-                        "decision_score": round(_score_adj, 6),
-                        "segment_key": routed_signal.get("segment_key"),  # P0.4: segment tracking
-                        "p0_gate_reason": routed_signal.get("p0_gate_reason"),  # P0.4: audit trail
-                    }
-
-                    open_paper_position(
-                        signal=routed_signal,
-                        price=routed_signal.get("price", 0),
-                        ts=_time.time(),
-                        reason="PAPER_TRAINING",
-                        extra=extra,
-                    )
-            except Exception:
-                pass  # Graceful degrade if training sampler unavailable
 
         return None
 

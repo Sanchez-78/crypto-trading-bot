@@ -17,6 +17,7 @@ import json
 import time
 import logging
 import os
+import math
 from typing import Optional, List, Dict, Any
 from threading import Lock
 
@@ -125,6 +126,8 @@ def _init_db():
         ("paper_learning_only", "paper_learning_only INTEGER"),
         ("learning_shadow_only", "learning_shadow_only INTEGER"),
         ("tags_json", "tags_json TEXT"),
+        ("predicted_gross_move_bps", "predicted_gross_move_bps REAL"),
+        ("predicted_net_edge_bps", "predicted_net_edge_bps REAL"),
     )
     for _col, _decl in _attribution_cols:
         try:
@@ -286,9 +289,15 @@ def get_learning_metrics() -> Optional[Dict]:
 
 # ─── WRITE OPERATIONS (Local Immediate) ────────────────────────────────
 
-def save_closed_trade(trade: Dict[str, Any]):
-    """Save closed trade to local disk immediately (syncs to Firebase later)."""
+def save_closed_trade(trade: Dict[str, Any]) -> bool:
+    """Acknowledge a committed local write; sync to Firebase happens later.
+
+    Only P0.8+ evidence predictions use fractions convertible with *10000.
+    Its predicted net edge is already clipped at zero by the live pipeline.
+    Other buckets, unknown predictions and historical rows stay NULL.
+    """
     with _lock:
+        conn = None
         try:
             conn = sqlite3.connect(LOCAL_DB_PATH, timeout=2)
             cursor = conn.cursor()
@@ -316,6 +325,18 @@ def save_closed_trade(trade: Dict[str, Any]):
             _tags = trade.get("tags")
             _tags_json = json.dumps(_tags) if _tags else None
 
+            def _prediction_bps(key):
+                if trade.get("explore_bucket") != "P0_8_PLUS_EVIDENCE_COLLECTION":
+                    return None
+                value = trade.get(key)
+                if isinstance(value, bool):
+                    return None
+                try:
+                    bps = float(value) * 10000
+                    return bps if math.isfinite(bps) else None
+                except (TypeError, ValueError, OverflowError):
+                    return None
+
             cursor.execute("""
                 INSERT OR REPLACE INTO closed_trades
                 (trade_id, symbol, side, entry_ts, exit_ts, entry_price, exit_price,
@@ -326,10 +347,10 @@ def save_closed_trade(trade: Dict[str, Any]):
                  source, tp_sl_profile, bucket, training_bucket, explore_bucket,
                  paper_source, learning_source, readiness_eligible,
                  real_readiness_eligible, paper_learning_only, learning_shadow_only,
-                 tags_json,
+                 tags_json, predicted_gross_move_bps, predicted_net_edge_bps,
                  synced_to_firebase)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
             """, (
                 trade.get("trade_id"),
                 trade.get("symbol"),
@@ -369,12 +390,18 @@ def save_closed_trade(trade: Dict[str, Any]):
                 _bool_to_int(trade.get("paper_learning_only")),
                 _bool_to_int(trade.get("learning_shadow_only")),
                 _tags_json,
+                _prediction_bps("expected_move_pct"),
+                _prediction_bps("ev_at_entry"),
             ))
             conn.commit()
-            conn.close()
             _log.debug(f"[LOCAL_CACHE] saved trade: {trade.get('trade_id')}")
+            return True
         except Exception as e:
             _log.warning(f"[LOCAL_CACHE] save_closed_trade error: {e}")
+            return False
+        finally:
+            if conn is not None:
+                conn.close()
 
 def save_learning_metrics(metrics: Dict[str, Any]):
     """Save learning metrics to local disk."""

@@ -25,13 +25,15 @@ class StrategyRegistration:
     exit_profile: str
     minimum_warmup_seconds: int
     required_feature_schema_version: str
+    shadow_only: bool = False
 
     def __post_init__(self) -> None:
         if not self.strategy_id:
             raise ValueError("strategy_id must be non-empty")
         if not self.current_version:
             raise ValueError("current_version must be non-empty")
-        bad_sides = self.allowed_sides - {"BUY", "SELL", "LONG", "SHORT"}
+        bad_sides = self.allowed_sides - ({"BUY", "SELL", "LONG", "SHORT", "HOLD"}
+                                        if self.shadow_only else {"BUY", "SELL", "LONG", "SHORT"})
         if bad_sides:
             raise ValueError(f"allowed_sides contains unknown values: {bad_sides}")
         if self.minimum_warmup_seconds < 0:

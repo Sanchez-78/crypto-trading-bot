@@ -383,6 +383,7 @@ def generate_candidates(
     now_ms: int,
     expected_horizon_seconds: int = 300,
     data_quality: float = 1.0,
+    include_cost_rejected: bool = False,
 ) -> List[StrategySignal]:
     """§13's top-level candidate generator, structured identically to
     strategy_trend_cost_aware_v1.generate_candidates() -- see that
@@ -443,7 +444,7 @@ def generate_candidates(
         # part of confirmation, and the router still independently
         # recomputes this (never trusts a strategy's self-report) --
         # identical split to trend_cost_aware_v1.
-        if not edge.admitted:
+        if not edge.admitted and not include_cost_rejected:
             continue
 
         confidence = _confidence(features, regime_confidence, data_quality)

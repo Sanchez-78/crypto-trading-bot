@@ -26,10 +26,13 @@ positive = favorable (toward the side's profit), negative = adverse, side-aware.
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import sqlite3
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 _SELL_SIDES = {"SELL", "SHORT"}
 _TRUTHY = {"true", "1", "yes", "on"}
@@ -38,6 +41,8 @@ _EPS = 1e-9  # absorbs float representation error at exact ladder boundaries
 DEFAULT_LADDER_BPS = "5,10,15,20,30,40,54,75,100"
 DEFAULT_HORIZON_S = 300
 DEFAULT_SECOND_MS = 1000
+_WriteResult = TypeVar("_WriteResult")
+_logger = logging.getLogger(__name__)
 
 
 def enabled() -> bool:
@@ -77,13 +82,15 @@ class _Observer:
         "observation_id", "symbol", "side", "regime", "signal_ts_ms",
         "entry_ref_price", "horizon_ms", "features_json", "ladder",
         "buckets", "_cur_sec", "_cur", "first_cross", "sample_count",
-        "feature_schema_version", "agg",
+        "feature_schema_version", "agg", "last_tick_ms", "source",
     )
 
     def __init__(self, observation_id: str, symbol: str, side: str, regime: str,
                  signal_ts_ms: int, entry_ref_price: float, horizon_ms: int,
-                 ladder: List[int], features_json: str, feature_schema_version: int):
+                 ladder: List[int], features_json: str, feature_schema_version: int,
+                 source: Optional[str] = None):
         self.observation_id = observation_id
+        self.source = source
         self.symbol = symbol
         self.side = side
         self.regime = regime
@@ -99,6 +106,7 @@ class _Observer:
         # (direction, level_bps) -> first_cross_ms ; direction in {"fav","adv"}
         self.first_cross: Dict[Tuple[str, int], int] = {}
         self.sample_count = 0
+        self.last_tick_ms = signal_ts_ms
         # M1.3b: aggressor traded volume per second_offset -> [buy_qty, sell_qty].
         # A separate dict (not the price buckets) avoids a bucket-creation race at
         # record time. NB: path_rows only emits buckets, so an aggTrade in a second
@@ -114,6 +122,9 @@ class _Observer:
 
     def update(self, price: float, ts_ms: int, second_ms: int,
                spread_bps: Optional[float] = None) -> None:
+        if ts_ms < self.signal_ts_ms or ts_ms < self.last_tick_ms:
+            return
+        self.last_tick_ms = ts_ms
         bps = _favorable_bps(self.side, self.entry_ref_price, price)
         sec = (ts_ms - self.signal_ts_ms) // second_ms
         if sec != self._cur_sec:
@@ -221,13 +232,35 @@ CREATE TABLE IF NOT EXISTS shadow_first_crossing (
 class ShadowExcursionRecorder:
     """Thread-safe in-memory observer manager with once-per-observation persistence.
 
-    All wall-clock is passed IN via ts_ms so the recorder is deterministic and unit
-    testable; nothing here reads the system clock.
+    Market time is passed IN via ts_ms so path evaluation is deterministic.
+    Only the optional bounded SQLite retry uses a monotonic timeout clock.
     """
 
     def __init__(self, db_path: Optional[str] = None, horizon_s: Optional[int] = None,
                  ladder_bps: Optional[str] = None, second_ms: Optional[int] = None,
-                 source: str = "dev_fade_shadow"):
+                 source: str = "dev_fade_shadow", *, write_retry_budget_seconds: float = 0.0,
+                 data_loss_check: Optional[Callable[[], bool]] = None,
+                  sqlite_wal: bool = False, research_sources: Tuple[str, ...] = ()):
+        if research_sources:
+            from src.services.strategy_safety import is_research_source
+            if (not isinstance(research_sources, tuple) or len(research_sources) > 2
+                    or source not in research_sources
+                    or any(not is_research_source(s) or len(s) > 80 for s in research_sources)):
+                raise ValueError("invalid_shadow_research_sources")
+        self._research_sources = frozenset(research_sources)
+        if (isinstance(write_retry_budget_seconds, bool)
+                or not math.isfinite(write_retry_budget_seconds)
+                or not 0 <= write_retry_budget_seconds <= 1):
+            raise ValueError("invalid_shadow_write_retry_budget")
+        if not isinstance(sqlite_wal, bool):
+            raise ValueError("invalid_shadow_sqlite_wal")
+        # Opt-in for the Stonkfly evidence thread. Existing recorders retain
+        # their 10s SQLite timeout and do not retry Python operations.
+        self._write_retry_budget_seconds = write_retry_budget_seconds
+        self._sqlite_timeout = min(0.05, write_retry_budget_seconds) if write_retry_budget_seconds else 10.0
+        self._data_loss_check = data_loss_check
+        self._sqlite_wal = sqlite_wal
+        self.write_retries_total = 0
         self.db_path = db_path or os.getenv(
             "SHADOW_DB_PATH", "local_learning_storage/shadow_excursion.sqlite")
         self.horizon_ms = int(horizon_s if horizon_s is not None
@@ -258,24 +291,117 @@ class ShadowExcursionRecorder:
             # thread) or flushes on shutdown (the main thread). Our _lock already
             # serializes every access, so cross-thread use is safe here — without
             # this, sqlite raises ProgrammingError and the observation is lost.
-            self._conn = sqlite3.connect(self.db_path, timeout=10, check_same_thread=False)
-            self._conn.executescript(_SCHEMA)
+            conn = sqlite3.connect(self.db_path, timeout=self._sqlite_timeout, check_same_thread=False)
             # M1.2 migration: add spread_bps to shadow_path_1s on pre-existing DBs
             # (CREATE IF NOT EXISTS won't add a column). SQLite ADD COLUMN backfills
             # NULL and is safe/idempotent; guarded by a table_info check.
-            cols = [r[1] for r in self._conn.execute(
-                "PRAGMA table_info(shadow_path_1s)").fetchall()]
-            if "spread_bps" not in cols:
-                self._conn.execute(
-                    "ALTER TABLE shadow_path_1s ADD COLUMN spread_bps REAL")
-            if "agg_buy_qty" not in cols:      # M1.3b
-                self._conn.execute("ALTER TABLE shadow_path_1s ADD COLUMN agg_buy_qty REAL")
-            if "agg_sell_qty" not in cols:
-                self._conn.execute("ALTER TABLE shadow_path_1s ADD COLUMN agg_sell_qty REAL")
-            self._conn.commit()
+            try:
+                if self._sqlite_wal:
+                    # Same evidence DB/history. WAL allows research read snapshots
+                    # to coexist with committed paths; longer BUSY retries cannot
+                    # fix a rollback-journal reader blocking every writer commit.
+                    # False preserves the existing mode, including an existing WAL.
+                    mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                    if mode is None or str(mode[0]).lower() != "wal":
+                        raise sqlite3.OperationalError("shadow_wal_unavailable")
+                    conn.execute("PRAGMA synchronous=FULL")
+                conn.executescript(_SCHEMA)
+                cols = [r[1] for r in conn.execute("PRAGMA table_info(shadow_path_1s)").fetchall()]
+                if "spread_bps" not in cols:
+                    conn.execute("ALTER TABLE shadow_path_1s ADD COLUMN spread_bps REAL")
+                if "agg_buy_qty" not in cols:      # M1.3b
+                    conn.execute("ALTER TABLE shadow_path_1s ADD COLUMN agg_buy_qty REAL")
+                if "agg_sell_qty" not in cols:
+                    conn.execute("ALTER TABLE shadow_path_1s ADD COLUMN agg_sell_qty REAL")
+                conn.commit()
+            except BaseException:
+                conn.close()
+                raise
+            self._conn = conn  # never cache a partially initialized connection
         return self._conn
 
+    def _write_transaction(self, operation: Callable[[sqlite3.Connection], _WriteResult]) -> _WriteResult:
+        """Caller holds _lock. Retry only a rolled-back SQLite transaction.
+
+        Never replay a market tick, neural decision or another external effect.
+        Extended BUSY/LOCKED codes share the same low-byte primary result code.
+        FULL, IOERR, corruption and errors without an explicit SQLite code fail.
+        """
+        deadline = time.monotonic() + self._write_retry_budget_seconds if self._write_retry_budget_seconds else None
+        while True:
+            try:
+                conn = self._db()
+                with conn:
+                    return operation(conn)
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", None)
+                if (deadline is None or not isinstance(code, int)
+                        or code & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                self.write_retries_total += 1
+                time.sleep(min(0.02, remaining))
+                if time.monotonic() >= deadline:
+                    raise
+
+    def record_prediction(self, signal, evaluation) -> bool:
+        """Persist one bounded research decision, including HOLD, without a position.
+
+        This shares the existing research DB, never the learning/portfolio cache.
+        Its primary key is durable across restarts; retries cannot overwrite evidence.
+        """
+        from src.services.strategy_safety import is_research_source
+        import math
+        if (not is_research_source(signal.strategy_id) or not signal.shadow_only
+                or evaluation.admitted or evaluation.p0_readiness_eligible
+                or evaluation.p0_strict_ev or signal.learning_source != signal.strategy_id):
+            raise ValueError("invalid_research_prediction")
+        features = dict(signal.feature_snapshot)
+        for value in features.values():
+            if not isinstance(value, (str, int, float, bool)):
+                raise ValueError("raw_neural_state_forbidden")
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError("nonfinite_prediction_metadata")
+        payload = json.dumps(features, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        if len(payload.encode()) > 8192:
+            raise ValueError("research_prediction_too_large")
+        with self._lock:
+            def write(conn):
+                conn.execute("""CREATE TABLE IF NOT EXISTS shadow_strategy_predictions (
+                    decision_id TEXT PRIMARY KEY, strategy_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL, prediction_label TEXT NOT NULL, regime TEXT NOT NULL,
+                    observation_ms INTEGER NOT NULL, decision_ms INTEGER NOT NULL,
+                    exit_profile TEXT NOT NULL, stale INTEGER NOT NULL,
+                    readiness_eligible INTEGER NOT NULL CHECK(readiness_eligible=0),
+                    metadata_json TEXT NOT NULL)""")
+                row = (signal.signal_id, signal.strategy_id, signal.symbol, signal.side, signal.regime,
+                       signal.generated_event_time_ms, signal.generated_processing_time_ms,
+                       signal.exit_profile, int(bool(features.get("stale"))), 0, payload)
+                existing = conn.execute("SELECT strategy_id,symbol,prediction_label,metadata_json "
+                                        "FROM shadow_strategy_predictions WHERE decision_id=?",
+                                        (signal.signal_id,)).fetchone()
+                if existing is not None:
+                    if existing != (signal.strategy_id, signal.symbol, signal.side, payload):
+                        raise ValueError("conflicting_research_decision")
+                    return False
+                conn.execute("INSERT INTO shadow_strategy_predictions VALUES (?,?,?,?,?,?,?,?,?,?,?)", row)
+                return True
+            inserted = self._write_transaction(write)
+        if inserted and os.getenv("PAPER_STONKFLY_CONTEXT_ENABLED", "false").strip().lower() in _TRUTHY:
+            try:
+                from src.core.event_bus import publish
+                # Observers see committed evidence and may safely read it without
+                # re-entering this recorder's transaction or lock.
+                publish("research_prediction_committed", signal)
+            except Exception as exc:
+                _logger.warning("[RESEARCH_PREDICTION_NOTIFICATION_ERROR] type=%s", type(exc).__name__)
+        return inserted
+
     def _data_quality(self, obs: _Observer, end_reason: str = "complete") -> str:
+        if obs.features_json and json.loads(obs.features_json).get("market_data_dropped"):
+            return "dropped"
         # "ok" if we saw at least ~1 sample/second over the horizon, else "sparse".
         want = max(1, self.horizon_ms // self.second_ms)
         # DENSITY FIRST: too few samples is 'sparse' regardless of coverage — keep
@@ -301,15 +427,18 @@ class ShadowExcursionRecorder:
 
     def _persist(self, obs: _Observer, now_ms: int, end_reason: str = "complete") -> None:
         rows = obs.path_rows()
-        conn = self._db()
-        with conn:  # single transaction
+        def capture_loss() -> None:
+            if self._data_loss_check is not None and self._data_loss_check():
+                self._mark_data_loss_locked()
+        def write(conn):
+            capture_loss()
             conn.execute(
                 """INSERT OR REPLACE INTO shadow_excursion_observations
                    (observation_id, source, symbol, side, regime, signal_ts_ms,
                     entry_ref_price, horizon_ms, feature_schema_version, features_json,
                     completed, data_quality, sample_count, created_at_ms)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (obs.observation_id, self.source, obs.symbol, obs.side, obs.regime,
+                 (obs.observation_id, obs.source or self.source, obs.symbol, obs.side, obs.regime,
                  obs.signal_ts_ms, obs.entry_ref_price, obs.horizon_ms,
                  obs.feature_schema_version, obs.features_json, 1,
                  self._data_quality(obs, end_reason), obs.sample_count, now_ms))
@@ -329,27 +458,47 @@ class ShadowExcursionRecorder:
                    VALUES (?,?,?,?)""",
                 [(obs.observation_id, d, lvl, ts)
                  for (d, lvl), ts in sorted(obs.first_cross.items())])
+            # Queue overflow can happen while this transaction waits/writes.
+            # Update its quality before commit, while the observer still exists.
+            if self._data_loss_check is not None and self._data_loss_check():
+                capture_loss()
+                conn.execute("UPDATE shadow_excursion_observations SET features_json=?,data_quality=? "
+                             "WHERE observation_id=?", (obs.features_json, self._data_quality(obs, end_reason), obs.observation_id))
+        self._write_transaction(write)
 
     # ── hot path (in-memory only) ───────────────────────────────────────────
     def record_signal(self, observation_id: str, symbol: str, side: str, regime: str,
                        signal_ts_ms: int, entry_ref_price: float,
                        features: Optional[Dict[str, Any]] = None,
-                       feature_schema_version: int = 1) -> bool:
+                        feature_schema_version: int = 1, *, source: Optional[str] = None) -> bool:
         """Begin observing a signal that WOULD have opened a position. Returns True
         if an observer was started (False on duplicate id or invalid entry_ref)."""
         if entry_ref_price is None or entry_ref_price <= 0:
             return False
+        if source is not None and source != self.source and source not in self._research_sources:
+            raise ValueError("unregistered_shadow_source")
         obs = _Observer(
             observation_id, symbol, str(side or "BUY").upper(), str(regime or "?"),
             int(signal_ts_ms), float(entry_ref_price), self.horizon_ms, self.ladder,
             json.dumps(features, sort_keys=True) if features else None,
-            feature_schema_version)
+            feature_schema_version, source=source or self.source)
         with self._lock:
             if observation_id in self._active:
                 return False
             self._active[observation_id] = obs
             self._by_symbol.setdefault(symbol, []).append(observation_id)
         return True
+
+    def mark_data_loss(self) -> None:
+        """A bounded upstream queue lost ticks; exclude affected paths from inference."""
+        with self._lock:
+            self._mark_data_loss_locked()
+
+    def _mark_data_loss_locked(self) -> None:
+        for observer in self._active.values():
+            features = json.loads(observer.features_json) if observer.features_json else {}
+            features["market_data_dropped"] = True
+            observer.features_json = json.dumps(features, sort_keys=True)
 
     def on_tick(self, symbol: str, price: float, ts_ms: int,
                 bid: Optional[float] = None, ask: Optional[float] = None) -> None:
@@ -395,8 +544,9 @@ class ShadowExcursionRecorder:
         done = [oid for oid, obs in self._active.items()
                 if now_ms - obs.signal_ts_ms >= obs.horizon_ms]
         for oid in done:
-            obs = self._active.pop(oid)
+            obs = self._active[oid]
             self._persist(obs, now_ms)
+            self._active.pop(oid)
             lst = self._by_symbol.get(obs.symbol)
             if lst and oid in lst:
                 lst.remove(oid)

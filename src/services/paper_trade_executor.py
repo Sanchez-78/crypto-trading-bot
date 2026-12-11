@@ -30,6 +30,8 @@ except ImportError:
 
 from src.core.event_bus import subscribe_once
 from src.core.trade_metrics_contract import classify_outcome
+from src.services.paper_close_pipeline import ELIGIBLE_PAPER_SOURCES
+import math
 
 log = logging.getLogger(__name__)
 
@@ -181,6 +183,9 @@ _MIN_ENTRY_CONFIDENCE = float(os.getenv("PAPER_MIN_ENTRY_CONFIDENCE", "0.50"))  
 # State
 _POSITIONS = {}  # position_id -> position_dict
 _POSITION_LOCK = __import__("threading").RLock()
+_STATE_IO_LOCK = __import__("threading").RLock()
+_PAPER_INIT_LOCK = __import__("threading").RLock()
+_PAPER_STATE_STATUS = "UNINITIALIZED"
 _STATE_FILE = "data/paper_open_positions.json"
 
 # P0-FIX (2026-08-05): Single source of truth for the TP/SL fallback bps.
@@ -616,8 +621,7 @@ def _should_skip_segment_p0_strict_ev(
         - readiness_eligible: bool
     """
     if P0SegmentEVGate is None:
-        # P0.3B not available — fall through (no strict gate)
-        return False, {
+        return True, {
             "strict_ev_allowed": False,
             "reason": "p0_gate_unavailable",
             "readiness_eligible": False,
@@ -627,18 +631,25 @@ def _should_skip_segment_p0_strict_ev(
     if closed_trades is None:
         try:
             import sqlite3
-            db_path = '/opt/cryptomaster/local_learning_storage/cache.sqlite'
-            conn = sqlite3.connect(db_path)
-            c = conn.cursor()
-            c.execute('SELECT * FROM closed_trades')
-            cols = [desc[0] for desc in c.description]
-            closed_trades = []
-            for row in c.fetchall():
-                closed_trades.append(dict(zip(cols, row)))
-            conn.close()
+            from pathlib import Path
+            from src.services.local_persistent_cache import LOCAL_DB_PATH
+            conn = sqlite3.connect(Path(LOCAL_DB_PATH).resolve().as_uri() + '?mode=ro', uri=True)
+            try:
+                conn.row_factory = sqlite3.Row
+                closed_trades = [dict(row) for row in conn.execute(
+                    'SELECT * FROM closed_trades WHERE symbol=? AND side=? AND regime=? '
+                    'AND source=? AND tp_sl_profile=?',
+                    (symbol, side, regime, source, tp_sl_profile),
+                )]
+            finally:
+                conn.close()
         except Exception as e:
             log.warning(f"[P0_SEGMENT_GATE] Failed to load closed trades: {e}")
-            closed_trades = []
+            return True, {
+                "strict_ev_allowed": False,
+                "reason": "p0_history_unavailable",
+                "readiness_eligible": False,
+            }
 
     # Call P0 gate
     decision = P0SegmentEVGate.decide_segment_gate(
@@ -767,43 +778,55 @@ def _log_quality_exit_once(closed_trade: dict, position: dict, path: str = "unkn
             _QUALITY_EXIT_LOGGED.add(trade_id)
 
 
-def _save_paper_state() -> None:
-    """Save open paper positions to disk with atomic writes."""
+def _save_paper_state() -> bool:
+    """Atomically persist a serialized snapshot; report and latch I/O failure."""
+    global _PAPER_STATE_STATUS, _PAPER_STATE_INITIALIZED
+    import json
+    import tempfile
+    tmp_file = None
     try:
-        import json
-        with _POSITION_LOCK:
-            positions_snapshot = dict(_POSITIONS)
-
-        # Ensure directory exists
-        data_dir = os.path.dirname(_STATE_FILE) or "data"
-        os.makedirs(data_dir, exist_ok=True)
-
-        # Atomic write: write to temp file, then replace
-        tmp_file = _STATE_FILE + ".tmp"
-        try:
-            with open(tmp_file, "w") as f:
-                json.dump(positions_snapshot, f, indent=2, sort_keys=True)
+        # All writers use the same lock order, including callers already holding
+        # the reentrant position lock. No older snapshot can replace a newer one.
+        with _POSITION_LOCK, _STATE_IO_LOCK:
+            # These three values are an ephemeral candle-derived feature cache.
+            # Keep the live TrendFeatures object in memory; loading its JSON dict
+            # later would break the evaluator's attribute access. The close journal
+            # separately retains the complete feature evidence at settlement.
+            runtime_cache_keys = {"_dyn_exit_trend_features", "_dyn_exit_features_ts", "_dyn_exit_atr_bps"}
+            snapshot = {trade_id: {key: value for key, value in position.items()
+                                   if key not in runtime_cache_keys}
+                        for trade_id, position in _POSITIONS.items()}
+            data_dir = os.path.dirname(os.path.abspath(_STATE_FILE))
+            os.makedirs(data_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=data_dir,
+                                             prefix=".paper-state-", suffix=".tmp", delete=False) as handle:
+                tmp_file = handle.name
+                if os.name == "posix":
+                    # The provisioned setgid data directory supplies the dashboard
+                    # group. Keep atomic replacements readable by that group.
+                    os.fchmod(handle.fileno(), 0o640)
+                json.dump(snapshot, handle, indent=2, sort_keys=True, allow_nan=False)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(tmp_file, _STATE_FILE)
-        except FileNotFoundError:
-            # Fallback for race condition: direct write
-            with open(_STATE_FILE, "w") as f:
-                json.dump(positions_snapshot, f, indent=2, sort_keys=True)
+            tmp_file = None
+        return True
+    except Exception as exc:
+        _PAPER_STATE_STATUS = "FAILED"
+        _PAPER_STATE_INITIALIZED = False
+        log.error("[PAPER_STATE_SAVE_ERROR] source=%s err=%s", _STATE_FILE, exc)
+        return False
+    finally:
+        if tmp_file is not None:
+            try:
+                os.unlink(tmp_file)
+            except OSError:
+                pass
 
-        log.info(
-            "[PAPER_STATE_SAVE] open_positions=%d source=%s",
-            len(positions_snapshot),
-            _STATE_FILE,
-        )
-    except PermissionError as e:
-        log.error(
-            "[PAPER_STATE_SAVE_ERROR] permission path=%s uid=%s euid=%s err=%s",
-            _STATE_FILE,
-            os.getuid() if hasattr(os, "getuid") else "N/A",
-            os.geteuid() if hasattr(os, "geteuid") else "N/A",
-            str(e),
-        )
-    except Exception as e:
-        log.warning("[PAPER_STATE_SAVE_ERROR] err=%s", str(e))
+
+def _require_paper_state_save() -> None:
+    if not _save_paper_state():
+        raise OSError("Paper state could not be persisted; new entries are blocked")
 
 
 def _migrate_legacy_position(pos: dict) -> dict:
@@ -948,6 +971,9 @@ def _load_paper_state() -> None:
         with open(_STATE_FILE, "r") as f:
             raw_data = json.load(f)
 
+        if not isinstance(raw_data, (dict, list)):
+            raise ValueError("Paper state must be an object or list")
+
         # Handle empty state
         if not raw_data:
             log.info("[PAPER_STATE_LOAD] open_positions=0 source=%s", _STATE_FILE)
@@ -977,11 +1003,18 @@ def _load_paper_state() -> None:
                 list_to_dict_count,
             )
 
+        # A committed close is authoritative even if the process died before
+        # replacing the JSON position snapshot. Filter before stale reconciliation
+        # so that recovery can never compute another exit for the same trade.
+        closed_ids = _paper_close_journal().closed_ids(positions_data)
+
         # Migrate legacy positions (ensure max_hold_s is set)
         # HOTFIX: Validate and normalize records before migration (skip invalid/metadata)
         migrated_count = 0
         validated_positions = {}
         for trade_id, pos in positions_data.items():
+            if trade_id in closed_ids:
+                continue
             # Skip invalid records: metadata keys, non-dict values
             if not isinstance(pos, dict):
                 log.debug("[PAPER_STATE_SKIP_INVALID] trade_id=%s reason=not_dict type=%s", trade_id, type(pos).__name__)
@@ -1044,6 +1077,8 @@ def _load_paper_state() -> None:
                     positions_data[trade_id] = pos
 
         with _POSITION_LOCK:
+            for trade_id in closed_ids:
+                _POSITIONS.pop(trade_id, None)
             _POSITIONS.update(positions_data)
 
         log.info(
@@ -1073,13 +1108,15 @@ def _load_paper_state() -> None:
             log.exception("[PAPER_STATE_RECONCILE_ERROR] source=%s err=%s", _STATE_FILE, str(e))
 
         # If we did a list->dict conversion, save back in canonical format
-        if list_to_dict_count > 0:
-            _save_paper_state()
+        if list_to_dict_count > 0 or closed_ids:
+            _require_paper_state_save()
 
     except json.JSONDecodeError as e:
         log.warning("[PAPER_STATE_LOAD_ERROR] source=%s err=json_decode err_detail=%s", _STATE_FILE, str(e))
+        raise
     except Exception as e:
         log.warning("[PAPER_STATE_LOAD_ERROR] source=%s err=%s", _STATE_FILE, str(e))
+        raise
 
 
 def _normalize_side(side_raw: str) -> tuple[str, str]:
@@ -1105,6 +1142,68 @@ def _normalize_side(side_raw: str) -> tuple[str, str]:
 def _generate_trade_id() -> str:
     """Generate unique trade ID."""
     return f"paper_{uuid.uuid4().hex[:12]}"
+
+
+def _paper_decision_identity(signal: dict, extra: Optional[dict] = None) -> Optional[dict]:
+    """Derive a stable trade key from an upstream decision, never from retry time.
+
+    New adapters should supply decision_id and decision_namespace. The aliases
+    support existing wrappers that call their upstream signal ID trade_id.
+    Legacy callers without any decision identity keep their UUID behavior.
+    """
+    import hashlib
+    import json
+
+    sources = (signal, extra or {})
+
+    def field(name):
+        values = [item[name] for item in sources if name in item]
+        if not values:
+            return None
+        if any(not isinstance(value, str) or not value.strip() or len(value) > 512 for value in values):
+            raise ValueError("Invalid paper decision field: " + name)
+        values = [value.strip() for value in values]
+        if any(value != values[0] for value in values):
+            raise ValueError("Conflicting paper decision field: " + name)
+        return values[0]
+
+    decision_id = None
+    for name in ("decision_id", "intent_id", "signal_id", "trade_id"):
+        decision_id = field(name)
+        if decision_id is not None:
+            break
+    if decision_id is None:
+        return None
+    namespace = field("decision_namespace")
+    if namespace is None:
+        strategy = field("strategy_id")
+        version = field("strategy_version")
+        namespace = json.dumps([strategy, version], separators=(",", ":")) if strategy else "paper"
+    key = json.dumps([namespace, decision_id], ensure_ascii=True, separators=(",", ":"))
+    return {
+        "decision_id": decision_id,
+        "decision_namespace": namespace,
+        "trade_id": "paper_decision_" + hashlib.sha256(key.encode("utf-8")).hexdigest(),
+    }
+
+
+def _check_paper_decision_duplicate(identity: Optional[dict]) -> Optional[dict]:
+    """Call under _POSITION_LOCK; open snapshots and close tombstones cover retries."""
+    global _PAPER_STATE_STATUS, _PAPER_STATE_INITIALIZED
+    if identity is None:
+        return None
+    trade_id = identity["trade_id"]
+    if trade_id in _POSITIONS:
+        return {"status": "blocked", "reason": "duplicate_decision", **identity}
+    try:
+        if trade_id in _paper_close_journal().closed_ids([trade_id]):
+            return {"status": "blocked", "reason": "duplicate_decision", **identity}
+    except Exception as exc:
+        _PAPER_STATE_STATUS = "FAILED"
+        _PAPER_STATE_INITIALIZED = False
+        log.error("[PAPER_DECISION_LOOKUP_ERROR] trade_id=%s error=%s", trade_id, exc)
+        return {"status": "blocked", "reason": "paper_decision_state_unavailable"}
+    return None
 
 
 def _effective_paper_hold_s(pos: dict) -> float:
@@ -1164,6 +1263,27 @@ def _effective_paper_hold_s(pos: dict) -> float:
     return result
 
 
+def _paper_cost_fractions(position: Optional[dict] = None) -> tuple[float, float]:
+    """Return round-trip fee/slippage fractions, pinned for versioned positions.
+
+    Only positions predating this contract may fall back to current settings.
+    An incomplete or malformed snapshot must never silently change its costs.
+    """
+    fields = ("paper_fee_round_trip_fraction", "paper_slippage_round_trip_fraction")
+    position = position or {}
+    has_snapshot = "paper_cost_contract_version" in position or any(key in position for key in fields)
+    if has_snapshot:
+        if position.get("paper_cost_contract_version") != 1 or any(key not in position for key in fields):
+            raise ValueError("Incomplete or unsupported paper cost snapshot")
+        costs = tuple(position[key] for key in fields)
+    else:
+        costs = (_FEE_PCT, _SLIPPAGE_PCT)
+    if any(isinstance(value, bool) or not isinstance(value, (int, float))
+           or not math.isfinite(value) or value < 0 for value in costs):
+        raise ValueError("Paper round-trip costs must be finite nonnegative fractions")
+    return float(costs[0]), float(costs[1])
+
+
 def _calculate_pnl(
     side: str,
     entry_price: float,
@@ -1189,6 +1309,13 @@ def _calculate_pnl(
         fee_pct = _FEE_PCT
     if slippage_pct is None:
         slippage_pct = _SLIPPAGE_PCT
+
+    if side not in ("BUY", "SELL"):
+        raise ValueError("PnL requires BUY or SELL side")
+    if any(not math.isfinite(v) or v <= 0 for v in (entry_price, exit_price, size_usd)):
+        raise ValueError("PnL requires finite positive prices and size")
+    if any(not math.isfinite(v) or v < 0 for v in (fee_pct, slippage_pct)):
+        raise ValueError("PnL requires finite nonnegative costs")
 
     # Directional return
     if side == "BUY":
@@ -1218,6 +1345,21 @@ def _calculate_pnl(
         "net_pnl_pct": round(net_pnl_pct, 4),
         "outcome": outcome,
     }
+
+
+def _fresh_paper_exit_price(pos: dict, now: float, price_by_symbol: Optional[dict] = None) -> Optional[float]:
+    """Use an explicit current quote or a timestamped recent cached quote."""
+    price = (price_by_symbol or {}).get(pos.get("symbol"))
+    if isinstance(price, (int, float)) and not isinstance(price, bool) and math.isfinite(price) and price > 0:
+        return float(price)
+    price = pos.get("last_price")
+    quote_ts = pos.get("last_price_ts")
+    if any(not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value)
+           for value in (price, quote_ts, now)):
+        return None
+    if price > 0 and quote_ts > 0 and 0 <= now - quote_ts <= _LAST_KNOWN_PRICE_MAX_AGE_S:
+        return float(price)
+    return None
 
 
 def _reconcile_stale_paper_positions(now: Optional[float] = None, price_by_symbol: Optional[dict] = None) -> dict:
@@ -1255,14 +1397,20 @@ def _reconcile_stale_paper_positions(now: Optional[float] = None, price_by_symbo
     for trade_id, pos, age_s, effective_hold in positions_to_close:
         try:
             symbol = pos.get("symbol", "UNKNOWN")
-            exit_price = price_by_symbol.get(symbol) or pos.get("last_price") or pos.get("entry_price", 0.0)
+            exit_price = _fresh_paper_exit_price(pos, now, price_by_symbol)
+            if exit_price is None:
+                pending_count += 1
+                continue
 
-            close_paper_position(
+            closed_trade = close_paper_position(
                 position_id=trade_id,
                 price=exit_price,
                 ts=now,
                 reason="TIMEOUT",
             )
+            if closed_trade is None:
+                pending_count += 1
+                continue
 
             log.info(
                 "[PAPER_STALE_RECONCILE] trade_id=%s symbol=%s age_s=%.1f effective_hold_s=%.1f action=closed reason=TIMEOUT",
@@ -1391,12 +1539,35 @@ def _position_effective_bucket(p: dict) -> Optional[str]:
     return p.get("training_bucket") or p.get("explore_bucket")
 
 
+EXPLORE_BUCKET_CAP_DEFAULT = 2
+EXPLORE_BUCKET_CAP_MAX = 7  # one per symbol; max_open_per_symbol = 1 still applies
+# Only the P0.8+ evidence cohort gets the configurable cap; every other bucket keeps 2
+# (review 2026-11-19: the override must not silently change other evidence segments).
+EXPLORE_BUCKET_CAP_BUCKET = "P0_8_PLUS_EVIDENCE_COLLECTION"
+_EXPLORE_BUCKET_CAP_VALUES = {str(n): n for n in range(1, EXPLORE_BUCKET_CAP_MAX + 1)}
+
+
+def exploration_bucket_cap(env=None) -> int:
+    """PAPER_EXPLORE_MAX_OPEN_PER_BUCKET in [1, 7]; unset or invalid -> 2 (the old constant).
+
+    Invalid values fall back to the more restrictive default instead of raising in the
+    entry path; deploy_env_check.py refuses them before a deploy. Exact lookup, no int():
+    a very long digit string must not raise (review 2026-11-19).
+    """
+    raw = (os.environ if env is None else env).get("PAPER_EXPLORE_MAX_OPEN_PER_BUCKET", "")
+    return _EXPLORE_BUCKET_CAP_VALUES.get(str(raw).strip(), EXPLORE_BUCKET_CAP_DEFAULT)
+
+
+def _bucket_cap_for(bucket: Optional[str]) -> int:
+    return exploration_bucket_cap() if bucket == EXPLORE_BUCKET_CAP_BUCKET else EXPLORE_BUCKET_CAP_DEFAULT
+
+
 def _check_exploration_exposure_caps(symbol: str, bucket: Optional[str]) -> Optional[dict]:
     """Check exploration-specific exposure caps.
 
     Rules:
     - max_open_per_symbol = 1
-    - max_open_per_bucket = 2
+    - max_open_per_bucket = 2; for P0_8_PLUS_EVIDENCE_COLLECTION exploration_bucket_cap() (default 2)
     - max_open_per_symbol_bucket = 1
 
     P1.1Z: Ignore stale positions in cap counts.
@@ -1446,7 +1617,7 @@ def _check_exploration_exposure_caps(symbol: str, bucket: Optional[str]) -> Opti
         }
 
     # Check bucket cap
-    if bucket_count >= 2:
+    if bucket_count >= _bucket_cap_for(bucket):
         return {
             "status": "blocked",
             "reason": "max_open_per_bucket",
@@ -1558,6 +1729,18 @@ def open_paper_position(
     Returns:
         dict: {"trade_id": ..., "status": "opened", "symbol": ..., ...}
     """
+    from src.services.strategy_safety import shadow_execution_forbidden
+    if shadow_execution_forbidden(signal) or shadow_execution_forbidden(extra or {}):
+        return {"status": "blocked", "reason": "research_shadow_only"}
+    if _PAPER_STATE_STATUS != "READY":
+        return {"status": "blocked", "reason": "paper_state_not_ready"}
+    if not isinstance(ts, (int, float)) or not math.isfinite(ts) or ts <= 0:
+        return {"status": "blocked", "reason": "invalid_timestamp"}
+    try:
+        fee_fraction_at_entry, slippage_fraction_at_entry = _paper_cost_fractions()
+    except ValueError:
+        return {"status": "blocked", "reason": "invalid_paper_cost_config"}
+
     # OBSERVE / data-collection gate — AUTHORITATIVE CHOKE (2026-07-20).
     # This is the single function that creates a paper position, so gating HERE
     # closes EVERY path — including the realtime_decision_engine and trade_executor
@@ -1572,6 +1755,15 @@ def open_paper_position(
         log.info("[OBSERVE_BLOCK] %s reason=data_collection_only caller_reason=%s (NO position opened)",
                  _sym, reason)
         return {"status": "blocked", "reason": "data_collection_only", "symbol": _sym}
+
+    try:
+        decision_identity = _paper_decision_identity(signal, extra)
+    except ValueError:
+        return {"status": "blocked", "reason": "invalid_decision_identity"}
+    with _POSITION_LOCK:
+        duplicate = _check_paper_decision_duplicate(decision_identity)
+        if duplicate:
+            return duplicate
 
     # SYMBOL BLACKLIST — AUTHORITATIVE CHOKE (2026-08-17, reviewer-agent
     # finding C1, _workspace/33_p0_8_plus_live_wiring.md). PAPER_SYMBOL_
@@ -1612,7 +1804,7 @@ def open_paper_position(
             # Too many SELL, REJECT to force BUY
             return {"status": "blocked", "reason": "sell_enforcement", "detail": f"SELL={1-buy_ratio:.0%}"}
 
-    if not price or price <= 0:
+    if not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
         # P1.1Y: Throttle spam
         symbol = signal.get("symbol", "UNKNOWN")
         throttle_key = (symbol, "N/A", "invalid_price")
@@ -1643,53 +1835,10 @@ def open_paper_position(
     bucket = training_bucket or explore_bucket  # Primary: training_bucket, fallback: explore_bucket
     paper_source = extra.get("paper_source") if extra else None
 
-    # PROFITABILITY FIX: Reject weak signals with low expected value (V10.26: apply to ALL entries)
-    # P0-FIX (2026-08-06): PAPER_STARVATION_DISCOVERY is exempt. Forensic evidence
-    # (_workspace/08_trading_stall_intake.md): this bucket is a deliberate, bounded
-    # exploration mechanism that only activates under starvation (15min+ idle) and
-    # is EXPECTED to admit negative/zero-EV signals by design — that's its entire
-    # purpose (evidence collection when nothing else is trading). V10.26 (commit
-    # afa5ad1) removed bucket-awareness to stop a DIFFERENT problem (~90% of ALL
-    # entries firing at ev=0.0, i.e. effectively random signals with no gating at
-    # all) but collaterally made this floor unconditional, which silently made
-    # PAPER_STARVATION_DISCOVERY 100% self-blocking: it had ZERO closed trades in
-    # 1614 recorded closes (repo-wide query) despite its own upstream admission
-    # decision explicitly logging "allowed=TRUE (ALL GATES DISABLED)" for it. The
-    # bot stalled completely (0 opens for 77+ min) once the market briefly had no
-    # positive-EV signal for ANY bucket, because this was the only fallback and it
-    # could never actually open a position. C_WEAK_EV_TRAIN (V10.26's real target)
-    # deliberately stays subject to the floor — only the exploration-specific
-    # bucket is exempted, so the original 2026-06-11 fix's intent is preserved.
-    # 2026-08-17 (_workspace/33_p0_8_plus_live_wiring.md): P0_8_PLUS_EVIDENCE_
-    # COLLECTION (p0_8_plus_live_pipeline.py) is exempted for the same reason
-    # PAPER_STARVATION_DISCOVERY is -- its "ev" here is a bps->fraction
-    # conversion of net_expected_edge_bps, already validated by
-    # signal_router.py's own purpose-built cost_model.evaluate_edge() gate
-    # (a different scale than this floor was tuned for), not an unvetted
-    # zero/negative-EV admission like the discovery bucket's. Re-applying
-    # this legacy floor to it would reject genuinely-positive-edge signals
-    # solely from a unit mismatch, not from any real quality problem.
-    #
-    # 2026-08-31 (user-flagged "WR keeps dropping" -> live forensics found a
-    # confirmed ~90+ min total stall, DB-verified zero closes):
-    # C_NEG_EV_PROBE (paper_training_sampler.py, tag P1.1AO, "cold-start
-    # starvation recovery") is EXACTLY the same class of deliberate, bounded
-    # exploration bucket as PAPER_STARVATION_DISCOVERY -- explicitly meant to
-    # admit a few negative/zero-EV candidates (ev<=0 is its own admission
-    # precondition) when the bot would otherwise be completely idle, capped
-    # at _PROBE_MAX_LIFETIME_CLOSED=20 closes per process lifetime. It was
-    # never added to this exemption tuple, so it has been 100% self-blocking
-    # since it was introduced -- repeating the identical 2026-08-06
-    # PAPER_STARVATION_DISCOVERY incident this comment block already
-    # documents, just for a newer bucket added after that fix. Live-observed:
-    # every C_NEG_EV_PROBE admission attempt in the current stall window was
-    # blocked here with ev=0.0000, and the bucket's own size_mult=0.01 (a
-    # deliberately tiny 1% canary size) was never reached because the
-    # position never opened. See _workspace/50_c_neg_ev_probe_self_blocking_stall.md.
+    # The strategy pipeline has already checked net edge in basis points.
+    # Legacy rejection/probe buckets no longer bypass the EV floor.
     ev = float(signal.get("ev") or 0.0)
-    if ev < _MIN_EV_THRESHOLD and bucket not in (
-        "PAPER_STARVATION_DISCOVERY", "P0_8_PLUS_EVIDENCE_COLLECTION", "C_NEG_EV_PROBE"
-    ):
+    if ev < _MIN_EV_THRESHOLD and bucket != "P0_8_PLUS_EVIDENCE_COLLECTION":
         throttle_key = (symbol, bucket, "weak_ev_rejected")
         now_ts = time.time()
         last_log = _PAPER_ENTRY_BLOCKED_THROTTLE.get(throttle_key, 0.0)
@@ -1751,7 +1900,11 @@ def open_paper_position(
         )
 
         if reject_p0:
-            # P0.3C: Strict EV blocked → Route to evidence collection if allowed
+            # Bootstrap only missing evidence, never an adverse decision or IO failure.
+            # Preserve source/profile below so these samples count on the next call.
+            gate_reason = p0_decision.get("reason", "p0_rejected")
+            if not (gate_reason == "no_segment_history" or gate_reason.startswith("insufficient_evidence:")):
+                return {"status": "blocked", "reason": f"p0_gate:{gate_reason}"}
             can_admit_evidence, evidence_reason = _can_admit_paper_evidence_collection(symbol, regime, bucket=bucket)
 
             if can_admit_evidence:
@@ -1902,7 +2055,7 @@ def open_paper_position(
                 _PAPER_ENTRY_BLOCKED_THROTTLE[throttle_key] = now
             return {"status": "blocked", "reason": "max_open_exceeded"}
 
-    trade_id = _generate_trade_id()
+    trade_id = decision_identity["trade_id"] if decision_identity is not None else _generate_trade_id()
     side_raw = signal.get("action", signal.get("side", "BUY"))
     side, side_raw_stored = _normalize_side(side_raw)
 
@@ -2097,6 +2250,9 @@ def open_paper_position(
         "entry_price": price,
         "entry_ts": ts,
         "size_usd": size_usd,
+        "paper_cost_contract_version": 1,
+        "paper_fee_round_trip_fraction": fee_fraction_at_entry,
+        "paper_slippage_round_trip_fraction": slippage_fraction_at_entry,
         "tp": tp_sl["tp"],
         "sl": tp_sl["sl"],
         "tp_pct_at_entry": tp_sl["tp_pct"],  # Store for diagnostics
@@ -2136,6 +2292,8 @@ def open_paper_position(
         # previously dropped here -- needed to route P0.8+ TREND positions
         # to dynamic_trend_exit_v1's exit hierarchy in update_paper_positions().
         "strategy_id": extra.get("strategy_id") if extra else None,
+        "source": paper_source or "rde_take",
+        "tp_sl_profile": extra.get("tp_sl_profile", "unknown") if extra else "unknown",
         "explore_sub_bucket": extra.get("explore_sub_bucket") if extra else "",  # P1.1i
         "original_decision": extra.get("original_decision") if extra else "TAKE",
         "reject_reason": extra.get("reject_reason") if extra else None,
@@ -2162,6 +2320,9 @@ def open_paper_position(
         "expected_move_src": extra.get("expected_move_src") if extra else None,
     }
 
+    if decision_identity is not None:
+        position.update(decision_identity)
+
     # P0.3F GUARD: Fail-closed check — all positions MUST have P0 metadata
     if "learning_source" not in position or position["learning_source"] is None:
         log.error(
@@ -2183,6 +2344,11 @@ def open_paper_position(
         return {"status": "blocked", "reason": "p0_metadata_incomplete"}
 
     with _POSITION_LOCK:
+        # Two callbacks may pass the first lookup concurrently. Claim only with
+        # the durable position insert under this same lock, before any open hook.
+        duplicate = _check_paper_decision_duplicate(decision_identity)
+        if duplicate:
+            return duplicate
         # P1.1AU (2026-08-19, defensive hardening -- NOT the fix for the
         # reported duplicate-trade symptom, see P1.1AV on
         # _check_exploration_exposure_caps() above for that): re-validate
@@ -2296,11 +2462,15 @@ def open_paper_position(
                 _PAPER_ENTRY_BLOCKED_THROTTLE[_race_throttle_key] = _race_now
             return {"status": "blocked", "reason": "max_open_exceeded"}
 
-        # C4: stamp the cooldown only now that every other check has been
-        # passed and the position is genuinely about to be inserted.
+        _POSITIONS[trade_id] = position
+        try:
+            _require_paper_state_save()
+        except OSError:
+            _POSITIONS.pop(trade_id, None)
+            return {"status": "blocked", "reason": "paper_state_save_failed"}
+        # Publish admission/cooldown/metrics only after the position is durable.
         if _unbucketed_admission_key is not None:
             _UNBUCKETED_LAST_ADMISSION[_unbucketed_admission_key] = _race_now
-        _POSITIONS[trade_id] = position
 
     log.warning(
         "[PAPER_ENTRY] symbol=%s side=%s price=%.8f size_usd=%.2f ev=%.4f score=%.3f reason=%s",
@@ -2349,9 +2519,6 @@ def open_paper_position(
     if paper_source == "training_sampler":
         _log_paper_train_quality_entry(position, signal)
 
-    # Persist state after opening position
-    _save_paper_state()
-
     # P1.1AT: Commit rate-cap slot ONLY after successful entry creation and persistence
     # This ensures rate-cap accounting reflects real paper training entries, not phantom attempts
     if paper_source == "training_sampler":
@@ -2360,9 +2527,6 @@ def open_paper_position(
             commit_training_sampler_rate_slot(now=ts)
         except Exception as e:
             log.warning("[PAPER_TRAIN_RATE_SLOT_COMMIT_ERROR] trade_id=%s err=%s", trade_id, str(e))
-
-    # Persist state after opening new position
-    _save_paper_state()
 
     return {
         "status": "opened",
@@ -2445,8 +2609,8 @@ def check_and_close_timeout_positions(now: Optional[float] = None) -> List[dict]
     # Close timed-out positions (outside lock to avoid deadlock)
     for trade_id, pos, age_s, effective_hold in positions_to_check:
         symbol = pos.get("symbol", "UNKNOWN")
-        last_price = pos.get("last_price", 0.0)
-        last_price_ts = pos.get("last_price_ts", 0.0)
+        last_price = _fresh_paper_exit_price(pos, now)
+        last_price_ts = _safe_float(pos.get("last_price_ts"), 0.0)
         price_age_s = now - last_price_ts if last_price_ts > 0 else float("inf")
 
         log.info(
@@ -2456,7 +2620,7 @@ def check_and_close_timeout_positions(now: Optional[float] = None) -> List[dict]
             pos.get("training_bucket", ""),
         )
 
-        if last_price and last_price > 0 and price_age_s <= _LAST_KNOWN_PRICE_MAX_AGE_S:
+        if last_price is not None:
             # Close with real last-known market price (V3.1: no entry_price fallback)
             try:
                 closed_trade = close_paper_position(
@@ -2481,9 +2645,14 @@ def check_and_close_timeout_positions(now: Optional[float] = None) -> List[dict]
             with _POSITION_LOCK:
                 if trade_id not in _POSITIONS:
                     continue
-                pos = _POSITIONS.pop(trade_id)
+                pos = dict(_POSITIONS[trade_id])
+            with _CLOSED_TRADES_LOCK:
+                if trade_id in _CLOSED_TRADES_THIS_SESSION:
+                    continue
+                _CLOSED_TRADES_THIS_SESSION.add(trade_id)
             closed_trade = {
                 **pos,
+                "trade_id": trade_id,
                 "exit_price": 0.0,
                 "exit_ts": now,
                 "exit_reason": "TIMEOUT_NO_PRICE",
@@ -2496,6 +2665,9 @@ def check_and_close_timeout_positions(now: Optional[float] = None) -> List[dict]
                 "weighted_pnl": 0.0,
                 "learning_skipped": True,
             }
+            _commit_paper_close_result(closed_trade, pos, {
+                "gross_pnl_pct": 0.0, "net_pnl_pct": 0.0, "outcome": "FLAT",
+            })
 
             # P1.1AP-G: Emit [PAPER_EXIT] for observability (before quality exit log)
             canonical_bucket = pos.get("bucket") or pos.get("training_bucket") or pos.get("explore_bucket") or "A_STRICT_TAKE"
@@ -2515,28 +2687,7 @@ def check_and_close_timeout_positions(now: Optional[float] = None) -> List[dict]
             # P1.1AJ: Emit quality exit for TIMEOUT_NO_PRICE (idempotent, all training positions)
             _log_quality_exit_once(closed_trade, pos, path="timeout_no_price")
 
-            # P0.2 regression fix (audit review 2026-07-16): do NOT feed
-            # TIMEOUT_NO_PRICE into canonical learning. These are quarantined
-            # FLAT non-trades (learning_skipped=True, no real fill price); the
-            # eligibility gate rejects them as "timeout_no_price_invalid" and the
-            # qualification path excludes them. Before P0.2, _learning_instance was
-            # a throwaway object so this call was harmless; now it is the get_learner()
-            # singleton, so recording here would inflate lifetime_n / rolling windows
-            # with FLAT non-trades (worst during WS slow-consumer bursts). Skip it.
-            if _learning_instance and not closed_trade.get("learning_skipped") \
-                    and closed_trade.get("exit_reason") != "TIMEOUT_NO_PRICE":
-                try:
-                    # record_close expects the full closed_trade dict
-                    _learning_instance.record_close(closed_trade)
-                    log.debug(f"[LEARNING_RECORD_CLOSE] trade_id={trade_id} symbol={symbol} reason={closed_trade.get('exit_reason')}")
-                except Exception as e:
-                    log.warning(f"[LEARNING_RECORD_CLOSE_ERROR] trade_id={trade_id} err={str(e)[:100]}")
-            elif _learning_instance:
-                log.debug(f"[LEARNING_RECORD_CLOSE_SKIP] trade_id={trade_id} reason=TIMEOUT_NO_PRICE quarantined (not canonical-learned)")
-            else:
-                log.error(f"[LEARNING_NOT_WIRED_TIMEOUT_PATH] _learning_instance is None for {trade_id}! Learning disabled.")
-
-            _save_paper_state()
+            # No-price quarantines are durable tombstones, never learning samples.
             closed_trades.append(closed_trade)
 
     return closed_trades
@@ -2701,6 +2852,8 @@ def update_paper_positions(
     Returns:
         list of closed trade dicts
     """
+    if not isinstance(ts, (int, float)) or not math.isfinite(ts):
+        return []
     closed_trades = []
 
     # V10.18 DEBUG: Log call frequency
@@ -2714,18 +2867,7 @@ def update_paper_positions(
         update_paper_positions._last_log = ts
 
     with _POSITION_LOCK:
-        # V10.18 FIX: Load orphaned positions from JSON if _POSITIONS is empty
-        # This handles bot restarts where positions persist in JSON but not in memory
-        if not _POSITIONS and _STATE_FILE and os.path.exists(_STATE_FILE):
-            try:
-                with open(_STATE_FILE, 'r') as f:
-                    orphaned = json.load(f)
-                    for pos_id, pos_data in orphaned.items():
-                        _POSITIONS[pos_id] = pos_data
-                    log.info(f"[V10.18_ORPHAN_LOAD] Loaded {len(orphaned)} positions from JSON")
-            except Exception as e:
-                log.warning(f"[V10.18_ORPHAN_LOAD_ERROR] {e}")
-
+        # Startup owns state loading; an empty book is a valid runtime state.
         # CYCLE#15 FIX: Sync TP/SL bands on every tick with current env override
         # V10.27 CYCLE 24 FIX: Shrink to 40/30 bps (0.4%/0.3%) — reachable in 600s hold window
         # Commit c4b03ba: "Shrink TP/SL floors to fit 180s hold window (0.4%/0.3%)"
@@ -2749,9 +2891,15 @@ def update_paper_positions(
         _raw_price = symbol_prices.get(symbol)
         if isinstance(_raw_price, (tuple, list)):
             _raw_price = _raw_price[0] if _raw_price else None
-        current_price = _safe_float(_raw_price, 0.0) or _safe_float(pos.get("last_price"), 0.0)
+        current_price = _safe_float(_raw_price, 0.0)
+        has_current_quote = math.isfinite(current_price) and current_price > 0
+        if not has_current_quote:
+            last_price_ts = _safe_float(pos.get("last_price_ts"), 0.0)
+            if not math.isfinite(last_price_ts) or not 0 <= ts - last_price_ts <= _LAST_KNOWN_PRICE_MAX_AGE_S:
+                continue
+            current_price = _safe_float(pos.get("last_price"), 0.0)
 
-        if not current_price or current_price <= 0:
+        if not math.isfinite(current_price) or current_price <= 0:
             log.debug(f"[PRICE_SKIP] {symbol} current_price={current_price} raw={_raw_price} symbol_prices.has={symbol in symbol_prices}")
             continue  # No valid price, skip
 
@@ -2760,7 +2908,9 @@ def update_paper_positions(
         with _POSITION_LOCK:
             if trade_id in _POSITIONS:
                 _POSITIONS[trade_id]["last_price"] = current_price
-                _POSITIONS[trade_id]["last_price_ts"] = ts
+                # Reusing a cached quote must not renew its freshness.
+                if has_current_quote:
+                    _POSITIONS[trade_id]["last_price_ts"] = ts
                 # Update extremes AND record when each was FIRST reached (audit F8:
                 # the ordering of the favorable vs adverse extreme is what makes a
                 # TP/SL counterfactual honest). Observability only — no exit logic.
@@ -2777,10 +2927,8 @@ def update_paper_positions(
         age_s = ts - pos["entry_ts"]
         side = pos.get("side", "BUY")
 
-        # V10.19 FIX: Use timeout_s directly for timeout decisions
-        # timeout_s respects PAPER_MAX_POSITION_AGE_S env var (600s)
-        # max_hold_s is legacy training cap and should NOT control timeout
-        timeout_s = pos.get("timeout_s", _MAX_AGE_S)
+        # Tick exits and the timeout scanner must apply the same hold limit.
+        timeout_s = _effective_paper_hold_s(pos)
 
         # 2026-08-18 (_workspace/36): trend_cost_aware_v1-sourced P0.8+
         # positions route through dynamic_trend_exit_v1's purpose-built
@@ -2958,9 +3106,12 @@ def _is_eligible_canonical_paper_learning_trade(pos: dict, pnl_data: dict, close
     # Invalid/stale/no-price outcomes excluded
     if closed_trade.get("exit_reason") == "TIMEOUT_NO_PRICE":
         return False, "timeout_no_price_invalid"
+    if closed_trade.get("learning_skipped"):
+        return False, "learning_skipped"
 
     # Shadow-only trades excluded
-    if closed_trade.get("learning_shadow_skip") or closed_trade.get("shadow_only"):
+    if (closed_trade.get("learning_shadow_skip") or closed_trade.get("shadow_only")
+            or closed_trade.get("learning_shadow_only")):
         return False, "shadow_only_excluded"
 
     # All checks passed
@@ -3132,14 +3283,6 @@ def _safe_bucket_metrics_update_for_paper_trade(raw_trade: dict) -> bool:
         return False
 
 
-def _safe_float(v, default=0.0):
-    """P1.1T: Type-safe float conversion."""
-    try:
-        if v is None:
-            return default
-        return float(v)
-    except (TypeError, ValueError):
-        return default
 
 
 def _record_adaptive_learning_close(closed_trade: dict, pos: dict, pnl_data: dict) -> None:
@@ -3169,19 +3312,13 @@ def _record_adaptive_learning_close(closed_trade: dict, pos: dict, pnl_data: dic
             mfe_pct = ((entry_price - min_seen) / entry_price * 100.0) if entry_price > 0 else 0.0
             mae_pct = ((entry_price - max_seen) / entry_price * 100.0) if entry_price > 0 else 0.0
 
-        # Build trade dict for adaptive learning
+        # The journal close is authoritative; retain entry provenance and every
+        # eligibility flag instead of rebuilding a permissive partial record.
         trade_data = {
-            "trade_id": closed_trade.get("trade_id", ""),
-            "symbol": closed_trade.get("symbol", "UNKNOWN"),
-            "regime": closed_trade.get("regime", "UNKNOWN"),
-            "side": closed_trade.get("side", "BUY"),
-            "net_pnl_pct": _safe_float(closed_trade.get("net_pnl_pct"), 0.0),
-            "outcome": closed_trade.get("outcome", "FLAT"),
-            "learning_source": closed_trade.get("learning_source", "paper_training_sampler"),
+            **pos,
+            **closed_trade,
             "mfe_pct": mfe_pct,
             "mae_pct": mae_pct,
-            "exit_reason": closed_trade.get("exit_reason", "UNKNOWN"),
-            "training_bucket": pos.get("training_bucket", ""),
         }
 
         learner = get_learner()
@@ -3196,128 +3333,111 @@ def _record_adaptive_learning_close(closed_trade: dict, pos: dict, pnl_data: dic
         )
 
 
-def close_paper_position(
-    position_id: str,
-    price: float,
-    ts: float,
-    reason: str,
-) -> Optional[dict]:
-    """Close a paper position and produce closed trade dict.
+def _paper_close_journal():
+    from pathlib import Path
+    from src.services.paper_close_journal import PaperCloseJournal
+    return PaperCloseJournal(Path(_STATE_FILE).with_suffix(".closes.sqlite"))
 
-    Args:
-        position_id: Trade ID to close
-        price: Exit price (MUST be real)
-        ts: Exit timestamp
-        reason: Exit reason (TP, SL, TIMEOUT, MANUAL, etc.)
 
-    Returns:
-        dict: Closed trade with all canonical fields, or None if not found
-    """
-    if not price or price <= 0:
-        log.error("[PAPER_EXIT_BLOCKED] trade_id=%s reason=invalid_price", position_id)
-        return None
+def _block_paper_state_on_close_error(trade_id: str, error: Exception) -> None:
+    global _PAPER_STATE_INITIALIZED, _PAPER_STATE_STATUS
+    _PAPER_STATE_INITIALIZED = False
+    _PAPER_STATE_STATUS = "FAILED"
+    log.error("[PAPER_CLOSE_RECOVERY_REQUIRED] trade_id=%s error=%s", trade_id, error)
 
-    # P0 FIX #2: Dedup check FIRST (before any processing)
-    # Must check BEFORE accessing position to fail fast on duplicate close attempts
-    with _CLOSED_TRADES_LOCK:
-        if position_id in _CLOSED_TRADES_THIS_SESSION:
-            log.debug(f"[PAPER_CLOSE_DEDUPE] trade_id={position_id} already processed, skipping")
-            return None
-        # Mark as being processed (added back to set after position read succeeds)
 
-    # P0 FIX #1: Do NOT pop position yet - read-only access first
-    # Position removal must happen AFTER all processing succeeds to prevent loss on exception
+def _project_journal_close_to_cache(journal, entry: dict) -> None:
+    """The local cache is an idempotent projection of the immutable journal."""
+    if entry["cache_done"]:
+        return
+    closed_trade = entry["closed_trade"]
+    if not closed_trade.get("quarantined") and not closed_trade.get("learning_skipped"):
+        from src.services.local_persistent_cache import save_closed_trade
+        if save_closed_trade(closed_trade) is not True:
+            raise OSError("Closed trade cache write was not acknowledged")
+    journal.cache_written(entry["trade_id"])
+    entry["cache_done"] = 1
+
+
+def _finalize_journal_close(journal, entry: dict) -> None:
+    from src.services.paper_close_journal import CloseDeliveryUncertain
+    trade_id = entry["trade_id"]
+    # Financial data is durable before any learning hook or caller callback.
+    _project_journal_close_to_cache(journal, entry)
     with _POSITION_LOCK:
-        if position_id not in _POSITIONS:
-            return None
-        pos = _POSITIONS[position_id]  # Read-only, do not pop yet
-
-    # V10.26 FIX: Mark as closed IMMEDIATELY after position read to prevent race conditions
-    # This prevents concurrent close_paper_position calls from processing same position twice
+        removed = _POSITIONS.pop(trade_id, None)
+        if removed is not None:
+            _require_paper_state_save()
     with _CLOSED_TRADES_LOCK:
-        _CLOSED_TRADES_THIS_SESSION.add(position_id)
+        _CLOSED_TRADES_THIS_SESSION.add(trade_id)
 
-    log.info(
-        "[PAPER_CLOSE_PATH] trade_id=%s symbol=%s reason=%s",
-        position_id,
-        pos["symbol"],
-        reason,
-    )
-
-    # P1.1AP-G: Ensure all required fields for PnL calculation exist
-    # Normalize legacy positions that may be missing these fields
-    side = pos.get("side") or pos.get("action") or "BUY"
-    entry_price = _safe_float(pos.get("entry_price") or pos.get("entry"), 0.0)
-    size_usd = _safe_float(pos.get("size_usd") or pos.get("final_size_usd"), 10.0)
-
-    # Calculate PnL
-    pnl_data = _calculate_pnl(
-        side=side,
-        entry_price=entry_price,
-        exit_price=price,
-        size_usd=size_usd,
-    )
-
-    duration_s = ts - _safe_float(pos.get("entry_ts"), ts)
-
-    # V10.22: Calculate net PnL in USD for caching
-    net_pnl_usd = (pnl_data["net_pnl_pct"] / 100.0) * size_usd
-
-    closed_trade = {
-        **pos,
-        "trade_id": position_id,  # V10.15l: Explicit trade ID for logging
-        "side": side,  # C8 (dashboard_audit 2026-07-14): normalized direction for persistence
-        "exit_price": price,
-        "exit_ts": ts,
-        "exit_reason": reason,
-        "duration_s": duration_s,
-        "hold_s": duration_s,  # V10.48: Add hold_s field for dashboard (was missing, causing 0 display)
-        "pnl_pct": pnl_data["net_pnl_pct"],  # C8: alias so save_closed_trade persists side-aware net pnl_pct (column was NULL)
-        "gross_pnl_pct": pnl_data["gross_pnl_pct"],
-        "fee_pct": pnl_data["fee_pct"],
-        "slippage_pct": pnl_data["slippage_pct"],
-        "net_pnl_pct": pnl_data["net_pnl_pct"],
-        "net_pnl_usd": net_pnl_usd,  # V10.22: For cache/dashboard
-        "pnl_usd": net_pnl_usd,      # V10.22: Alias for compatibility
-        "outcome": pnl_data["outcome"],
-        "unit_pnl": net_pnl_usd,
-        "weighted_pnl": net_pnl_usd,
-        "win": 1 if net_pnl_usd > 0 else 0,  # V10.22: For cache
-    }
-
-    # Audit F8: attach the gross MFE/MAE excursion contract (explicit units +
-    # extreme-ordering timestamps) so an offline TP/SL counterfactual is possible.
-    # Observability only — no exit/cost/strategy effect.
+    if entry["stage"] == "done":
+        return
+    if entry["stage"] != "prepared":
+        raise CloseDeliveryUncertain(
+            "Interrupted close hooks need reconciliation before new entries: " + trade_id)
+    journal.start_effects(trade_id)
     try:
-        from src.services.trade_excursion import compute_excursion
-        closed_trade.update(compute_excursion(
-            closed_trade.get("side", pos.get("side", "BUY")),
-            pos.get("entry_price"), pos.get("max_seen"), pos.get("min_seen"),
-            entry_ts=pos.get("entry_ts"),
-            max_seen_ts=pos.get("max_seen_ts"), min_seen_ts=pos.get("min_seen_ts"),
-        ))
-    except Exception:
-        pass
+        if not (entry["closed_trade"].get("quarantined") or entry["closed_trade"].get("learning_skipped")):
+            _apply_paper_close_effects(entry["closed_trade"], entry["position"], entry["pnl"])
+        journal.finish_effects(trade_id)
+    except Exception as exc:
+        # A failed marker write is uncertain too: hooks may already have run.
+        try:
+            journal.mark_uncertain(trade_id, type(exc).__name__)
+        except Exception:
+            pass
+        raise
 
-    # P1.1AP-E: Stale position quarantine — check BEFORE all quality/econ/learning logs
-    is_stale, stale_reason = _is_stale_paper_position(pnl_data, pos["entry_price"], price, pos)
-    if is_stale:
-        log.warning(
-            "[PAPER_POSITION_QUARANTINED] trade_id=%s symbol=%s side=%s entry=%.8f exit=%.8f net_pnl_pct=%.4f reason=%s",
-            position_id,
-            pos["symbol"],
-            pos["side"],
-            pos["entry_price"],
-            price,
-            pnl_data["net_pnl_pct"],
-            stale_reason,
-        )
-        # Mark trade as quarantined so downstream handlers (e.g., _save_paper_trade_closed) skip learning updates
-        closed_trade["quarantined"] = True
-        # Skip all quality/econ/learning logs and return early
-        _save_paper_state()
-        return closed_trade
 
+def _recover_paper_closes() -> None:
+    """Recover committed results; never repeat an ambiguous legacy hook batch."""
+    journal = _paper_close_journal()
+    errors = []
+    for entry in journal.pending():
+        try:
+            _finalize_journal_close(journal, entry)
+        except Exception as exc:
+            _block_paper_state_on_close_error(entry["trade_id"], exc)
+            errors.append(entry["trade_id"])
+    if errors:
+        raise RuntimeError("Paper close recovery incomplete: " + ", ".join(errors[:10]))
+
+
+def _commit_paper_close_result(closed_trade: dict, pos: dict, pnl_data: dict) -> None:
+    position_id = closed_trade["trade_id"]
+    try:
+        journal = _paper_close_journal()
+        entry = journal.prepare(closed_trade, pos, pnl_data)
+        _finalize_journal_close(journal, entry)
+    except Exception as exc:
+        _block_paper_state_on_close_error(position_id, exc)
+        # A failed prepare has no side effects. A committed prepare is the
+        # immutable result; keep its session claim until explicit recovery.
+        try:
+            if _paper_close_journal().get(position_id) is None:
+                with _CLOSED_TRADES_LOCK:
+                    _CLOSED_TRADES_THIS_SESSION.discard(position_id)
+        except Exception:
+            pass
+        raise
+
+
+def _apply_paper_close_effects(closed_trade: dict, pos: dict, pnl_data: dict) -> None:
+    """Deliver the legacy hooks only after the journal claim is committed.
+
+    These hooks are not a single transaction. An interrupted batch remains
+    explicitly uncertain in the journal and is never automatically replayed.
+    """
+    position_id = closed_trade["trade_id"]
+    price = closed_trade["exit_price"]
+    ts = closed_trade["exit_ts"]
+    reason = closed_trade["exit_reason"]
+    duration_s = closed_trade["duration_s"]
+    if pos.get("paper_source") in ELIGIBLE_PAPER_SOURCES:
+        eligible, skip_reason = _is_eligible_canonical_paper_learning_trade(pos, pnl_data, closed_trade)
+    else:
+        eligible, skip_reason = False, "paper_source_not_admitted"
     # P1.1AF: Log canonical bucket field (set from training_bucket or explore_bucket)
     canonical_bucket = pos.get("bucket") or pos.get("training_bucket") or pos.get("explore_bucket") or "A_STRICT_TAKE"
 
@@ -3345,6 +3465,7 @@ def close_paper_position(
         v5_bridge = _get_v5_bridge()
         if v5_bridge:
             from src.services.v5_legacy_bridge.event_models import LegacyPaperCloseEvent
+            from src.services.v5_legacy_bridge.learning_bridge import build_close_metadata
             size_usd = _safe_float(pos.get("size_usd") or pos.get("final_size_usd"), 10.0)
             net_pnl = (pnl_data["net_pnl_pct"] / 100.0) * size_usd
             close_event = LegacyPaperCloseEvent(
@@ -3360,10 +3481,10 @@ def close_paper_position(
                 net_pnl=net_pnl,
                 net_pnl_pct=pnl_data.get("net_pnl_pct", 0.0),
                 duration_seconds=int(duration_s),
-                learning_eligible=not pos.get("quarantined", False),
-                readiness_eligible=False,  # Will be determined by learning bridge
+                learning_eligible=eligible,
+                readiness_eligible=eligible and bool(pos.get("readiness_eligible", False)),
                 real_orders_allowed=False,
-                metadata={"paper_source": pos.get("paper_source", "unknown")},
+                metadata=build_close_metadata(closed_trade, pos),
             )
             v5_bridge.record_close(close_event)
     except Exception as e:
@@ -3401,23 +3522,18 @@ def close_paper_position(
     # for all gated (cold-state) admits, which orphaned these hooks. Widen to both labels.
     # NOTE: strict-EV "normal_rde_take" / "paper_adaptive_recovery" closes are still NOT
     # covered here — revisit when segments graduate to strict EV (see review follow-up).
-    if pos.get("paper_source") in ("training_sampler", "paper_evidence_collection"):
-        _safe_learning_update_for_paper_trade(pos, pnl_data)
-
     # P1.1AP-N: Record canonical close for adaptive learning (rolling metrics + policy adaptation)
     # P1.1AP-N1: Use authoritative eligibility predicate to exclude D_NEG and other ineligible rows
-    if pos.get("paper_source") in ("training_sampler", "paper_evidence_collection"):
-        eligible, skip_reason = _is_eligible_canonical_paper_learning_trade(pos, pnl_data, closed_trade)
-        if eligible:
-            _record_adaptive_learning_close(closed_trade, pos, pnl_data)
-        elif skip_reason == "d_neg_control_shadow_excluded":
-            # Debug log only for D_NEG (non-spammy, control diagnostics allowed)
-            log.debug(
-                "[PAPER_ADAPTIVE_LEARNING_SKIP] trade_id=%s bucket=%s reason=%s",
-                closed_trade.get("trade_id", ""),
-                closed_trade.get("bucket", "UNKNOWN"),
-                skip_reason,
-            )
+    if eligible:
+        _safe_learning_update_for_paper_trade(pos, pnl_data)
+        _record_adaptive_learning_close(closed_trade, pos, pnl_data)
+    elif skip_reason == "d_neg_control_shadow_excluded":
+        log.debug(
+            "[PAPER_ADAPTIVE_LEARNING_SKIP] trade_id=%s bucket=%s reason=%s",
+            closed_trade.get("trade_id", ""),
+            closed_trade.get("bucket", "UNKNOWN"),
+            skip_reason,
+        )
 
     # P1.1Q: Update bucket metrics with safe adapter
     _safe_bucket_metrics_update_for_paper_trade(closed_trade)
@@ -3429,7 +3545,7 @@ def close_paper_position(
     if os.getenv("PAPER_CANONICAL_PIPELINE", "off").strip().lower() == "shadow":
         try:
             from src.services.paper_close_pipeline import run_shadow
-            if pos.get("paper_source") in ("training_sampler", "paper_evidence_collection"):
+            if pos.get("paper_source") in ELIGIBLE_PAPER_SOURCES:
                 _old_elig, _old_reason = _is_eligible_canonical_paper_learning_trade(
                     pos, pnl_data, closed_trade)
             else:
@@ -3449,9 +3565,6 @@ def close_paper_position(
     # trade_executor.py:1662, deduped via INSERT OR REPLACE on trade_id). No
     # behavior change: this branch never executed.
 
-    # Persist state after closing position
-    _save_paper_state()
-
     # P1.1AG: Check if we should log summary
     _maybe_log_paper_quality_summary()
 
@@ -3464,34 +3577,135 @@ def close_paper_position(
         )
         _log_quality_exit_once(closed_trade, pos, path="fallback")
 
-    # P0 FIX #1: Remove position from active ONLY after all processing succeeds
-    # This ensures position survives any exception and can be retried
-    with _POSITION_LOCK:
-        _POSITIONS.pop(position_id, None)
-
-    # V10.17 FIX: Persist state after removal so JSON file reflects actual open positions
-    _save_paper_state()
-
     # V10.27: Update canonical_state with win/loss count for persistent WR calculation
     try:
-        from src.services.canonical_state import increment_trades_won, increment_trades_lost
-        if net_pnl_usd >= 0.0001:
-            increment_trades_won()
-        else:
-            increment_trades_lost()
+        from src.services.canonical_state import record_trade_outcome
+        record_trade_outcome(pnl_data["outcome"])
     except Exception as e:
         log.error(f"[CANONICAL_UPDATE_ERROR] Failed to update trade counts: {e}")
 
-    # P0.2 (audit 2026-07-16): the former second record path here
-    #     _learning_instance.record_close(closed_trade)
-    # double-counted every eligible close. The canonical, eligibility-gated recorder
-    # is `_record_adaptive_learning_close(...)` above (which routes through the
-    # get_learner() singleton and correctly excludes D_NEG control shadows). Recording
-    # a second time — especially the raw, ungated closed_trade — corrupted lifetime_n /
-    # rolling windows / PF / WR / expectancy, so this redundant path is removed.
-    # record_close() also now dedupes by trade_id as a defense-in-depth safety net.
 
+
+def close_paper_position(
+    position_id: str,
+    price: float,
+    ts: float,
+    reason: str,
+) -> Optional[dict]:
+    """Close a paper position and produce closed trade dict.
+
+    Args:
+        position_id: Trade ID to close
+        price: Exit price (MUST be real)
+        ts: Exit timestamp
+        reason: Exit reason (TP, SL, TIMEOUT, MANUAL, etc.)
+
+    Returns:
+        dict: Closed trade with all canonical fields, or None if not found
+    """
+    if not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
+        log.error("[PAPER_EXIT_BLOCKED] trade_id=%s reason=invalid_price", position_id)
+        return None
+
+    # P0 FIX #2: Dedup check FIRST (before any processing)
+    # Must check BEFORE accessing position to fail fast on duplicate close attempts
+    with _CLOSED_TRADES_LOCK:
+        if position_id in _CLOSED_TRADES_THIS_SESSION:
+            log.debug(f"[PAPER_CLOSE_DEDUPE] trade_id={position_id} already processed, skipping")
+            return None
+        # Mark as being processed (added back to set after position read succeeds)
+
+    # P0 FIX #1: Do NOT pop position yet - read-only access first
+    # Position removal must happen AFTER all processing succeeds to prevent loss on exception
+    with _POSITION_LOCK:
+        if position_id not in _POSITIONS:
+            return None
+        pos = dict(_POSITIONS[position_id])
+
+    log.info(
+        "[PAPER_CLOSE_PATH] trade_id=%s symbol=%s reason=%s",
+        position_id,
+        pos["symbol"],
+        reason,
+    )
+
+    # P1.1AP-G: Ensure all required fields for PnL calculation exist
+    # Normalize legacy positions that may be missing these fields
+    side = pos.get("side") or pos.get("action") or "BUY"
+    entry_price = _safe_float(pos.get("entry_price") or pos.get("entry"), 0.0)
+    size_usd = _safe_float(pos.get("size_usd") or pos.get("final_size_usd"), 10.0)
+
+    # Calculate PnL
+    try:
+        if not math.isfinite(ts) or ts < _safe_float(pos.get("entry_ts"), ts):
+            raise ValueError("Invalid close timestamp")
+        fee_fraction, slippage_fraction = _paper_cost_fractions(pos)
+        pnl_data = _calculate_pnl(
+            side=side, entry_price=entry_price, exit_price=price, size_usd=size_usd,
+            fee_pct=fee_fraction, slippage_pct=slippage_fraction,
+        )
+    except (ValueError, TypeError) as exc:
+        log.error("[PAPER_EXIT_BLOCKED] trade_id=%s reason=invalid_position err=%s", position_id, exc)
+        return None
+
+    duration_s = ts - _safe_float(pos.get("entry_ts"), ts)
+
+    # V10.22: Calculate net PnL in USD for caching
+    net_pnl_usd = (pnl_data["net_pnl_pct"] / 100.0) * size_usd
+
+    closed_trade = {
+        **pos,
+        "trade_id": position_id,  # V10.15l: Explicit trade ID for logging
+        "side": side,  # C8 (dashboard_audit 2026-07-14): normalized direction for persistence
+        "exit_price": price,
+        "exit_ts": ts,
+        "exit_reason": reason,
+        "duration_s": duration_s,
+        "hold_s": duration_s,  # V10.48: Add hold_s field for dashboard (was missing, causing 0 display)
+        "pnl_pct": pnl_data["net_pnl_pct"],  # C8: alias so save_closed_trade persists side-aware net pnl_pct (column was NULL)
+        "gross_pnl_pct": pnl_data["gross_pnl_pct"],
+        "fee_pct": pnl_data["fee_pct"],
+        "slippage_pct": pnl_data["slippage_pct"],
+        "net_pnl_pct": pnl_data["net_pnl_pct"],
+        "net_pnl_usd": net_pnl_usd,  # V10.22: For cache/dashboard
+        "pnl_usd": net_pnl_usd,      # V10.22: Alias for compatibility
+        "outcome": pnl_data["outcome"],
+        "unit_pnl": net_pnl_usd,
+        "weighted_pnl": net_pnl_usd,
+        "win": 1 if pnl_data["outcome"] == "WIN" else 0,
+    }
+
+    # Audit F8: attach the gross MFE/MAE excursion contract (explicit units +
+    # extreme-ordering timestamps) so an offline TP/SL counterfactual is possible.
+    # Observability only — no exit/cost/strategy effect.
+    try:
+        from src.services.trade_excursion import compute_excursion
+        closed_trade.update(compute_excursion(
+            closed_trade.get("side", pos.get("side", "BUY")),
+            pos.get("entry_price"), pos.get("max_seen"), pos.get("min_seen"),
+            entry_ts=pos.get("entry_ts"),
+            max_seen_ts=pos.get("max_seen_ts"), min_seen_ts=pos.get("min_seen_ts"),
+        ))
+    except Exception:
+        pass
+
+    # Journal quarantines too: a restart must not resurrect stale positions.
+    is_stale, stale_reason = _is_stale_paper_position(pnl_data, pos["entry_price"], price, pos)
+    if is_stale:
+        closed_trade["quarantined"] = True
+        closed_trade["quarantine_reason"] = stale_reason
+        log.warning("[PAPER_POSITION_QUARANTINED] trade_id=%s reason=%s", position_id, stale_reason)
+
+    # Claim after validation and result construction. Re-check atomically:
+    # another closer may have finished while we read or calculated the result.
+    with _CLOSED_TRADES_LOCK:
+        if position_id in _CLOSED_TRADES_THIS_SESSION:
+            return None
+        _CLOSED_TRADES_THIS_SESSION.add(position_id)
+
+    _commit_paper_close_result(closed_trade, pos, pnl_data)
     return closed_trade
+
 
 
 def get_paper_open_positions() -> list[dict]:
@@ -4530,30 +4744,35 @@ def _log_paper_train_quality_exit(closed_trade: dict, position: dict) -> None:
 _PAPER_STATE_INITIALIZED = False
 
 
-def _init_paper_state_once() -> None:
-    """Initialize paper state once at module load time.
-
-    Called at module bottom after all helper functions are defined.
-    Prevents NameError for _reconcile_stale_paper_positions() and other helpers.
-    """
-    global _PAPER_STATE_INITIALIZED
-    log.info("[INIT_PAPER_STATE_CALLED] _PAPER_STATE_INITIALIZED=%s", _PAPER_STATE_INITIALIZED)
-    if _PAPER_STATE_INITIALIZED:
-        return
-    _PAPER_STATE_INITIALIZED = True
-    try:
-        log.info("[INIT_PAPER_STATE_LOADING] About to call _load_paper_state()")
-        _load_paper_state()
-    except Exception as e:
-        log.exception("[PAPER_STATE_LOAD_ERROR] source=%s err=%s", _STATE_FILE, e)
+def _init_paper_state_once() -> bool:
+    """Load state once after success; failed attempts remain retryable."""
+    global _PAPER_STATE_INITIALIZED, _PAPER_STATE_STATUS
+    with _PAPER_INIT_LOCK:
+        if _PAPER_STATE_INITIALIZED and _PAPER_STATE_STATUS in {"LOADED", "SUBSCRIBING", "READY"}:
+            return True
+        _PAPER_STATE_INITIALIZED = False
+        _PAPER_STATE_STATUS = "LOADING"
+        try:
+            _load_paper_state()
+            _recover_paper_closes()
+        except Exception as exc:
+            _PAPER_STATE_STATUS = "FAILED"
+            log.exception("[PAPER_STATE_LOAD_ERROR] source=%s err=%s", _STATE_FILE, exc)
+            return False
+        _PAPER_STATE_INITIALIZED = True
+        _PAPER_STATE_STATUS = "LOADED"
+        return True
 
 
 # P0.6 FIX: Wire signal_created event to P0 gate
 # Previously signals were published but no subscriber existed,
 # so P0 gate was NEVER invoked and trades never opened.
 def _on_signal_created(signal: dict) -> None:
-    """Handle signal_created event from signal_generator."""
+    """Observe evaluated signals; execution belongs to trade_executor only."""
     if not signal or signal.get("action") == "HOLD":
+        return
+    from src.services import shadow_excursion_recorder as _shadow
+    if not _shadow.enabled():
         return
 
     symbol = signal.get("symbol", "")
@@ -4627,36 +4846,6 @@ def _on_signal_created(signal: dict) -> None:
                     signal["__paper_handled"] = True
                     return
 
-            log.info("[SIGNAL_OPENING] %s %s price=%s ts=%s", symbol, action, price, ts)
-            _open_result = open_paper_position(
-                signal=signal,
-                price=price,
-                ts=ts,
-                reason="P0_GATE",
-                extra={"p0_decision": decision.reason}
-            )
-            # Mark signal as handled by paper regardless of outcome -- the
-            # paper routing logic already made a final decision (open OR
-            # block) for this signal, so RDE must not also try it.
-            signal["__paper_handled"] = True
-            # C2 (reviewer-agent, cycle 110 review): this used to log
-            # unconditional "SUCCESS" even when open_paper_position()
-            # returned status="blocked" (e.g. P1.1AW's unbucketed_admission_
-            # cooldown, or any other admission-time guard) -- with
-            # [PAPER_ENTRY_BLOCKED_RACE] throttled to once/60s
-            # (_PAPER_ENTRY_BLOCKED_TTL), a misleading SUCCESS log on every
-            # single blocked candidate made it impossible to verify from
-            # journalctl alone whether a guard like P1.1AW was actually
-            # firing post-deploy.
-            if isinstance(_open_result, dict) and _open_result.get("status") == "opened":
-                log.info("[SIGNAL_OPENED] %s %s SUCCESS", symbol, action)
-            else:
-                log.info(
-                    "[SIGNAL_BLOCKED] %s %s status=%s reason=%s",
-                    symbol, action,
-                    (_open_result or {}).get("status", "unknown"),
-                    (_open_result or {}).get("reason", "unknown"),
-                )
     except Exception as e:
         log.exception("[SIGNAL_HANDLER_ERROR] %s %s: %s", symbol, action, e)
 
@@ -4687,35 +4876,24 @@ def _on_signal_created(signal: dict) -> None:
 _PAPER_TRADE_EXECUTOR_SUBSCRIBED = False
 
 
-def initialize_paper_trade_executor() -> None:
-    """Explicit, idempotent runtime initialization -- call once from the
-    authoritative startup lifecycle (bot2/main.py). Never call this from
-    module import, a test fixture default, or any other implicit trigger.
-
-    Performs, in order:
-    1. Live event-bus subscription (signal_created -> _on_signal_created)
-       -- previously happened unconditionally at import time.
-    2. One-time paper-position state load + stale-position reconciliation
-       (_init_paper_state_once(), itself still guarded by
-       _PAPER_STATE_INITIALIZED) -- previously happened unconditionally at
-       import time, including inside test processes that only meant to
-       import a function reference.
-    """
-    global _PAPER_TRADE_EXECUTOR_SUBSCRIBED
-    if not _PAPER_TRADE_EXECUTOR_SUBSCRIBED:
-        subscribe_once("signal_created", _on_signal_created)
-        _PAPER_TRADE_EXECUTOR_SUBSCRIBED = True
-        log.info("[PAPER_TRADE_EXECUTOR_INIT] subscribed to signal_created")
-
-    # Exception handling deliberately matches the ORIGINAL module-bottom
-    # code's behavior exactly (catch, log, do not propagate) -- this patch
-    # is scoped to STATE-01 (import-time side effects) only. Whether a
-    # state-load failure should instead halt startup is a separate,
-    # legitimate question (OPS-02 territory) intentionally not bundled
-    # into this change.
-    try:
-        log.info("[PAPER_TRADE_EXECUTOR_INIT] initializing paper state")
-        _init_paper_state_once()
-        log.info("[PAPER_TRADE_EXECUTOR_INIT] paper state initialized")
-    except Exception as e:
-        log.exception("[PAPER_TRADE_EXECUTOR_INIT_ERROR] %s", e)
+def initialize_paper_trade_executor() -> bool:
+    """Publish READY only after state load and both observer subscriptions succeed."""
+    global _PAPER_STATE_STATUS, _PAPER_TRADE_EXECUTOR_SUBSCRIBED
+    with _PAPER_INIT_LOCK:
+        if _PAPER_STATE_STATUS == "READY" and _PAPER_TRADE_EXECUTOR_SUBSCRIBED:
+            return True
+        if not _init_paper_state_once():
+            return False
+        try:
+            _PAPER_STATE_STATUS = "SUBSCRIBING"
+            if not _PAPER_TRADE_EXECUTOR_SUBSCRIBED:
+                subscribe_once("signal_created", _on_signal_created)
+                subscribe_once("signal_rejected", _on_signal_created)
+                _PAPER_TRADE_EXECUTOR_SUBSCRIBED = True
+            _PAPER_STATE_STATUS = "READY"
+            return True
+        except Exception as exc:
+            _PAPER_STATE_STATUS = "FAILED"
+            _PAPER_TRADE_EXECUTOR_SUBSCRIBED = False
+            log.exception("[PAPER_TRADE_EXECUTOR_INIT_ERROR] %s", exc)
+            return False

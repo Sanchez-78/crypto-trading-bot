@@ -4,7 +4,8 @@ CryptoMaster Modern Web Dashboard (V10.25)
 Complete responsive dashboard with live metrics and charts
 """
 
-from flask import Flask, render_template_string, jsonify
+from flask import Flask, render_template_string, jsonify, send_file
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import sqlite3
 import json
 import time
@@ -115,12 +116,15 @@ def _closed_trades_from_rolling(rolling, limit=30):
             parts = seg.split(':')
             ts = next((x for x in e if isinstance(x, (int, float)) and x > 1e9), 0)
             exit_iso = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z') if ts else ''
+            from src.services.exit_taxonomy import describe_trade
+            stored_side = parts[2] if len(parts) > 2 and parts[2] else None
             out.append({
                 'trade_id': '', 'symbol': parts[0] if parts and parts[0] else '?',
-                'side': parts[2] if len(parts) > 2 else 'BUY',
+                'side': stored_side or 'BUY',   # documented default; `direction` says UNKNOWN
                 'entry_price': 0, 'exit_price': 0,
                 'pnl_pct': round(float(pnl), 4), 'pnl_usd': 0.0,
                 'reason': outcome, 'exit_reason': outcome,
+                **describe_trade(stored_side, None, None, None),
                 'hold_s': 0, 'regime': parts[1] if len(parts) > 1 else 'UNKNOWN',
                 'win': 1 if outcome == 'WIN' else 0,
                 'exit_time': int(ts),
@@ -266,7 +270,8 @@ def get_live_metrics_from_cache():
         # --- Per-session detail from cache.sqlite (may be empty after restart) ---
         session_n = 0
         session_net = 0.0
-        exits = {'tp': 0, 'sl': 0, 'scratch': 0, 'stagnation': 0, 'timeout': 0}
+        from src.services.exit_taxonomy import add_exit, describe_trade, empty_distribution, group_labels
+        exits, exits_by_reason = empty_distribution(), {}
         closed_trades_list = []
         if os.path.exists(cache_path):
             try:
@@ -281,19 +286,10 @@ def get_live_metrics_from_cache():
                 session_n = int(row[0] or 0)
                 session_net = float(row[1] or 0)
                 for reason, cnt in cur.execute(
-                    "SELECT LOWER(COALESCE(exit_reason,'')), COUNT(*) "
-                    "FROM closed_trades GROUP BY LOWER(COALESCE(exit_reason,''))"
+                    "SELECT UPPER(COALESCE(exit_reason,'')), COUNT(*) "
+                    "FROM closed_trades GROUP BY UPPER(COALESCE(exit_reason,''))"
                 ):
-                    if reason == 'tp':
-                        exits['tp'] = cnt
-                    elif reason == 'sl':
-                        exits['sl'] = cnt
-                    elif 'scratch' in reason:
-                        exits['scratch'] += cnt
-                    elif 'stag' in reason:
-                        exits['stagnation'] += cnt
-                    elif 'timeout' in reason:
-                        exits['timeout'] += cnt
+                    add_exit(exits, exits_by_reason, reason, int(cnt))  # every reason counted
                 # C8 (dashboard_audit 2026-07-14): read the stored side; legacy
                 # cache.sqlite files predate the side column, so fall back to NULL.
                 _q = ("SELECT trade_id, symbol, entry_price, exit_price, pnl_usd, pnl_pct, "
@@ -321,6 +317,7 @@ def get_live_metrics_from_cache():
                         'entry_price': ep, 'exit_price': xp,
                         'pnl_pct': float(pp or 0), 'pnl_usd': float(pu or 0),
                         'reason': reason, 'exit_reason': reason,
+                        **describe_trade(side, ep, xp, reason),
                         'hold_s': int(xts - ets) if (xts and ets) else 0,
                         'regime': regime or 'UNKNOWN', 'win': int(win or 0),
                         'exit_time': int(xts) if xts else 0,
@@ -416,6 +413,8 @@ def get_live_metrics_from_cache():
             'net_pnl': round(session_net, 6),
             'net_pnl_window': net_pnl_window,
             'exit_distribution': exits,
+            'exit_distribution_by_reason': dict(sorted(exits_by_reason.items())),
+            'exit_group_labels': group_labels(),
             'timestamp': iso,
             'last_update': iso,
             'last_update_utc': iso,  # Android contract (M5), ms-precision ISO8601 Z
@@ -651,6 +650,7 @@ HTML_TEMPLATE = r"""
 
             <div class="metric-card">
                 <div class="metric-label">Net P&L</div>
+                <div class="timestamp" id="performance_period"></div>
                 <div class="metric-value" id="net_pnl">$0.00</div>
                 <div class="metric-change" id="pnl_status">—</div>
             </div>
@@ -662,10 +662,18 @@ HTML_TEMPLATE = r"""
             </div>
 
             <div class="metric-card">
-                <div class="metric-label">Last Update</div>
+                <div class="metric-label">Načtení dashboardu</div>
                 <div class="metric-value" id="update_status" style="font-size: 14px;">Loading...</div>
                 <div class="metric-change" id="refresh_rate">5s refresh</div>
             </div>
+        </div>
+
+        <div class="stats-table" aria-live="polite">
+            <h3>Poslední rozhodnutí podle zdroje</h3>
+            <p id="decision_status">Stav rozhodování není ověřen.</p>
+            <ul id="decision_sources" style="padding-left: 20px; margin: 12px 0;"></ul>
+            <p id="decision_stonkfly">Stonkfly: stav pozorování není ověřen.</p>
+            <p class="timestamp">Jde o poslední zaznamenaná vyhodnocení, nikoli o současné povolení obchodovat. Seznam nemusí obsahovat všechny zdroje.</p>
         </div>
 
         <!-- Charts Section -->
@@ -751,8 +759,8 @@ HTML_TEMPLATE = r"""
             <h3>🤖 Learning Adjustment Process</h3>
             <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 15px; margin-bottom: 20px;">
                 <div style="background: rgba(15, 23, 41, 0.8); padding: 15px; border-radius: 8px;">
-                    <div style="color: #888; font-size: 11px; margin-bottom: 5px;">LEARNING STATUS</div>
-                    <div id="learning_enabled" style="font-size: 16px; font-weight: bold; color: #00ff00;">—</div>
+                    <div style="color: #888; font-size: 11px; margin-bottom: 5px;">Konfigurace adaptivního učení</div>
+                    <div id="learning_enabled" style="font-size: 16px; font-weight: bold; color: #1e90ff;">—</div>
                 </div>
                 <div style="background: rgba(15, 23, 41, 0.8); padding: 15px; border-radius: 8px;">
                     <div style="color: #888; font-size: 11px; margin-bottom: 5px;">LEARNING BLEND</div>
@@ -794,17 +802,18 @@ HTML_TEMPLATE = r"""
                     <tr>
                         <th>Time</th>
                         <th>Symbol</th>
-                        <th>Side</th>
+                        <th title="LONG vydělává při růstu ceny, SHORT při poklesu">Směr</th>
                         <th>Entry Price</th>
                         <th>Exit Price</th>
+                        <th title="Pohyb ceny trhu exit vs. entry; u SHORT je pokles ceny zisk">Pohyb ceny</th>
                         <th>P&L %</th>
                         <th>P&L $</th>
-                        <th>Exit Reason</th>
+                        <th>Důvod výstupu</th>
                         <th>Hold Time</th>
                     </tr>
                 </thead>
                 <tbody id="tradesBody">
-                    <tr><td colspan="9" style="text-align: center; color: #888;">Loading trades...</td></tr>
+                    <tr><td colspan="10" style="text-align: center; color: #888;">Loading trades...</td></tr>
                 </tbody>
             </table>
         </div>
@@ -852,14 +861,93 @@ HTML_TEMPLATE = r"""
             }
         }
 
+        function decisionTime(timestampMs) {
+            if (typeof timestampMs !== 'number' || !Number.isFinite(timestampMs) || timestampMs <= 0) return 'čas neznámý';
+            const date = new Date(timestampMs);
+            return Number.isFinite(date.getTime()) ? date.toLocaleString() : 'čas neznámý';
+        }
+
+        function decisionAge(seconds) {
+            if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return 'neznámé stáří';
+            return Math.round(seconds) + ' s';
+        }
+
+        function updateDecisionStatus(status) {
+            const summary = document.getElementById('decision_status');
+            const sources = document.getElementById('decision_sources');
+            const stonkfly = document.getElementById('decision_stonkfly');
+            sources.replaceChildren();
+            stonkfly.textContent = 'Stonkfly: stav pozorování není ověřen.';
+            if (!status || status.known !== true || status.stale !== false) {
+                summary.textContent = status && status.stale === true && status.snapshot_age_s != null
+                    ? 'Stav rozhodování není ověřen – zastaralý záznam (' + decisionAge(status.snapshot_age_s) + ').'
+                    : 'Stav rozhodování není ověřen – chybí platný záznam.';
+                return;
+            }
+            summary.textContent = 'Poslední záznam enginu: ' + decisionTime(status.generated_at_epoch * 1000)
+                + ' (stáří ' + decisionAge(status.snapshot_age_s) + ').';
+            const engine = status.decision_engine || {};
+            if (engine.adaptive_exploration_enabled === true) {
+                summary.textContent += ' PAPER adaptace: průběžné zkoušení a učení z uzavřených obchodů.';
+            }
+            if (engine.neural_context && engine.neural_context.enabled === true) {
+                summary.textContent += ' Stonkfly kontext BTC aktivní; použito při '
+                    + engine.neural_context.contexts_used + ' vyhodnoceních, přijaté páry '
+                    + engine.neural_context.pairs_received + '.';
+            }
+            const rows = Object.entries(engine.sources || {}).slice(0, 16);
+            if (!rows.length) {
+                const item = document.createElement('li');
+                item.textContent = 'V tomto záznamu nejsou vyhodnocení jednotlivých zdrojů.';
+                sources.appendChild(item);
+            }
+            for (const [source, row] of rows) {
+                if (!row || typeof row !== 'object') continue;
+                const item = document.createElement('li');
+                const label = source.startsWith('stonkfly_') ? source + ' (pozorování)' : source;
+                let detail = label + ': ' + (row.last_code || 'výsledek neznámý')
+                    + ' – ' + decisionTime(row.last_evaluated_at_ms);
+                if (row.budget_code) {
+                    detail += '; poslední kontrola evidence: ' + row.budget_code
+                        + ' – ' + decisionTime(row.budget_evaluated_at_ms);
+                    if (typeof row.budget_n === 'number' && Number.isFinite(row.budget_n)) detail += ', n=' + row.budget_n;
+                    if (row.budget_code === 'STOP_NO_EDGE') {
+                        detail += ' (v tomto vyhodnocení byl vstup zastaven: evidence po nákladech neprokazuje kladný edge)';
+                    }
+                }
+                if (row.policy_action) {
+                    detail += '; adaptace ' + row.policy_action + ', uzavřené vzorky ' + row.policy_n;
+                    if (Number.isFinite(row.policy_probability)) detail += ', přijetí ' + (100 * row.policy_probability).toFixed(0) + '%';
+                    if (Number.isFinite(row.policy_mean_net_bps)) detail += ', odhad po nákladech ' + row.policy_mean_net_bps.toFixed(2) + ' bps';
+                    detail += '; výpočet ' + decisionTime(row.policy_evaluated_at_ms);
+                }
+                if (row.neural_source) detail += '; neurální kontext ' + row.neural_source + ' / ' + row.neural_bucket;
+                item.textContent = detail;
+                sources.appendChild(item);
+            }
+            const neural = status.stonkfly || {};
+            if (typeof neural.stonkfly_status === 'string') {
+                let detail = 'Stonkfly – pozorování: ' + neural.stonkfly_status;
+                if (neural.stonkfly_variant) detail += '; varianta ' + neural.stonkfly_variant;
+                if (Number.isFinite(neural.stonkfly_pairs_total)) detail += '; páry ' + neural.stonkfly_pairs_total;
+                const observationAge = neural.stonkfly_last_observation_age;
+                if (typeof observationAge === 'number' && Number.isFinite(observationAge) && observationAge >= 0
+                    && typeof status.snapshot_age_s === 'number' && Number.isFinite(status.snapshot_age_s)) {
+                    detail += '; poslední pozorování před ' + decisionAge(observationAge + status.snapshot_age_s);
+                }
+                if (neural.stonkfly_execution_allowed === false) detail += '; bez oprávnění otevírat obchody';
+                stonkfly.textContent = detail;
+            }
+        }
+
         function updateLearningMetrics(data) {
             if (!data) return;
 
             // Update learning status indicators
             document.getElementById('learning_enabled').textContent =
-                data.learning_enabled ? '✓ ACTIVE' : '○ INACTIVE';
+                data.learning_enabled ? 'Zapnuto' : 'Vypnuto';
             document.getElementById('learning_enabled').style.color =
-                data.learning_enabled ? '#00ff00' : '#888';
+                data.learning_enabled ? '#1e90ff' : '#888';
 
             document.getElementById('learning_blend').textContent =
                 (data.learning_blend * 100).toFixed(1) + '%';
@@ -906,10 +994,16 @@ HTML_TEMPLATE = r"""
             }
         }
 
+        function escapeHtml(value) {
+            return String(value === undefined || value === null ? '' : value)
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+
         function updateTradesTable(trades) {
             const tbody = document.getElementById('tradesBody');
             if (!trades || trades.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="9" style="text-align: center; color: #888;">No trades yet</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="10" style="text-align: center; color: #888;">No trades yet</td></tr>';
                 return;
             }
 
@@ -937,15 +1031,29 @@ HTML_TEMPLATE = r"""
                     }
                 }
 
+                // A SHORT profits when the price falls: show the direction and the raw
+                // market move next to the trade's own P&L so exit < entry is not confusing.
+                // Direction comes only from the API's `direction` (UNKNOWN for legacy rows
+                // without a stored side) -- never guessed as LONG.
+                const dir = (t.direction || 'UNKNOWN').toUpperCase();
+                const dirText = dir === 'SHORT' ? 'SHORT ↓' : dir === 'LONG' ? 'LONG ↑' : '?';
+                const dirTitle = t.direction_label || 'Směr nezjištěn';
+                const move = (typeof t.price_move_pct === 'number' && isFinite(t.price_move_pct))
+                    ? t.price_move_pct : null;
+                const moveText = move === null ? '—' : `${move >= 0 ? '+' : ''}${move.toFixed(3)}%`;
+                const exitText = t.exit_label || t.exit_reason || '—';
+
+                // DB strings are escaped before they reach innerHTML (text and attributes).
                 return `<tr>
-                    <td>${timeStr}</td>
-                    <td><strong>${t.symbol}</strong></td>
-                    <td>${t.side || '—'}</td>
+                    <td>${escapeHtml(timeStr)}</td>
+                    <td><strong>${escapeHtml(t.symbol)}</strong></td>
+                    <td title="${escapeHtml(dirTitle)}">${dirText}</td>
                     <td>$${parseFloat(t.entry_price).toFixed(4)}</td>
                     <td>$${parseFloat(t.exit_price).toFixed(4)}</td>
+                    <td title="Pohyb ceny trhu (exit vs. entry), ne zisk obchodu">${moveText}</td>
                     <td class="${pnlClass}">${(t.pnl_pct || 0).toFixed(4)}%</td>
                     <td class="${pnlUsdClass}">${(t.pnl_usd >= 0 ? '+' : '')}\$${(t.pnl_usd || 0).toFixed(8)}</td>
-                    <td>${t.exit_reason || '—'}</td>
+                    <td title="${escapeHtml(t.exit_reason || '')}">${escapeHtml(exitText)}</td>
                     <td>${t.hold_s ? Math.round(t.hold_s) + 's' : '—'}</td>
                 </tr>`;
             }).join('');
@@ -989,13 +1097,20 @@ HTML_TEMPLATE = r"""
             // Prefer the TP/SL/timeout reason split (from the live session sink).
             // After a bot restart that sink is empty; fall back to the durable
             // WIN/LOSS/FLAT outcome counts so the chart is honest, not blank.
-            const reasonTotal = (exits.timeout || 0) + (exits.tp || 0) + (exits.sl || 0)
-                + (exits.scratch || 0) + (exits.stagnation || 0);
+            // Every exit group (exit_taxonomy); the groups add up to exits.total.
+            const groupLabels = data.exit_group_labels || {};
+            const groups = [
+                ['tp', '#00ff00'], ['sl', '#ff4444'], ['trailing_stop', '#00bfa5'],
+                ['signal_exit', '#ffd54f'], ['timeout', '#1e90ff'], ['scratch', '#ffaa00'],
+                ['stagnation', '#ff00ff'], ['risk_exit', '#b0bec5'], ['other', '#888888'],
+            ];
+            const reasonTotal = groups.reduce((sum, [key]) => sum + (exits[key] || 0), 0);
             let exitLabels, exitData, exitColors;
             if (reasonTotal > 0) {
-                exitLabels = ['Timeout', 'TP', 'SL', 'Scratch', 'Stagnation'];
-                exitData = [exits.timeout || 0, exits.tp || 0, exits.sl || 0, exits.scratch || 0, exits.stagnation || 0];
-                exitColors = ['#1e90ff', '#00ff00', '#ff4444', '#ffaa00', '#ff00ff'];
+                const shown = groups.filter(([key]) => (exits[key] || 0) > 0);
+                exitLabels = shown.map(([key]) => `${groupLabels[key] || key} (${exits[key]})`);
+                exitData = shown.map(([key]) => exits[key]);
+                exitColors = shown.map(([, color]) => color);
             } else {
                 exitLabels = ['Wins', 'Losses', 'Flat'];
                 exitData = [exits.win || 0, exits.loss || 0, exits.flat || 0];
@@ -1051,7 +1166,7 @@ HTML_TEMPLATE = r"""
 
         function formatValue(value, type) {
             if (type === 'pnl') {
-                const sign = value >= 0 ? '+' : '';
+                const sign = value >= 0 ? '+' : '-';
                 return sign + '$' + Math.abs(value).toFixed(8);
             }
             if (type === 'pf') return value.toFixed(2) + 'x';
@@ -1068,6 +1183,7 @@ HTML_TEMPLATE = r"""
         async function updateDashboard() {
             const data = await fetchMetrics();
             const learningData = await fetchLearningState();
+            updateDecisionStatus(data ? data.decision_status : null);
             if (!data) return;
 
             lastData = data;
@@ -1083,6 +1199,10 @@ HTML_TEMPLATE = r"""
             document.getElementById('profit_factor').className = 'metric-value ' + getStatusClass(data.profit_factor || 0, data.win_rate_pct || 0);
             document.getElementById('win_rate').textContent = formatValue(data.win_rate_pct || 0, 'pct');
             document.getElementById('net_pnl').textContent = formatValue(data.net_pnl || 0, 'pnl');
+            const epoch = data.performance_epoch;
+            document.getElementById('performance_period').textContent = epoch
+                ? (epoch.available ? 'Od ' + new Date(epoch.started_at * 1000).toLocaleString() : 'Období P/L není dostupné')
+                : '';
             document.getElementById('net_pnl').className = 'metric-value ' + (data.net_pnl >= 0 ? 'positive' : 'negative');
             document.getElementById('open_positions').textContent = data.open_positions || 0;
             document.getElementById('update_status').textContent = new Date().toLocaleTimeString();
@@ -1119,7 +1239,7 @@ HTML_TEMPLATE = r"""
 
             // Update timestamp
             document.getElementById('timestamp').textContent =
-                'Updated: ' + new Date(data.last_update).toLocaleString() + ' UTC';
+                'Dashboard načten: ' + new Date(data.last_update).toLocaleString();
 
             // Update open positions table
             updateOpenPositionsTable(data.open_positions_list || []);
@@ -1147,10 +1267,23 @@ def dashboard():
     return render_template_string(HTML_TEMPLATE)
 
 @app.route('/api/dashboard/metrics')
+@app.route('/api/metrics')
 def metrics():
     """Primary Android metrics via the single dashboard read model (audit PR4)."""
     from src.services.dashboard_read_model import get_metrics
-    return jsonify(get_metrics())
+    payload = get_metrics()
+    headline_window = int(payload.get("win_rate_window", 0) or 0)
+    scope = 'performance_epoch' if payload.get('performance_epoch') else 'all_sources_recent_window'
+    payload.update({
+        'win_rate_basis': 'performance_epoch' if payload.get('performance_epoch') else 'recent_closed_trades',
+        'win_rate_scope': scope,
+        'win_rate_denominator': headline_window,
+        'canonical_win_rate_pct': payload.get('win_rate_pct', 0.0),
+        'canonical_win_rate_window': headline_window,
+        'canonical_net_pnl_window': payload.get('net_pnl_window', 0.0),
+        'canonical_metrics_scope': scope,
+    })
+    return jsonify(payload)
 
 @app.route('/api/dashboard/metrics/enhanced')
 def enhanced_metrics():
@@ -1164,55 +1297,101 @@ def recent_trades():
     from src.services.dashboard_read_model import get_recent_trades
     return jsonify(get_recent_trades(30))
 
+_WINDOWS_RESERVED_BASENAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
+    f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)
+}
+
+
+def _dashboard_dist_directories():
+    return (Path('/opt/cryptomaster/dashboard_modern/dist'),
+            Path(__file__).resolve().parents[2] / 'dashboard_modern' / 'dist')
+
+
+def _dashboard_asset_directories():
+    return tuple(path / "assets" for path in _dashboard_dist_directories())
+
+
+def _first_existing_directory(candidates):
+    for candidate in candidates:
+        try:
+            path = Path(candidate).resolve(strict=True)
+            if path.is_dir():
+                return path
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return None
+
+
+def _resolve_confined_subdirectory(base_dir, name):
+    try:
+        base = Path(base_dir).resolve(strict=True)
+        child = (base / name).resolve(strict=True)
+        if child != base and child.is_relative_to(base) and child.is_dir():
+            return child
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def _resolve_confined_regular_file(base_dir, filename):
+    """Reject cross-platform path escapes before resolving symlinks."""
+    if not isinstance(filename, str) or not filename or any(c in filename for c in ('\\', ':', '%', '\x00')):
+        return None
+    if PurePosixPath(filename).is_absolute() or PureWindowsPath(filename).drive:
+        return None
+    parts = filename.split('/')
+    if any(part in ('', '.', '..') or part.endswith((' ', '.')) or
+           part.split('.')[0].upper() in _WINDOWS_RESERVED_BASENAMES for part in parts):
+        return None
+    try:
+        base = Path(base_dir).resolve(strict=True)
+        target = (base / filename).resolve(strict=True)
+        if target.is_relative_to(base) and target.is_file():
+            return target
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def _send_dashboard_file(path):
+    suffix = path.suffix.lower()
+    mimetype = {'.js': 'application/javascript', '.css': 'text/css',
+                '.html': 'text/html'}.get(suffix, 'application/octet-stream')
+    response = send_file(path, mimetype=mimetype, conditional=True)
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
+
+
 @app.route('/v2/', methods=['GET'])
 @app.route('/v2/<path:path>', methods=['GET'])
 def react_dashboard(path=''):
-    """Serve React SPA at /v2/"""
-    import os
-    print(f"[REACT_DASHBOARD] path='{path}'")
-    # Try both relative (from project root when run locally) and absolute (Hetzner deployment)
-    for dist_base in ['/opt/cryptomaster/dashboard_modern/dist', os.path.join(os.getcwd(), 'dashboard_modern', 'dist')]:
-        if os.path.isdir(dist_base):
-            dist_dir = dist_base
-            print(f"[REACT_DASHBOARD] Using dist_dir={dist_dir}")
-            break
-    else:
-        print(f"[REACT_DASHBOARD] Dashboard not found in any location")
-        return 'Dashboard not found', 404
-
-    if path and not path.startswith('assets/'):
-        path = ''  # Client-side routing: serve index.html for all routes
-    index_file = os.path.join(dist_dir, path or 'index.html')
+    """Serve only the fixed SPA index; asset requests use the asset route."""
+    if path.startswith('assets/'):
+        return '', 404
     try:
-        with open(index_file, 'r') as f:
-            return f.read(), 200, {'Content-Type': 'text/html; charset=utf-8'}
-    except FileNotFoundError:
-        with open(os.path.join(dist_dir, 'index.html'), 'r') as f:
-            return f.read(), 200, {'Content-Type': 'text/html; charset=utf-8'}
+        dist_dir = _first_existing_directory(_dashboard_dist_directories())
+        if dist_dir is not None:
+            index_file = _resolve_confined_regular_file(dist_dir, "index.html")
+            if index_file is not None:
+                return _send_dashboard_file(index_file)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return '', 404
 
 @app.route('/v2/assets/<path:filename>', methods=['GET'])
 def react_assets(filename):
-    """Serve React assets (JS/CSS/fonts)"""
-    import os
-    # Try both relative (from project root when run locally) and absolute (Hetzner deployment)
-    for dist_base in ['/opt/cryptomaster/dashboard_modern/dist/assets', os.path.join(os.getcwd(), 'dashboard_modern', 'dist', 'assets')]:
-        if os.path.isdir(dist_base):
-            dist_dir = dist_base
-            break
-    else:
-        return '', 404
-
+    """Serve a regular file contained in the deployment's assets directory."""
     try:
-        with open(os.path.join(dist_dir, filename), 'rb') as f:
-            content = f.read()
-        if filename.endswith('.js'):
-            return content, 200, {'Content-Type': 'application/javascript; charset=utf-8'}
-        elif filename.endswith('.css'):
-            return content, 200, {'Content-Type': 'text/css; charset=utf-8'}
-        else:
-            return content, 200, {'Content-Type': 'application/octet-stream'}
-    except FileNotFoundError:
-        return '', 404
+        dist_dir = _first_existing_directory(_dashboard_dist_directories())
+        if dist_dir is not None:
+            assets_dir = _resolve_confined_subdirectory(dist_dir, "assets")
+            if assets_dir is not None:
+                target = _resolve_confined_regular_file(assets_dir, filename)
+                if target is not None:
+                    return _send_dashboard_file(target)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return '', 404
 
 
 @app.route('/api/dashboard/readiness')
@@ -1243,7 +1422,7 @@ def readiness_check():
     except Exception as e:
         log.error(f"[READINESS_CHECK_ERROR] {e}", exc_info=True)
         # Never-500 (dashboard_audit 2026-07-14, Fix 5): degrade with HTTP 200.
-        return jsonify({"error": str(e), "readiness_score": 0, "is_ready_for_trading": False,
+        return jsonify({"error": "service_degraded", "readiness_score": 0, "is_ready_for_trading": False,
                         "blocker_reasons": ["service_degraded"]}), 200
 
 
@@ -1257,7 +1436,7 @@ def readiness_status():
     except Exception as e:
         log.error(f"[READINESS_STATUS_ERROR] {e}", exc_info=True)
         # Never-500 (dashboard_audit 2026-07-14, Fix 5): degrade with HTTP 200.
-        return jsonify({"error": str(e), "status": "degraded"}), 200
+        return jsonify({"error": "service_degraded", "status": "degraded"}), 200
 
 
 @app.route('/api/dashboard/learning-state')
@@ -1326,17 +1505,13 @@ def learning_state():
     except Exception as e:
         log.error(f"[LEARNING_STATE_ERROR] {e}", exc_info=True)
         # Never-500 (dashboard_audit 2026-07-14, Fix 5): degrade with HTTP 200.
-        return jsonify({"error": str(e), "status": "error", "learning_enabled": False,
+        return jsonify({"error": "service_degraded", "status": "error", "learning_enabled": False,
                         "regime_tp_strategy": {}, "lifetime_closes": 0}), 200
 
 
 if __name__ == '__main__':
-    # Ship-dark (hotfix 2026-07-17): localhost bind is the default only when
-    # DASHBOARD_SECURITY_ENABLED=1; otherwise 0.0.0.0 (prior behaviour) so the
-    # autodeployed dashboard keeps serving the Android app until security is
-    # explicitly enabled. DASHBOARD_BIND_HOST always overrides.
-    from src.services.dashboard_auth import security_enabled
-    _default_host = "127.0.0.1" if security_enabled() else "0.0.0.0"
-    _host = os.getenv("DASHBOARD_BIND_HOST", _default_host)
-    _port = int(os.getenv("DASHBOARD_PORT", "5001"))
-    app.run(host=_host, port=_port, debug=False)
+    # Validate the direct entrypoint exactly as the systemd wrapper does.
+    from src.services.dashboard_auth import resolve_bind_host
+    host = resolve_bind_host()
+    port = int(os.getenv("DASHBOARD_PORT", "5001"))
+    app.run(host=host, port=port, debug=False, use_reloader=False)

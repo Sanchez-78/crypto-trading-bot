@@ -1,55 +1,60 @@
-import sys
-import os
-import traceback
-from pathlib import Path
-from dotenv import load_dotenv
+"""Canonical launcher; importing it in a spawned worker has no side effects."""
 
-# Load environment variables from .env before importing anything else
-# Use explicit path to avoid stack frame issues
-env_path = Path(__file__).parent / ".env"
-if env_path.exists():
-    load_dotenv(env_path)
 
-print("[START] START.PY BOOTING...")
+def run():
+    import sys
+    import os
+    import traceback
+    from pathlib import Path
+    from dotenv import load_dotenv
 
-# =========================
-# FIX PYTHON PATH
-# =========================
-sys.path.append(os.getcwd())
+    # Load .env before importing the core, only in the canonical parent process.
+    env_path = Path(__file__).parent / ".env"
+    if env_path.exists():
+        load_dotenv(env_path)
 
-print("[PATH] ROOT FILES:", os.listdir())
+    print("[START] START.PY BOOTING...")
 
-if os.path.exists("src"):
-    print("[PATH] SRC:", os.listdir("src"))
+    # =========================
+    # FIX PYTHON PATH
+    # =========================
+    sys.path.append(os.getcwd())
 
-if os.path.exists("src/services"):
-    print("[PATH] SERVICES:", os.listdir("src/services"))
+    print("[PATH] ROOT FILES:", os.listdir())
 
-# =========================
-# FAIL-CLOSED TRADING-ENV GUARD
-# Refuse to start into an ambiguous double-flip config (e.g. a one-sided
-# PAPER_FADE_SIDES combined with SIGNAL_INVERT_TEST/PAPER_INVERT_SIGNAL, which
-# would silently trade the anti-edge side). See trading_env_guard.py.
-# =========================
-from src.services.trading_env_guard import validate_trading_env, InvalidTradingEnvError
+    if os.path.exists("src"):
+        print("[PATH] SRC:", os.listdir("src"))
 
-try:
-    validate_trading_env()
-except InvalidTradingEnvError as e:
-    print(f"[FATAL] {e}")
-    sys.exit(3)
+    if os.path.exists("src/services"):
+        print("[PATH] SERVICES:", os.listdir("src/services"))
 
-# =========================
-# SAFE START
-# =========================
-try:
-    print("[IMPORT] IMPORTING MAIN...")
-    from bot2.main import main
+    # =========================
+    # FAIL-CLOSED TRADING-ENV GUARD
+    # Preserve the canonical startup validation before importing trading state.
+    # =========================
+    from src.services.trading_env_guard import validate_trading_env, InvalidTradingEnvError
 
-    print("[START] STARTING MAIN...")
-    main()
+    try:
+        validate_trading_env()
+    except InvalidTradingEnvError as e:
+        print(f"[FATAL] {e}")
+        sys.exit(3)
 
-except Exception as e:
-    print("[ERROR] CRASH DETECTED:")
-    print(e)
-    traceback.print_exc()
+    # =========================
+    # SAFE START
+    # =========================
+    try:
+        print("[IMPORT] IMPORTING MAIN...")
+        from bot2.main import main
+
+        print("[START] STARTING MAIN...")
+        main()
+
+    except Exception as e:
+        print("[ERROR] CRASH DETECTED:")
+        print(e)
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    run()

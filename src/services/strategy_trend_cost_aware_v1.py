@@ -328,6 +328,7 @@ def generate_candidates(
     now_ms: int,
     expected_horizon_seconds: int = 300,
     data_quality: float = 1.0,
+    include_cost_rejected: bool = False,
 ) -> List[StrategySignal]:
     """§10.7 -- top-level candidate generator. Returns zero, one, or (in a
     conflicting-data edge case) technically up to two StrategySignal objects
@@ -394,7 +395,7 @@ def generate_candidates(
         # -- this is a genuine self-filter so a strategy in evidence-only
         # mode doesn't manufacture noisy, structurally-losing "candidates"
         # for every tick just because a trend gate passed.
-        if not edge.admitted:
+        if not edge.admitted and not include_cost_rejected:
             continue
 
         confidence = _confidence(features, regime_confidence, data_quality)

@@ -43,10 +43,15 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 import os
+from pathlib import Path
+import sqlite3
+import sys
 import threading
 import time
 from dataclasses import dataclass
+from threading import Lock
 from typing import Callable, List, Mapping, Optional, Sequence, Tuple
 
 from src.services import candle_cache_v1
@@ -54,12 +59,87 @@ from src.services import live_quote_cache_v1
 from src.services import regime_classifier_v1
 from src.services import signal_router
 from src.services import strategy_contracts as sc
+from src.services import performance_epoch
+from src.services.evidence_budget import EvidenceBudgetDecision, decide_evidence_budget
 from src.services import strategy_sideways_mean_reversion_v1 as mean_reversion_strategy
 from src.services import strategy_trend_cost_aware_v1 as trend_strategy
 from src.services import strategy_volatility_breakout_v1 as breakout_strategy
 from src.services.strategy_registry import StrategyRegistry, get_default_registry
 
 log = logging.getLogger(__name__)
+
+_EVIDENCE_BUDGET_LOCK = Lock()
+_EVIDENCE_BUDGET_CACHE = {}
+_EVIDENCE_BUDGET_LOGGED_AT = {}
+
+
+def _evidence_budget_thresholds() -> Tuple[int, int]:
+    def _threshold(name: str, default: int) -> int:
+        try:
+            value = int(os.getenv(name, str(default)))
+            return value if value >= 2 else default
+        except (ValueError, TypeError):
+            return default
+
+    minimum = _threshold("PAPER_EVIDENCE_STOP_MIN_N", 40)
+    maximum = _threshold("PAPER_EVIDENCE_STOP_MAX_N", 150)
+    return (minimum, maximum) if minimum <= maximum else (40, 150)
+
+
+def _read_evidence_budget(learning_source: str) -> EvidenceBudgetDecision:
+    """Read canonical history without importing the cache's DB initializer.
+
+    Startup owns cache initialization. Until it has loaded the module, or when
+    the DB/epoch is unreadable, evidence admission fails closed. A cache entry
+    lasts 60 seconds but cannot cross a database, epoch, or threshold change.
+    """
+    with _EVIDENCE_BUDGET_LOCK:
+        now = time.monotonic()
+        try:
+            if not isinstance(learning_source, str) or not learning_source.strip():
+                raise ValueError("Missing learning source")
+            cache_module = sys.modules.get("src.services.local_persistent_cache")
+            cache_path = Path(cache_module.LOCAL_DB_PATH).resolve()
+            db_stat = cache_path.stat()
+            epoch = performance_epoch.load_epoch(str(cache_path))
+            epoch_key = None if epoch is None else (epoch["epoch_id"], float(epoch["started_at"]))
+            minimum, maximum = _evidence_budget_thresholds()
+            identity = (str(cache_path), db_stat.st_dev, db_stat.st_ino, epoch_key, minimum, maximum)
+            cached = _EVIDENCE_BUDGET_CACHE.get(learning_source)
+            if cached is not None and cached[0] == identity and 0 <= now - cached[1] < 60:
+                decision = cached[2]
+            else:
+                connection = sqlite3.connect(cache_path.as_uri() + "?mode=ro", uri=True, timeout=2)
+                try:
+                    query = "SELECT pnl_pct,entry_ts FROM closed_trades WHERE learning_source=?"
+                    params = [learning_source]
+                    if epoch is not None:
+                        query += " AND entry_ts>=?"
+                        params.append(float(epoch["started_at"]))
+                    rows = connection.execute(query, params).fetchall()
+                finally:
+                    connection.close()
+                if performance_epoch.load_epoch(str(cache_path)) != epoch:
+                    raise ValueError("Performance epoch changed during history read")
+                values = []
+                for pnl_pct, entry_ts in rows:
+                    if epoch is not None and (not isinstance(entry_ts, (int, float))
+                            or not math.isfinite(entry_ts) or entry_ts < float(epoch["started_at"])):
+                        raise ValueError("Invalid epoch entry timestamp")
+                    values.append(pnl_pct * 100 if isinstance(pnl_pct, (int, float)) else None)
+                decision = decide_evidence_budget(values, min_n=minimum, max_n=maximum)
+                _EVIDENCE_BUDGET_CACHE[learning_source] = (identity, now, decision)
+        except Exception:
+            _EVIDENCE_BUDGET_CACHE.pop(learning_source, None)
+            decision = EvidenceBudgetDecision(False, "INVALID_HISTORY", 0, None, None, None)
+
+        if not decision.allowed:
+            last = _EVIDENCE_BUDGET_LOGGED_AT.get(learning_source)
+            if last is None or now - last >= 300 or now < last:
+                log.warning("[P0_EVIDENCE_BUDGET_STOP] learning_source=%s code=%s n=%s mean_bps=%s upper_bps=%s",
+                            learning_source, decision.code, decision.n, decision.mean_net_bps, decision.upper_bound_bps)
+                _EVIDENCE_BUDGET_LOGGED_AT[learning_source] = now
+        return decision
 
 # §15A.2 spirit: a real long fill crosses the ask, a real short fill
 # crosses the bid -- this synthetic approximation applies the same
@@ -170,6 +250,7 @@ class CandidateEvaluation:
 
 
 _registered_symbols: Optional[frozenset] = None
+_registered_profile: Optional[str] = None
 
 
 def ensure_registered(symbols: Sequence[str], *, registry: Optional[StrategyRegistry] = None) -> None:
@@ -178,18 +259,25 @@ def ensure_registered(symbols: Sequence[str], *, registry: Optional[StrategyRegi
     populated from deployment config -- exactly the "populated by the
     caller/deployment config, not hardcoded" hook every strategy module's
     build_registration() docstring already calls out."""
-    global _registered_symbols
+    global _registered_symbols, _registered_profile
+    from src.services import paper_source_learning as learning
+    profile = learning.candidate_version() if learning.completed_candles_enabled() else "legacy"
+    if profile != "legacy":
+        learning.validate_config()
     reg = registry if registry is not None else get_default_registry()
     symbol_set = frozenset(symbols)
-    if registry is None and _registered_symbols == symbol_set:
+    if registry is None and _registered_symbols == symbol_set and _registered_profile == profile:
         return  # already registered with this exact symbol set on the default registry
     for mod in _STRATEGY_MODULES:
         registration = mod.build_registration()
         registration = dataclasses.replace(registration, allowed_symbols=symbol_set)
+        if profile != "legacy":
+            registration = dataclasses.replace(registration, current_version=profile)
         reg.unregister(registration.strategy_id)
         reg.register(registration)
     if registry is None:
         _registered_symbols = symbol_set
+        _registered_profile = profile
 
 
 def _signal_id_factory(symbol: str, side: str, regime: str, ts: int) -> str:
@@ -240,17 +328,40 @@ def evaluate_symbol(
     and logged, not allowed to abort the whole symbol's tick (§8.1 spirit:
     "Do not crash the main loop because of one malformed event.")."""
     cache = cache if cache is not None else candle_cache_v1.get_default_cache()
-    candles = cache.get_candles(symbol)
+    from src.services import paper_source_learning
+    completed_only = paper_source_learning.completed_candles_enabled()
+    if completed_only:
+        paper_source_learning.validate_config()
+        candles = cache.get_candles(symbol, completed_only=True)
+    else:
+        candles = cache.get_candles(symbol)
     if len(candles) < regime_classifier_v1.MIN_CANDLES:
         return []
 
     regime, regime_confidence = regime_classifier_v1.classify_regime(candles)
     best_bid, best_ask, quote_source = _resolve_best_bid_ask(symbol, candles, get_quote_fn=get_quote_fn)
     now_ms_val = now_ms if now_ms is not None else int(time.time() * 1000)
+    budget_kwargs = {}
+    if os.getenv("PAPER_EVIDENCE_STOP_RULE_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"):
+        budget_kwargs["evidence_budget_fn"] = _read_evidence_budget
+    if paper_source_learning.enabled():
+        budget_kwargs["paper_learning_fn"] = paper_source_learning.evaluate
+
+    # Feed the experimental source from the SAME normalized cache and live quote.
+    # The cheap bounded offer has no result in this executable candidate list.
+    try:
+        from src.services.stonkfly.runtime import offer_market
+        offer_market(symbol=symbol, candles=candles, regime=regime, observation_ms=now_ms_val,
+                     quote=live_quote_cache_v1.get_last_quote(symbol, max_age_s=5))
+    except Exception as exc:
+        log.warning("[STONKFLY_ERROR] phase=market_offer type=%s", type(exc).__name__)
 
     results: List[CandidateEvaluation] = []
     for mod in _STRATEGY_MODULES:
         try:
+            generation_kwargs = {}
+            if paper_source_learning.cost_exploration_enabled():
+                generation_kwargs["include_cost_rejected"] = True
             signals = mod.generate_candidates(
                 candles=candles,
                 symbol=symbol,
@@ -260,11 +371,31 @@ def evaluate_symbol(
                 best_ask=best_ask,
                 signal_id_factory=_signal_id_factory,
                 now_ms=now_ms_val,
+                **generation_kwargs,
             )
         except Exception as exc:
             log.warning("[P0_8_PLUS_SHADOW] %s.generate_candidates failed for %s: %r", mod.__name__, symbol, exc)
             continue
         for signal in signals:
+            if completed_only:
+                # Preserve the generators' economics, but separate the input
+                # experiment from legacy partial-bar evidence. IDs are stable
+                # across scheduler/neural wakes and restarts, never time-now.
+                close_ms = int(candles[-1]["open_time"]) + 60_000
+                profile = paper_source_learning.candidate_version()
+                source_suffix = "paper_probe_v2" if profile == paper_source_learning.PROBE_VERSION else "closed_v2"
+                signal = dataclasses.replace(
+                    signal,
+                    signal_id=(f"p0_8_plus:{profile}:"
+                               f"{mod.STRATEGY_ID}:{symbol}:{signal.side}:{regime}:{close_ms}"),
+                    strategy_version=profile,
+                    learning_source=f"{mod.STRATEGY_ID}_{source_suffix}",
+                    generated_event_time_ms=close_ms,
+                    market_data_event_time_ms=close_ms,
+                    feature_snapshot_time_ms=close_ms,
+                    reason_codes=(("PAPER_RESEARCH_CANDIDATE",) if profile == paper_source_learning.PROBE_VERSION
+                                  else signal.reason_codes),
+                )
             try:
                 evaluation = signal_router.evaluate_signal_for_paper_entry(
                     signal,
@@ -281,6 +412,7 @@ def evaluate_symbol(
                     risk_guard_fn=risk_guard_fn,
                     quarantine_fn=_p0_8_plus_quarantine_fn,
                     evidence_eligibility_fn=_p0_8_plus_evidence_eligibility_fn,
+                    **budget_kwargs,
                 )
             except Exception as exc:
                 log.warning("[P0_8_PLUS_SHADOW] router evaluation failed for %s/%s: %r", symbol, mod.STRATEGY_ID, exc)
@@ -344,6 +476,13 @@ def start_shadow_monitoring_thread(
 
     Returns the Thread if started, or None if disabled.
     """
+    unified = os.getenv("PAPER_UNIFIED_ENGINE_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+    live = os.getenv("PAPER_P0_8_PLUS_LIVE_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+    if unified and live:
+        # The paper pipeline already calls evaluate_symbol, including Stonkfly.
+        # One scheduler owns candidate generation and the shared risk decisions.
+        log.info("[P0_8_PLUS_SHADOW] evaluation owned by canonical paper pipeline")
+        return None
     enabled = os.getenv("PAPER_P0_8_PLUS_SHADOW_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
     if not enabled:
         log.info("[P0_8_PLUS_SHADOW] monitoring thread disabled via PAPER_P0_8_PLUS_SHADOW_ENABLED")

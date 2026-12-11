@@ -144,17 +144,24 @@ class V5LegacyBridge:
                 logger.warning(f"[V5_BRIDGE] firebase_writer unavailable, skipping record_close")
                 return False
 
-            # Always write close (critical for learning and metrics)
-            result = self.firebase_writer.write_close(event)
-
-            # Apply learning if eligible
+            # Normalize once before either projection reaches the durable writer.
+            # Close and learning documents must make the same readiness claim.
+            learning_update = None
             if event.learning_eligible and self.learning_bridge:
                 try:
                     learning_update = self.learning_bridge.apply_learning_from_close(event)
-                    if learning_update and "error" not in learning_update:
-                        self.firebase_writer.write_learning_update(event.trade_id, learning_update)
                 except Exception as e:
                     logger.error(f"[V5_BRIDGE] Learning update failed: {e}")
+            from dataclasses import replace
+            from .learning_bridge import build_close_metadata
+            valid_update = isinstance(learning_update, dict) and bool(learning_update) and "error" not in learning_update
+            ready = valid_update and learning_update.get("readiness_eligible") is True
+            metadata = build_close_metadata(event.metadata)
+            metadata.update(readiness_eligible=ready, real_readiness_eligible=ready)
+            event = replace(event, readiness_eligible=ready, metadata=metadata)
+            result = self.firebase_writer.write_close(event)
+            if valid_update:
+                self.firebase_writer.write_learning_update(event.trade_id, learning_update)
 
             return result
         except Exception as e:

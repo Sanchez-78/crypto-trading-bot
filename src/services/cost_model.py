@@ -8,11 +8,9 @@ that P0.8+ strategy modules will consult; it is not wired into the existing
 paper_trade_executor open/close path in this phase, and changes zero live
 behavior on its own.
 
-Cross-checked against src/clean_core/execution/{fees,funding}.py (an
-isolated, independently-tested reference implementation — see
-docs/P0_7_P1_3_REPOSITORY_ARCHITECTURE.md §2) for formula sanity, without
-importing from it (clean_core is deliberately isolated by its own tests;
-see tests/clean_core/test_no_legacy_runtime_wiring.py).
+Cost formulas and admission boundaries are checked directly by
+tests/test_cost_model.py. The unused clean_core and standalone v5 runtimes
+were retired on 2026-09-21; this module has no dependency on either.
 """
 from __future__ import annotations
 
@@ -20,6 +18,16 @@ import math
 import os
 from dataclasses import dataclass
 from typing import Optional
+
+
+def _validate_number(name: str, value: float, *, non_negative: bool = True) -> None:
+    try:
+        valid = math.isfinite(value) and (not non_negative or value >= 0)
+    except (TypeError, ValueError):
+        valid = False
+    if not valid:
+        qualifier = "finite and non-negative" if non_negative else "finite"
+        raise ValueError(f"{name} must be {qualifier}, got {value!r}")
 
 
 def _env_float(name: str, default: float) -> float:
@@ -60,6 +68,11 @@ class CostBreakdown:
     expected_funding_bps: float
     latency_adverse_move_bps: float
 
+    def __post_init__(self) -> None:
+        for name, value in vars(self).items():
+            _validate_number(name, value)
+        _validate_number("all_in_cost_bps", self.all_in_cost_bps)
+
     @property
     def all_in_cost_bps(self) -> float:
         return (
@@ -84,6 +97,12 @@ class EdgeEvaluation:
     minimum_edge_buffer_bps: float
     minimum_net_edge_bps: float
 
+    def __post_init__(self) -> None:
+        _validate_number("gross_expected_move_bps", self.gross_expected_move_bps, non_negative=False)
+        for name in ("uncertainty_buffer_bps", "minimum_edge_buffer_bps", "minimum_net_edge_bps"):
+            _validate_number(name, getattr(self, name))
+        _validate_number("required_edge_bps", self.required_edge_bps)
+
     @property
     def all_in_cost_bps(self) -> float:
         return self.cost.all_in_cost_bps
@@ -98,14 +117,20 @@ class EdgeEvaluation:
 
     @property
     def admitted(self) -> bool:
-        return self.net_expected_edge_bps > self.minimum_net_edge_bps
+        # Both documented requirements apply. The buffers are independent
+        # lower bounds on net edge, not two costs to subtract a second time.
+        return self.net_expected_edge_bps > max(
+            self.minimum_net_edge_bps, self.minimum_edge_buffer_bps
+        )
 
 
 def entry_spread_cost_bps(side: str, best_bid: float, best_ask: float) -> float:
     """§9.4 -- immediate-taker crossing cost relative to mid, side-aware."""
+    _validate_number("best_bid", best_bid)
+    _validate_number("best_ask", best_ask)
     if best_bid <= 0 or best_ask <= 0 or best_ask < best_bid:
         raise ValueError(f"invalid book: bid={best_bid} ask={best_ask}")
-    mid = (best_bid + best_ask) / 2.0
+    mid = best_bid / 2.0 + best_ask / 2.0
     side_u = str(side or "").upper()
     if side_u in ("BUY", "LONG"):
         return (best_ask - mid) / mid * 10_000.0
@@ -127,10 +152,12 @@ def slippage_estimate_bps(
     Deliberately named *_estimate*, not *_actual* (§9.5: "Name the field
     honestly") -- this is not a full order-book slippage model.
     """
-    if requested_notional < 0 or visible_top_notional < 0:
-        raise ValueError("notionals must be non-negative")
-    if floor_bps < 0:
-        raise ValueError("floor_bps must be non-negative")
+    for name, value in (
+        ("requested_notional", requested_notional), ("visible_top_notional", visible_top_notional),
+        ("spread_bps", spread_bps), ("realized_volatility_bps", realized_volatility_bps),
+        ("floor_bps", floor_bps),
+    ):
+        _validate_number(name, value)
     size_pressure = 1.0 if visible_top_notional <= 0 else min(2.0, requested_notional / visible_top_notional)
     size_pressure_component = size_pressure * max(0.0, spread_bps) * 0.5
     volatility_component = max(0.0, realized_volatility_bps) * 0.1
@@ -144,8 +171,12 @@ def latency_cost_bps(
     floor_bps: float = LATENCY_BUFFER_FLOOR_BPS,
 ) -> float:
     """§9.6 -- conservative adverse-move-during-latency estimate."""
-    if decision_latency_ms < 0:
-        raise ValueError("decision_latency_ms must be non-negative")
+    for name, value in (
+        ("decision_latency_ms", decision_latency_ms),
+        ("realized_volatility_bps_per_second", realized_volatility_bps_per_second),
+        ("floor_bps", floor_bps),
+    ):
+        _validate_number(name, value)
     seconds = decision_latency_ms / 1000.0
     return floor_bps + max(0.0, realized_volatility_bps_per_second) * seconds
 
@@ -166,18 +197,30 @@ def funding_cost_bps(
     no term for a funding tailwind inflating gross_expected_move_bps; that
     would double-count optimism into the admission gate).
     """
-    if expected_horizon_seconds < 0:
-        raise ValueError("expected_horizon_seconds must be non-negative")
+    _validate_number("expected_horizon_seconds", expected_horizon_seconds)
+    _validate_number("funding_interval_seconds", funding_interval_seconds)
+    _validate_number("FUNDING_BUFFER_BPS", FUNDING_BUFFER_BPS)
+    if funding_interval_seconds == 0:
+        raise ValueError("funding_interval_seconds must be positive")
+    side_u = str(side or "").upper()
+    if side_u not in ("BUY", "LONG", "SELL", "SHORT"):
+        raise ValueError(f"unknown side: {side!r}")
+    if seconds_to_next_funding is not None:
+        _validate_number("seconds_to_next_funding", seconds_to_next_funding)
+    if current_funding_rate_bps is not None:
+        _validate_number("current_funding_rate_bps", current_funding_rate_bps, non_negative=False)
     if seconds_to_next_funding is None or current_funding_rate_bps is None:
-        return FUNDING_BUFFER_BPS
-    if seconds_to_next_funding < 0 or funding_interval_seconds <= 0:
         return FUNDING_BUFFER_BPS
     if seconds_to_next_funding > expected_horizon_seconds:
         return 0.0  # position closes before settlement -- §9.7
-    side_u = str(side or "").upper()
-    sign = 1.0 if side_u in ("BUY", "LONG") else -1.0 if side_u in ("SELL", "SHORT") else 0.0
+    sign = 1.0 if side_u in ("BUY", "LONG") else -1.0
     signed_rate_bps = current_funding_rate_bps * sign
-    return max(0.0, signed_rate_bps) + FUNDING_BUFFER_BPS
+    # Project the current rate over every settlement crossed by the horizon.
+    # This is an estimate, not a claim that future funding rates are known.
+    intervals = (expected_horizon_seconds - seconds_to_next_funding) / funding_interval_seconds
+    _validate_number("funding_intervals", intervals)
+    settlements = 1 + math.floor(intervals)
+    return max(0.0, signed_rate_bps) * settlements + FUNDING_BUFFER_BPS
 
 
 def evaluate_edge(
@@ -216,8 +259,7 @@ def evaluate_edge(
         ("decision_latency_ms", decision_latency_ms),
         ("expected_horizon_seconds", expected_horizon_seconds),
     ):
-        if val is None or not math.isfinite(val):
-            raise ValueError(f"{name} must be a finite number, got {val!r}")
+        _validate_number(name, val, non_negative=name != "gross_expected_move_bps")
 
     exit_type = (expected_exit_order_type or EXPECTED_EXIT_ORDER_TYPE).strip().lower()
     if exit_type not in ("maker", "taker"):

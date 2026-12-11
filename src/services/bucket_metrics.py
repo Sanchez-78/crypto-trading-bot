@@ -4,8 +4,10 @@ Tracks closed paper trade stats by explore_bucket to measure
 exploration effectiveness per bucket.
 """
 import logging
+import math
 import time
 from typing import Dict, Optional
+from src.core.trade_metrics_contract import classify_trade_outcome, compute_profit_factor
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +29,8 @@ def _init_bucket_metrics(bucket: str) -> None:
             "avg_net_pnl_pct": 0.0,
             "sum_net_pnl_pct": 0.0,
             "profit_factor": 0.0,
+            "positive_net_pnl_pct": 0.0,
+            "negative_net_pnl_pct": 0.0,
             "timeout_count": 0,
             "tp_count": 0,
             "sl_count": 0,
@@ -63,12 +67,10 @@ def update_bucket_metrics(closed_trade: dict) -> None:
             sub_bucket = ""
         sub_bucket = str(sub_bucket).strip()
 
-        outcome = closed_trade.get("outcome") or "FLAT"
-        if outcome is None:
-            outcome = "FLAT"
-        outcome = str(outcome).strip() or "FLAT"
-
         net_pnl_pct = float(closed_trade.get("net_pnl_pct") or 0.0)
+        if not math.isfinite(net_pnl_pct):
+            raise ValueError("Bucket net PnL must be finite")
+        outcome = classify_trade_outcome(closed_trade, net_pnl_pct)
         exit_reason = closed_trade.get("exit_reason") or "UNKNOWN"
         if exit_reason is None:
             exit_reason = "UNKNOWN"
@@ -128,22 +130,16 @@ def update_bucket_metrics(closed_trade: dict) -> None:
         if sub_metrics and sub_metrics["count"] > 0:
             sub_metrics["wr"] = (sub_metrics["wins"] / sub_metrics["count"]) * 100.0
 
-        # Profit factor (avoid divide by zero)
-        if metrics["losses"] > 0:
-            winning_pnl = sum(
-                float(t.get("net_pnl_pct", 0.0))
-                for t in _BUCKET_METRICS.get(bucket, {}).get("_closed_trades", [])
-                if t.get("outcome") == "WIN"
-            )
-            losing_pnl = abs(sum(
-                float(t.get("net_pnl_pct", 0.0))
-                for t in _BUCKET_METRICS.get(bucket, {}).get("_closed_trades", [])
-                if t.get("outcome") == "LOSS"
-            ))
-            if losing_pnl > 1e-9:
-                metrics["profit_factor"] = winning_pnl / losing_pnl
-        else:
-            metrics["profit_factor"] = 1.0 if metrics["wins"] > 0 else 0.0
+        # Keep bounded running sums; the old _closed_trades list was never
+        # populated. Include FLAT amounts and update the sub-bucket too.
+        for aggregate in (metrics, sub_metrics):
+            if aggregate is None:
+                continue
+            aggregate["positive_net_pnl_pct"] += max(net_pnl_pct, 0.0)
+            aggregate["negative_net_pnl_pct"] += min(net_pnl_pct, 0.0)
+            aggregate["profit_factor"] = compute_profit_factor([
+                aggregate["positive_net_pnl_pct"], aggregate["negative_net_pnl_pct"],
+            ])
 
         # Exit reason rates
         if exit_reason == "TIMEOUT":

@@ -1,4 +1,4 @@
-"""
+r"""
 CryptoMaster Local Learning Storage
 Purpose: Replace Firebase for learning/metrics (unlimited reads, zero quota cost)
 Status: ✅ PRODUCTION

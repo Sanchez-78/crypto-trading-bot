@@ -10,9 +10,12 @@ State persisted as JSON; survives restarts.
 import json
 import os
 import logging
+import math
 import time
 from collections import deque
 from typing import Optional, Dict, List
+from src.core.trade_metrics_contract import classify_trade_outcome, compute_profit_factor
+from src.services.strategy_safety import shadow_execution_forbidden
 
 log = logging.getLogger(__name__)
 
@@ -57,7 +60,8 @@ class PaperAdaptiveLearning:
         self._state_file = state_file or _STATE_FILE
 
         self.lifetime_n = 0
-        self.lifetime_pf = 1.0
+        self.lifetime_pf = 0.0
+        self.profit_factor_basis = "all_net_pnl"
         self.lifetime_expectancy = 0.0
         self.lifetime_net_pnl = 0.0
         # 2026-08-13 forensics (_workspace/23_lifetime_metric_was_rolling100.md):
@@ -292,7 +296,7 @@ class PaperAdaptiveLearning:
                     # Firebase/new format
                     lm = data.get("lifetime_metrics", {})
                     self.lifetime_n = lm.get("trades_closed", 0)
-                    self.lifetime_pf = lm.get("profit_factor", 1.0)
+                    self.lifetime_pf = lm.get("profit_factor", 0.0)
                     self.lifetime_expectancy = lm.get("expectancy", 0.0)
                     self.lifetime_net_pnl = lm.get("net_pnl", 0.0)
                     gross_wins = lm.get("gross_wins")
@@ -300,11 +304,15 @@ class PaperAdaptiveLearning:
                 else:
                     # Old JSON format (fallback)
                     self.lifetime_n = data.get("lifetime_n", 0)
-                    self.lifetime_pf = data.get("lifetime_pf", 1.0)
+                    self.lifetime_pf = data.get("lifetime_pf", 0.0)
                     self.lifetime_expectancy = data.get("lifetime_expectancy", 0.0)
                     self.lifetime_net_pnl = data.get("lifetime_net_pnl", 0.0)
                     gross_wins = data.get("lifetime_gross_wins")
                     gross_losses = data.get("lifetime_gross_losses")
+
+                # Older totals excluded nonzero FLAT amounts. A truncated
+                # rolling window cannot reconstruct those historical sums.
+                self.profit_factor_basis = data.get("profit_factor_basis", "legacy_outcome_totals")
 
                 # 2026-08-13 (_workspace/23_lifetime_metric_was_rolling100.md):
                 # true cumulative gross win/loss sums. If this state predates
@@ -419,6 +427,7 @@ class PaperAdaptiveLearning:
         Also save to local JSON for compatibility and offline fallback.
         """
         data = {
+            "profit_factor_basis": self.profit_factor_basis,
             "lifetime_metrics": {
                 "trades_closed": self.lifetime_n,
                 "profit_factor": self.lifetime_pf,
@@ -464,6 +473,7 @@ class PaperAdaptiveLearning:
             os.makedirs(os.path.dirname(self._state_file), exist_ok=True)
             # Flatten data for JSON compatibility (Firebase uses nested format)
             json_data = {
+                "profit_factor_basis": self.profit_factor_basis,
                 "lifetime_n": self.lifetime_n,
                 "lifetime_pf": self.lifetime_pf,
                 "lifetime_expectancy": self.lifetime_expectancy,
@@ -541,9 +551,12 @@ class PaperAdaptiveLearning:
 
         try:
             net_pnl_pct = float(trade.get("net_pnl_pct", 0.0))
+            if not math.isfinite(net_pnl_pct):
+                raise ValueError("Non-finite net PnL")
         except (TypeError, ValueError):
-            net_pnl_pct = 0.0
-        outcome = str(trade.get("outcome", "FLAT"))
+            log.warning("[LEARNING_RECORD_CLOSE_INVALID_PNL] trade_id=%s", trade_id)
+            return
+        outcome = classify_trade_outcome(trade, net_pnl_pct)
         symbol = str(trade.get("symbol", "UNKNOWN"))
         regime = str(trade.get("regime", "UNKNOWN"))
         side = str(trade.get("side", "UNKNOWN"))
@@ -571,9 +584,9 @@ class PaperAdaptiveLearning:
         # rolling100-window approximation this used to silently be.
         self.lifetime_n += 1
         self.lifetime_net_pnl += net_pnl_pct
-        if outcome == "WIN":
+        if net_pnl_pct > 0:
             self._lifetime_gross_wins += net_pnl_pct
-        elif outcome == "LOSS":
+        elif net_pnl_pct < 0:
             self._lifetime_gross_losses += abs(net_pnl_pct)
         self.lifetime_expectancy = self.lifetime_net_pnl / self.lifetime_n
         self.lifetime_pf = self._pf_from_gross(self._lifetime_gross_wins, self._lifetime_gross_losses)
@@ -656,6 +669,7 @@ class PaperAdaptiveLearning:
         - Not shadow-only
         - Not timeout_no_price
         - Valid trade_id, symbol, outcome (WIN/LOSS/FLAT accepted)
+        - Explicit readiness flags; neither research nor evidence-only admission
         - Opened after qualification_started_at (provenance check)
         - Not already counted (deduplication)
         """
@@ -664,10 +678,11 @@ class PaperAdaptiveLearning:
         symbol = trade.get("symbol", "UNKNOWN")
         outcome = trade.get("outcome", "FLAT")
         training_bucket = trade.get("training_bucket", "")
-        entry_ts = trade.get("entry_ts") or trade.get("opened_at") or time.time()
+        entry_ts = trade.get("entry_ts", trade.get("opened_at"))
 
         # D_NEG must not contribute
-        if training_bucket == "D_NEG_EV_CONTROL":
+        buckets = (trade.get(key) for key in ("bucket", "training_bucket", "explore_bucket"))
+        if "D_NEG_EV_CONTROL" in buckets:
             log.debug(
                 "[PAPER_QUALIFICATION_SKIP] trade_id=%s reason=d_neg_ev_control symbol=%s",
                 trade_id, symbol
@@ -685,8 +700,17 @@ class PaperAdaptiveLearning:
             return
 
         # Shadow-only excluded
-        if trade.get("learning_shadow_skip") or trade.get("shadow_only"):
+        if trade.get("learning_shadow_skip") or shadow_execution_forbidden(trade):
             log.debug("[PAPER_QUALIFICATION_SKIP] trade_id=%s reason=shadow_only", trade_id)
+            return
+
+        if (trade.get("evidence_only")
+                or ("strict_ev" in trade and trade["strict_ev"] is not True)
+                or trade.get("p0_gate_reason") == "P0_ADMIT_EVIDENCE_COLLECTION"
+                or trade.get("learning_source") == "paper_evidence_collection"
+                or "P0_8_PLUS_EVIDENCE_COLLECTION" in
+                    (trade.get(key) for key in ("bucket", "training_bucket", "explore_bucket"))):
+            log.debug("[PAPER_QUALIFICATION_SKIP] trade_id=%s reason=evidence_only", trade_id)
             return
 
         # Valid fields required
@@ -700,10 +724,19 @@ class PaperAdaptiveLearning:
             return
 
         # P1.1AP-O1A1: Require post-epoch opened trade provenance
-        if entry_ts < self.qualification_started_at:
+        try:
+            if isinstance(entry_ts, bool) or isinstance(self.qualification_started_at, bool):
+                raise ValueError("Boolean timestamp")
+            entry_ts = float(entry_ts)
+            epoch_ts = float(self.qualification_started_at)
+            valid_provenance = (math.isfinite(entry_ts) and math.isfinite(epoch_ts)
+                                and 0 < epoch_ts <= entry_ts <= time.time())
+        except (TypeError, ValueError, OverflowError):
+            valid_provenance = False
+        if not valid_provenance:
             log.debug(
                 "[PAPER_QUALIFICATION_SKIP] trade_id=%s reason=pre_epoch_or_unproven_open "
-                "entry_ts=%.1f qualification_started_at=%.1f",
+                "entry_ts=%s qualification_started_at=%s",
                 trade_id, entry_ts, self.qualification_started_at
             )
             return
@@ -717,8 +750,8 @@ class PaperAdaptiveLearning:
         # These are recovery trades; they should learn but not count toward REAL readiness
         learning_source = trade.get("learning_source", "")
         paper_learning_only = trade.get("paper_learning_only", False)
-        real_readiness_eligible = trade.get("real_readiness_eligible", True)
-        readiness_eligible = trade.get("readiness_eligible", True)
+        real_readiness_eligible = trade.get("real_readiness_eligible") is True
+        readiness_eligible = trade.get("readiness_eligible") is True
 
         if learning_source == "paper_starvation_learning" or paper_learning_only or not real_readiness_eligible:
             log.info(
@@ -728,8 +761,8 @@ class PaperAdaptiveLearning:
             )
             return
 
-        # Also skip if readiness_eligible=False for starvation buckets
-        if not readiness_eligible and training_bucket in ("PAPER_STARVATION_DISCOVERY", "C_WEAK_EV_TRAIN"):
+        # Eligibility is explicit for every source, never inferred from a bucket.
+        if not readiness_eligible:
             log.info(
                 "[PAPER_QUALIFICATION_SKIP] trade_id=%s reason=readiness_ineligible "
                 "bucket=%s readiness_eligible=False",
@@ -775,21 +808,15 @@ class PaperAdaptiveLearning:
         return sum(net_pnl_pcts) / len(net_pnl_pcts)
 
     def _compute_pf(self, trades: List) -> float:
-        """Profit factor: gross_wins / abs(gross_losses)."""
-        gross_wins = sum(net for net, outcome in trades if outcome == "WIN")
-        gross_losses = abs(sum(net for net, outcome in trades if outcome == "LOSS"))
-        return self._pf_from_gross(gross_wins, gross_losses)
+        """Canonical PF includes the PnL of FLAT outcomes."""
+        return compute_profit_factor([net for net, outcome in trades])
 
     def _pf_from_gross(self, gross_wins: float, gross_losses: float) -> float:
         """Profit factor from already-summed gross wins/losses (both >= 0)."""
-        if gross_losses == 0:
-            return 1.0 if gross_wins >= 0 else 0.0
-        return gross_wins / gross_losses if gross_wins > 0 else 0.0
+        return compute_profit_factor([gross_wins, -gross_losses])
 
     def _compute_rolling_pf(self, window: deque) -> float:
         """PF for a rolling window."""
-        if not window:
-            return 1.0
         return self._compute_pf([(e[0], e[1]) for e in window])
 
     def _update_segment_policy(self, segment_key: str) -> None:
@@ -1053,7 +1080,7 @@ class PaperAdaptiveLearning:
         # P1.1AP-O1A1: Phase 3 - Compute recent behavior from qualification window only
         # Recent-20: last 20 entries from qualification_window (not rolling20 which is legacy all-time)
         qual_recent_20 = list(self.qualification_window)[-20:] if self.qualification_window else []
-        rolling20_pf = self._compute_rolling_pf(qual_recent_20) if qual_recent_20 else 1.0
+        rolling20_pf = self._compute_rolling_pf(qual_recent_20)
         rolling20_exp = self._compute_expectancy([e[0] for e in qual_recent_20]) if qual_recent_20 else 0.0
 
         # Extract symbols from qualification_window only (post-epoch eligible trades)
@@ -1203,7 +1230,7 @@ class PaperAdaptiveLearning:
 
             # Compute segment metrics if segment_key provided
             segment_n = 0
-            segment_pf = 1.0
+            segment_pf = 0.0
             segment_exp = 0.0
             segment_weight = 1.0
 
@@ -1228,6 +1255,7 @@ class PaperAdaptiveLearning:
                 "lifecycle": self.lifecycle,
                 "lifetime_n": self.lifetime_n,
                 "lifetime_pf": self.lifetime_pf,
+                "profit_factor_basis": self.profit_factor_basis,
                 "lifetime_expectancy": self.lifetime_expectancy,
                 "rolling20_n": len(self.rolling20),
                 "rolling20_pf": rolling20_pf,
@@ -1253,20 +1281,21 @@ class PaperAdaptiveLearning:
             return {
                 "lifecycle": "PAPER_COLLECTING",
                 "lifetime_n": 0,
-                "lifetime_pf": 1.0,
+                "lifetime_pf": 0.0,
+                "profit_factor_basis": "unavailable",
                 "lifetime_expectancy": 0.0,
                 "rolling20_n": 0,
-                "rolling20_pf": 1.0,
+                "rolling20_pf": 0.0,
                 "rolling20_expectancy": 0.0,
                 "rolling50_n": 0,
-                "rolling50_pf": 1.0,
+                "rolling50_pf": 0.0,
                 "rolling50_expectancy": 0.0,
                 "rolling100_n": 0,
-                "rolling100_pf": 1.0,
+                "rolling100_pf": 0.0,
                 "rolling100_expectancy": 0.0,
                 "segment_key": None,
                 "segment_n": 0,
-                "segment_pf": 1.0,
+                "segment_pf": 0.0,
                 "segment_expectancy": 0.0,
                 "segment_weight": 1.0,
                 "unresolved_anomalies": 0,
@@ -1339,16 +1368,11 @@ def get_segment_metrics(symbol: str, regime: str, side: str) -> Optional[Dict]:
         # activated. Use index-based, length-tolerant parsing instead. Index 0 is
         # net_pnl_pct, index 1 is outcome; both exist in the 4- and 6-tuple formats.
         n = len(matching)
-        wins = sum(1 for e in matching if len(e) >= 2 and e[1] == "WIN")
-        losses = sum(1 for e in matching if len(e) >= 2 and e[1] == "LOSS")
-
-        # Profit factor
-        wins_pnl = sum(float(e[0]) for e in matching if len(e) >= 2 and e[1] == "WIN")
-        losses_pnl = abs(sum(float(e[0]) for e in matching if len(e) >= 2 and e[1] == "LOSS"))
-        pf = wins_pnl / losses_pnl if losses_pnl > 0 else (1.0 if wins_pnl > 0 else 0.0)
-
-        # Expectancy
-        expectancy = sum(float(e[0]) for e in matching if len(e) >= 1) / n if n > 0 else 0.0
+        # FLAT is an outcome threshold, not zero PnL. Its gains and costs
+        # must contribute to PF and expectancy just like every other close.
+        pnl_values = [float(e[0]) for e in matching]
+        pf = compute_profit_factor(pnl_values)
+        expectancy = sum(pnl_values) / n
 
         return {
             "n": n,

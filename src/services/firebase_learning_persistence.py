@@ -18,42 +18,85 @@ from datetime import datetime
 
 log = logging.getLogger(__name__)
 
-# Async Firebase sync thread (background, non-blocking)
+# Async Firebase backup (background, non-blocking).
+# 2026-12-10 (Codex Firebase review, bod 4): the old code kept an unbounded FIFO list (one entry per save,
+# one sent per 5 min, oldest first), called save_batch() while holding the lock and took the same lock again
+# on failure (self-deadlock). save_batch() is the TRADE batch writer: _slim_trade() dropped every learning
+# field, so no learning state was ever backed up, and each sync stored an empty phantom "trade" in
+# trades_paper, the trade-history cache and system/stats. Now only the newest snapshot waits; it is written
+# outside the lock as one JSON document (Firestore cannot hold the nested arrays of the state), and a failed
+# write is put back only if no newer snapshot arrived meanwhile.
 _firebase_sync_thread = None
-_firebase_sync_queue = []
+_firebase_sync_pending = None          # (seq, data) of the newest snapshot not yet written, or None
+_firebase_sync_seq = 0
 _firebase_sync_lock = threading.Lock()
+_FIREBASE_SYNC_INTERVAL_S = 300
+_FIREBASE_STATE_COLLECTION = "learning_state"
+_FIREBASE_STATE_DOC = "regime_tp_strategy"
+_FIREBASE_STATE_MAX_BYTES = 900_000    # Firestore document limit is 1 MiB; keep a margin for the other fields
+
+
+class _StateTooLarge(ValueError):
+    """A snapshot that can never be written; it is dropped instead of retried every 5 minutes."""
+
+
+def _queue_firebase_snapshot(data: Dict[str, Any]) -> None:
+    global _firebase_sync_pending, _firebase_sync_seq
+    with _firebase_sync_lock:
+        _firebase_sync_seq += 1
+        _firebase_sync_pending = (_firebase_sync_seq, data)
+
+
+def _write_state_document(data: Dict[str, Any]) -> None:
+    """One document write; raises on any failure (caller decides about retry)."""
+    payload = json.dumps(data, sort_keys=True, default=str)   # size first: an oversized snapshot is never retried
+    size = len(payload.encode("utf-8"))
+    if size > _FIREBASE_STATE_MAX_BYTES:
+        raise _StateTooLarge("state_json %d bytes > %d" % (size, _FIREBASE_STATE_MAX_BYTES))
+    from src.services import firebase_client as fc
+    if fc.db is None:
+        raise RuntimeError("firebase_unavailable")
+    allowed, current, limit = fc._can_write(1)
+    if not allowed:
+        raise RuntimeError("write_quota_exhausted %s/%s" % (current, limit))
+    fc.db.collection(fc.col(_FIREBASE_STATE_COLLECTION)).document(_FIREBASE_STATE_DOC).set({
+        "state_json": payload,
+        "schema_version": data.get("schema_version", 1),
+        "state_timestamp": data.get("timestamp"),
+        "saved_at": time.time(),
+    })
+    fc._record_write(1)
+
+
+def _sync_once(writer=None) -> bool:
+    """Write the newest pending snapshot (if any). Returns True when one was written."""
+    global _firebase_sync_pending
+    writer = writer or _write_state_document
+    with _firebase_sync_lock:
+        item, _firebase_sync_pending = _firebase_sync_pending, None
+    if item is None:
+        return False
+    try:
+        writer(item[1])                                   # network I/O outside the lock
+    except Exception as e:
+        if not isinstance(e, _StateTooLarge):
+            with _firebase_sync_lock:
+                if _firebase_sync_pending is None:        # keep a newer snapshot if one arrived
+                    _firebase_sync_pending = item
+        log.warning(f"[LEARNING_FIREBASE_SYNC_ERROR] {type(e).__name__}: {str(e)[:200]}")
+        return False
+    log.info("[LEARNING_FIREBASE_SYNC] Firebase backup written (snapshot %d)" % item[0])
+    return True
 
 
 def _async_firebase_sync():
-    """Background thread to sync learning state to Firebase (best effort)."""
-    try:
-        from src.services.firebase_client import save_batch
-    except ImportError:
-        log.warning("[LEARNING_FIREBASE] Firebase not available for async sync")
-        return
-
+    """Background thread: back up the newest learning state every 5 minutes (best effort)."""
     while True:
-        time.sleep(300)  # Every 5 minutes
-        with _firebase_sync_lock:
-            if not _firebase_sync_queue:
-                continue
-
-            data = _firebase_sync_queue.pop(0)
-            try:
-                # Save learning state as a "document" in Firebase
-                batch = [{
-                    "collection": "learning_state",
-                    "doc_id": "regime_tp_strategy",
-                    "data": data,
-                    "timestamp": time.time()
-                }]
-                save_batch(batch)
-                log.info("[LEARNING_FIREBASE_SYNC] Async Firebase sync completed")
-            except Exception as e:
-                log.warning(f"[LEARNING_FIREBASE_SYNC_ERROR] {e}")
-                # Put it back in queue for retry
-                with _firebase_sync_lock:
-                    _firebase_sync_queue.insert(0, data)
+        time.sleep(_FIREBASE_SYNC_INTERVAL_S)
+        try:
+            _sync_once()
+        except Exception as e:                            # the thread must survive anything
+            log.warning(f"[LEARNING_FIREBASE_SYNC_ERROR] {type(e).__name__}: {str(e)[:200]}")
 
 
 def start_async_firebase_sync():
@@ -111,9 +154,8 @@ class FirebaseLearningPersistence:
 
             self.last_save_ts = time.time()
 
-            # Queue for async Firebase sync (best effort, non-blocking)
-            with _firebase_sync_lock:
-                _firebase_sync_queue.append(data)
+            # Newest snapshot for the async Firebase backup (best effort, non-blocking)
+            _queue_firebase_snapshot(data)
 
             lifetime = learning_obj.get("lifetime_metrics", {})
             log.info(f"[LEARNING_PERSIST] Saved: {lifetime.get('trades_closed', 0)} trades, "

@@ -57,6 +57,7 @@ class StrategySignal:
 
     reason_codes: Tuple[str, ...] = field(default_factory=tuple)
     evidence_only: bool = True
+    shadow_only: bool = False
 
     def __post_init__(self) -> None:
         # Fail closed on construction (§2.5) rather than deferring validation
@@ -69,7 +70,9 @@ class StrategySignal:
             if not val or not isinstance(val, str):
                 raise ValueError(f"StrategySignal.{name} must be a non-empty string, got {val!r}")
 
-        if self.side.upper() not in ("BUY", "SELL", "LONG", "SHORT"):
+        if self.side.upper() not in ("BUY", "SELL", "LONG", "SHORT") and not (
+            self.shadow_only and self.side.upper() == "HOLD"
+        ):
             raise ValueError(f"StrategySignal.side must be BUY/SELL/LONG/SHORT, got {self.side!r}")
 
         for name in ("reference_price", "gross_expected_move_bps", "expected_cost_bps",
@@ -120,6 +123,7 @@ class SignalEvaluation:
     risk_reason: str
 
     evaluated_at_ms: int
+    learning_metadata: Mapping[str, FeatureValue] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -131,6 +135,7 @@ class SignalEvaluation:
 
 # Validation (§30.1)
 REJECT_SIGNAL_SCHEMA = "REJECT_SIGNAL_SCHEMA"
+REJECT_SHADOW_ONLY = "REJECT_SHADOW_ONLY"
 REJECT_UNKNOWN_STRATEGY = "REJECT_UNKNOWN_STRATEGY"
 REJECT_STRATEGY_DISABLED = "REJECT_STRATEGY_DISABLED"
 REJECT_STALE_MARKET_DATA = "REJECT_STALE_MARKET_DATA"
@@ -148,6 +153,8 @@ P0_ADMIT_STRICT_EV = "P0_ADMIT_STRICT_EV"
 P0_ADMIT_EVIDENCE_COLLECTION = "P0_ADMIT_EVIDENCE_COLLECTION"
 P0_REJECT_QUARANTINED = "P0_REJECT_QUARANTINED"
 P0_REJECT_NOT_IN_EVIDENCE_SCOPE = "P0_REJECT_NOT_IN_EVIDENCE_SCOPE"
+P0_REJECT_EVIDENCE_BUDGET = "P0_REJECT_EVIDENCE_BUDGET"
+P0_REJECT_PAPER_LEARNING = "P0_REJECT_PAPER_LEARNING"
 
 # Risk (§30.5)
 # REJECT_RISK_UNAVAILABLE: the risk guard itself could not be evaluated

@@ -35,6 +35,7 @@ doubly-wrong tail-slicing below was removed -- each detector now scans the
 full (already time-scoped) `last_logs` it's given.
 """
 import logging
+import re
 import time
 import threading
 from typing import Dict, List, Optional, Tuple
@@ -154,25 +155,66 @@ def detect_quota_approaching(last_logs: List[str]) -> Tuple[bool, Dict[str, int]
     return approaching or critical, quota, reason
 
 
+# 2026-12-10 (Codex decision, _workspace/firebase_learning_review_20261210/codex_review.md bod 3): the old
+# check measured time since the last legacy learning marker from 0 at start. The main P0.8+ flow never
+# writes those markers (it learns from local SQLite), so the alert fired for ever ("1796887172s without
+# update"). Now a stall needs a legacy close that waits for its learning update: a [PAPER_EXIT] line of
+# paper_trade_executor (it carries training_bucket=) outside the known ineligible buckets, with no
+# update/skip marker for the same trade_id within _LEARNING_STALL_THRESHOLD of first seeing the close.
+_LEGACY_INELIGIBLE_BUCKET_PREFIXES = ("P0_8_PLUS", "D_NEG")
+_LEARNING_DONE_MARKERS = ("V5_BRIDGE_LEARNING_UPDATE", "PAPER_CANONICAL_LEARNING_UPDATE",
+                          "PAPER_LEARNING_SHADOW_SKIP", "LEARNING_SKIPPED", "PAPER_POSITION_QUARANTINED")
+_LEARNING_TRACK_MAX = 500
+_pending_legacy_closes: Dict[str, float] = {}   # trade_id -> monitor time the close was first seen
+_learning_done_ids: Dict[str, float] = {}       # trade_id -> monitor time the update/skip was seen
+
+
+def _field(line: str, name: str) -> Optional[str]:
+    """Value of `name=` as a whole word ('bucket=' never matches inside 'training_bucket=')."""
+    m = re.search(r"(?:^|\s)" + re.escape(name) + r"=(\S+)", line)
+    return m.group(1) if m else None
+
+
+def _bounded_put(d: Dict[str, float], key: str, value: float) -> None:
+    d.setdefault(key, value)
+    while len(d) > _LEARNING_TRACK_MAX:
+        d.pop(next(iter(d)))                     # oldest insertion first
+
+
 def detect_learning_stall(last_logs: List[str], current_time: float) -> Tuple[bool, str]:
-    """Detect if learning updates stalled.
+    """Detect a legacy learning update that did not follow its eligible close.
 
     Returns: (is_stalled, reason)
     """
+    seen_update = False
     for log_line in last_logs:
-        if "V5_BRIDGE_LEARNING_UPDATE" in log_line or "PAPER_CANONICAL_LEARNING_UPDATE" in log_line:
-            # Found recent learning update
-            _monitor_state["last_learning_update"] = current_time
-            _monitor_state["learning_stall_count"] = 0
-            return False, "Learning active"
+        if any(m in log_line for m in _LEARNING_DONE_MARKERS):
+            seen_update = seen_update or "LEARNING_UPDATE" in log_line
+            tid = _field(log_line, "trade_id")
+            if tid:
+                _bounded_put(_learning_done_ids, tid, current_time)
+                _pending_legacy_closes.pop(tid, None)
+            if seen_update:
+                _monitor_state["last_learning_update"] = current_time
+    for log_line in last_logs:
+        if "[PAPER_EXIT]" not in log_line or "training_bucket=" not in log_line:
+            continue
+        tid, bucket, reason = _field(log_line, "trade_id"), _field(log_line, "bucket"), _field(log_line, "reason")
+        if (not tid or not bucket or not reason or tid in _learning_done_ids or reason == "TIMEOUT_NO_PRICE"
+                or (bucket or "").startswith(_LEGACY_INELIGIBLE_BUCKET_PREFIXES)):
+            continue
+        _bounded_put(_pending_legacy_closes, tid, current_time)
 
-    time_since_learning = current_time - _monitor_state["last_learning_update"]
-
-    if time_since_learning > _LEARNING_STALL_THRESHOLD:
+    if not _pending_legacy_closes:
+        _monitor_state["learning_stall_count"] = 0
+        return False, "Learning active" if seen_update else "Learning OK (no legacy close waiting for an update)"
+    oldest_tid, oldest_ts = min(_pending_legacy_closes.items(), key=lambda kv: kv[1])
+    waited = current_time - oldest_ts
+    if waited > _LEARNING_STALL_THRESHOLD:
         _monitor_state["learning_stall_count"] += 1
-        return True, f"Learning stalled: {time_since_learning:.0f}s without update"
-
-    return False, f"Learning OK (last: {time_since_learning:.0f}s ago)"
+        return True, (f"Learning stalled: {len(_pending_legacy_closes)} legacy close(s) without update, "
+                      f"oldest {oldest_tid} waiting {waited:.0f}s")
+    return False, f"Learning OK ({len(_pending_legacy_closes)} legacy close(s) waiting, oldest {waited:.0f}s)"
 
 
 def detect_dashboard_zero(last_logs: List[str], current_time: float) -> Tuple[bool, str]:

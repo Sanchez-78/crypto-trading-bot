@@ -293,6 +293,7 @@ def generate_candidates(
     now_ms: int,
     expected_horizon_seconds: int = 300,
     data_quality: float = 1.0,
+    include_cost_rejected: bool = False,
 ) -> List[StrategySignal]:
     """§14's top-level candidate generator, structured identically to
     strategy_trend_cost_aware_v1.generate_candidates() and
@@ -346,7 +347,7 @@ def generate_candidates(
         # §14.3's setup criteria include the distance clearing costs and
         # uncertainty; router still independently recomputes and re-checks
         # this (identical split to every other P0.8+ strategy).
-        if not edge.admitted:
+        if not edge.admitted and not include_cost_rejected:
             continue
 
         confidence = _confidence(features, regime_confidence, data_quality)

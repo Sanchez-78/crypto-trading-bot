@@ -18,12 +18,17 @@ Structure:
 
 import logging
 import time as _time
+from threading import RLock
+from src.core.trade_metrics_contract import extract_trade_profit, classify_trade_outcome
+
+_STATE_LOCK = RLock()
 
 _canonical_state = {
     "source": "empty",
     "trades_total": 0,
     "trades_won": 0,
     "trades_lost": 0,
+    "trades_flat": 0,
     "validation": "pending",
     "mismatch_gap": 0,
     "timestamp": 0.0,
@@ -32,7 +37,20 @@ _canonical_state = {
 
 def get_canonical_state() -> dict:
     """Get current canonical state (read-only)."""
-    return _canonical_state.copy()
+    with _STATE_LOCK:
+        return _canonical_state.copy()
+
+
+def record_trade_outcome(outcome: str) -> int:
+    """Count the persisted WIN/LOSS/FLAT outcome exactly once per closed trade."""
+    field = {"WIN": "trades_won", "LOSS": "trades_lost", "FLAT": "trades_flat"}.get(outcome)
+    if field is None:
+        raise ValueError(f"Unknown trade outcome: {outcome}")
+    with _STATE_LOCK:
+        _canonical_state[field] = _canonical_state.get(field, 0) + 1
+        _canonical_state["trades_total"] = _canonical_state.get("trades_total", 0) + 1
+        _canonical_state["timestamp"] = _time.time()
+        return _canonical_state[field]
 
 
 def get_authoritative_trade_count() -> int:
@@ -42,20 +60,12 @@ def get_authoritative_trade_count() -> int:
 
 def increment_trades_won() -> int:
     """V10.27: Runtime update when trade closes as WIN. Returns new count."""
-    global _canonical_state
-    _canonical_state["trades_won"] += 1
-    _canonical_state["trades_total"] = _canonical_state.get("trades_total", 0) + 1
-    _canonical_state["timestamp"] = _time.time()
-    return _canonical_state["trades_won"]
+    return record_trade_outcome("WIN")
 
 
 def increment_trades_lost() -> int:
     """V10.27: Runtime update when trade closes as LOSS. Returns new count."""
-    global _canonical_state
-    _canonical_state["trades_lost"] += 1
-    _canonical_state["trades_total"] = _canonical_state.get("trades_total", 0) + 1
-    _canonical_state["timestamp"] = _time.time()
-    return _canonical_state["trades_lost"]
+    return record_trade_outcome("LOSS")
 
 
 def _load_from_firestore() -> dict:
@@ -76,6 +86,7 @@ def _load_from_firestore() -> dict:
             "trades_total": data.get("trades", 0),
             "trades_won": data.get("trades_won", 0),
             "trades_lost": data.get("trades_lost", 0),
+            "trades_flat": data.get("trades_flat", 0),
         }
     except Exception as e:
         logging.warning(f"[CANONICAL] Failed to load from Firestore: {e}")
@@ -101,24 +112,13 @@ def _load_from_redis() -> dict:
             "trades_total": data.get("trades", 0),
             "trades_won": data.get("trades_won", 0),
             "trades_lost": data.get("trades_lost", 0),
+            "trades_flat": data.get("trades_flat", 0),
         }
     except Exception as e:
         logging.debug(f"[CANONICAL] Failed to load from Redis: {e}")
         return None
 
 
-def _extract_profit(trade: dict) -> float:
-    """Extract profit from trade using consistent field priority."""
-    for field in ("profit", "pnl", "net_pnl"):
-        if field in trade:
-            try:
-                return float(trade[field] or 0.0)
-            except (TypeError, ValueError):
-                pass
-    try:
-        return float(trade.get("evaluation", {}).get("profit", 0.0) or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
 
 
 def _load_from_history(history: list) -> dict:
@@ -131,18 +131,20 @@ def _load_from_history(history: list) -> dict:
             "trades_lost": 0,
         }
 
-    won = sum(1 for t in history if _extract_profit(t) > 0)
-    lost = sum(1 for t in history if _extract_profit(t) <= 0)
+    outcomes = [classify_trade_outcome(t, extract_trade_profit(t)) for t in history]
+    won = outcomes.count("WIN")
+    lost = outcomes.count("LOSS")
 
     return {
         "source": "history",
         "trades_total": len(history),
         "trades_won": won,
         "trades_lost": lost,
+        "trades_flat": outcomes.count("FLAT"),
     }
 
 
-def _validate_consistency(trades_total: int, trades_won: int, trades_lost: int) -> tuple[str, int]:
+def _validate_consistency(trades_total: int, trades_won: int, trades_lost: int, trades_flat: int = 0) -> tuple[str, int]:
     """
     Validate trades_won + trades_lost ≈ trades_total.
 
@@ -151,7 +153,7 @@ def _validate_consistency(trades_total: int, trades_won: int, trades_lost: int) 
     if trades_total == 0:
         return "ok", 0
 
-    computed_total = trades_won + trades_lost
+    computed_total = trades_won + trades_lost + trades_flat
     gap = abs(computed_total - trades_total)
 
     max_gap = max(1, int(trades_total * 0.05))
@@ -196,7 +198,7 @@ def initialize_canonical_state(history: list = None) -> dict:
     validation, gap = _validate_consistency(
         result["trades_total"],
         result["trades_won"],
-        result["trades_lost"]
+        result["trades_lost"], result.get("trades_flat", 0)
     )
 
     if validation == "ok":
@@ -212,6 +214,7 @@ def initialize_canonical_state(history: list = None) -> dict:
         "trades_total": result["trades_total"],
         "trades_won": result["trades_won"],
         "trades_lost": result["trades_lost"],
+        "trades_flat": result.get("trades_flat", 0),
         "validation": validation,
         "mismatch_gap": gap,
         "timestamp": _time.time(),

@@ -6,6 +6,7 @@ Never loses trades if Firebase is unavailable.
 """
 
 import logging
+import threading
 from typing import Optional
 
 from . import config
@@ -35,6 +36,7 @@ class V5LegacyFirebaseWriter:
         self.firebase_client = firebase_client
         self.quota_guard = quota_guard or V5LegacyQuotaGuard()
         self.outbox = outbox or DurableOutbox()
+        self._flush_lock = threading.Lock()
 
     def write_open(self, event: LegacyPaperOpenEvent) -> bool:
         """
@@ -279,6 +281,11 @@ class V5LegacyFirebaseWriter:
             return False
 
     def flush_outbox(self, limit: int = 20) -> dict:
+        """Serialize selection, delivery and acknowledgement across flush callers."""
+        with self._flush_lock:
+            return self._flush_outbox_locked(limit)
+
+    def _flush_outbox_locked(self, limit: int) -> dict:
         """
         Attempt to flush outbox entries to Firebase.
 

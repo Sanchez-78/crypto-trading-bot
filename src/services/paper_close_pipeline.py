@@ -39,7 +39,7 @@ CLOSE_PIPELINE_POLICY_VERSION = 1
 # paper_trade_executor.py:2700). normal_rde_take / paper_adaptive_recovery are
 # deliberately NOT admitted yet — their fill/close data contract must be verified
 # before inclusion (audit 10.6), so shadow parity keeps them ineligible.
-ELIGIBLE_PAPER_SOURCES = frozenset({"training_sampler", "paper_evidence_collection"})
+ELIGIBLE_PAPER_SOURCES = frozenset({"training_sampler", "paper_evidence_collection", "strict_take"})
 
 EFFECT_TYPES = ("adaptive_learning", "bucket_metrics", "legacy_bridge", "firebase_sync")
 
@@ -159,7 +159,8 @@ def from_closed_trade(closed_trade: Mapping[str, Any]) -> PaperCloseEvent:
         readiness_eligible=bool(ct.get("readiness_eligible", False)),
         metadata={"paper_source": str(paper_source),
                   "bucket": str(ct.get("bucket", "")),
-                  "shadow_only": bool(ct.get("shadow_only") or ct.get("learning_shadow_skip"))},
+                  "shadow_only": bool(ct.get("shadow_only") or ct.get("learning_shadow_skip")
+                                      or ct.get("learning_shadow_only"))},
     )
 
 

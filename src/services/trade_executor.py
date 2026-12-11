@@ -1657,11 +1657,33 @@ def _save_paper_trade_closed(closed_trade: dict) -> None:
         }
 
         # V10.22: Save to local cache FIRST (primary store)
+        local_saved = False
         try:
             from src.services.local_persistent_cache import save_closed_trade
             save_closed_trade(closed_trade)
+            local_saved = True
         except Exception as e:
             log.warning(f"[LOCAL_CACHE_SAVE_FAILED] {e}")
+
+        # 2026-12-10: [PAPER_EXIT] once per locally saved close. It used to follow the Firestore
+        # add, so every failed add (~75-80 % of P0.8+ closes: TrendFeatures is not a Firestore
+        # value) also dropped this line. Safe formatting: a bad field must not skip the line or the add.
+        if local_saved:
+            def _num(value, spec):
+                try:
+                    return format(float(value), spec)
+                except (TypeError, ValueError, OverflowError):
+                    try:
+                        return str(value)[:40]           # a missing/odd value never drops the line
+                    except Exception:
+                        return "unformattable"
+            log.info(
+                f"[PAPER_EXIT] trade_id={closed_trade.get('trade_id')} symbol={closed_trade.get('symbol')} "
+                f"entry={closed_trade.get('entry_price')} exit={closed_trade.get('exit_price')} "
+                f"reason={closed_trade.get('exit_reason')} outcome={closed_trade.get('outcome')} "
+                f"net_pnl_pct={_num(closed_trade.get('net_pnl_pct', 0), '.4f')} "
+                f"net_pnl_usd={_num(closed_trade.get('net_pnl_usd', 0), '.8f')}"
+            )
 
         # Save to Firebase (paper trades in separate collection)
         try:
@@ -1669,14 +1691,6 @@ def _save_paper_trade_closed(closed_trade: dict) -> None:
             if db:
                 # Write to trades_paper collection (separate from live trades)
                 db.collection(col("trades_paper")).add(paper_record)
-
-                # V10.22: Log [PAPER_EXIT] for dashboard to parse
-                log.info(
-                    f"[PAPER_EXIT] trade_id={closed_trade.get('trade_id')} symbol={closed_trade.get('symbol')} "
-                    f"entry={closed_trade.get('entry_price')} exit={closed_trade.get('exit_price')} "
-                    f"reason={closed_trade.get('exit_reason')} outcome={closed_trade.get('outcome')} "
-                    f"net_pnl_pct={closed_trade.get('net_pnl_pct', 0):.4f} net_pnl_usd={closed_trade.get('net_pnl_usd', 0):.8f}"
-                )
 
                 # P1.1AP-I2: Skip legacy LEARNING_UPDATE log for D_NEG shadow trades
                 # P1.1AP-J: Rename non-shadow log to [PAPER_TRADE_SAVED] to avoid confusion with canonical learning
@@ -1695,7 +1709,12 @@ def _save_paper_trade_closed(closed_trade: dict) -> None:
                         closed_trade.get("bucket") or closed_trade.get('explore_bucket', 'A_STRICT_TAKE'),
                     )
         except Exception as e:
-            log.warning(f"[LEARNING_WRITE_FAILED] source=paper {e}")
+            # 2026-12-10: was [LEARNING_WRITE_FAILED] with the whole record in the text; this is the
+            # trades_paper archive write, not a learning update (P0.8+ learns from local SQLite).
+            log.warning(
+                "[TRADES_PAPER_WRITE_FAILED] trade_id=%s symbol=%s error=%s: %.200s",
+                closed_trade.get("trade_id"), closed_trade.get("symbol"), type(e).__name__, e,
+            )
 
         # Skip duplicate learning updates for training_sampler trades —
         # close_paper_position() already calls _safe_learning_update_for_paper_trade()
@@ -1725,224 +1744,6 @@ def _paper_train_router_allowed(symbol: str, side: str, source: str) -> bool:
     return True
 
 
-def _maybe_route_to_paper_training(signal: dict, current_price: float, reject_reason: str) -> bool:
-    """P1.1M: Route blocked signal to paper training in paper_train mode.
-
-    In paper_train mode, signals that are blocked by operational gates
-    (DUPLICATE_CANDIDATE, UNBLOCK_LIMIT, etc.) are routed to the training
-    sampler instead of being silently dropped.
-
-    Args:
-        signal: The signal dict
-        current_price: Current market price
-        reject_reason: Reason for rejection (e.g., "DUPLICATE_CANDIDATE")
-
-    Returns:
-        True if a paper training position was opened, False if skipped
-    """
-    try:
-        from src.core.runtime_mode import get_trading_mode
-        from src.services.paper_training_sampler import maybe_open_training_sample
-
-        mode = get_trading_mode()
-        if mode.value != "paper_train":
-            return False
-
-        sym = signal.get("symbol", "UNKNOWN")
-        side = signal.get("action", "UNKNOWN")
-
-        # Check if symbol is disabled
-        disabled_syms = _get_disabled_symbols()
-        if sym.upper() in disabled_syms:
-            log.warning(
-                "[PAPER_DISABLED_SYMBOL] symbol=%s is in disabled list %s, rejecting",
-                sym, disabled_syms,
-            )
-            return False
-
-        # P1.1P: Router pre-throttle — skip if already routed for this symbol/side/source within TTL
-        if not _paper_train_router_allowed(sym, side, reject_reason):
-            return False
-
-        # Log routing boundary
-        log.info(
-            "[PAPER_TRAIN_ROUTER] source=%s symbol=%s price=%.8f",
-            reject_reason,
-            sym,
-            current_price,
-        )
-
-        # Try to open training sample
-        result = maybe_open_training_sample(
-            signal=signal,
-            ctx={},
-            reason=reject_reason,
-            current_price=current_price,
-        )
-
-        # P1.1AB: Log training sampler check
-        bucket = result.get("bucket", "UNKNOWN")
-        open_symbol = len([p for p in _positions.values() if p.get("symbol") == sym])
-        open_bucket = len([p for p in _positions.values() if p.get("explore_bucket") == bucket])
-        _pipeline_record_training_check(sym, bucket, open_symbol, open_bucket, result.get("allowed", False), result.get("reason", "unknown"))
-
-        if result.get("allowed"):
-            # Open the paper position using the training sampler result
-            try:
-                # Build a modified signal with inferred side if needed
-                trade_signal = dict(signal)
-                if result.get("side_inferred"):
-                    trade_signal["action"] = result["side"]
-
-                # P1.1AB: Log paper entry attempt
-                _pipeline_record_paper_entry_attempt(sym, result.get("bucket", ""), current_price)
-
-                # P1.1AC: Mark candidate as evaluated (after entry attempt, not before)
-                # This prevents duplicate gate from blocking multiple signals in same cycle
-                try:
-                    from src.services.candidate_dedup import mark_candidate_evaluated
-                    mark_candidate_evaluated(trade_signal)
-                except Exception:
-                    pass  # If dedup unavailable, continue anyway
-
-                # P1.1AP-N2: Build extra dict with recovery metadata if applicable
-                extra = {
-                    "paper_source": "training_sampler",
-                    "training_bucket": result.get("bucket", ""),
-                    "original_decision": reject_reason,
-                    "reject_reason": reject_reason,
-                    "side_inferred": result.get("side_inferred", False),
-                    "cost_edge_ok": result.get("cost_edge_ok", False),
-                    "cost_edge_bypassed": result.get("cost_edge_bypassed", False),
-                    "cost_edge_bypass_reason": result.get("cost_edge_bypass_reason", "none"),
-                    "bootstrap_closed_trades": result.get("bootstrap_closed_trades", 0),
-                    "expected_move_pct": result.get("expected_move_pct", 0.0),
-                    "expected_move_src": result.get("expected_move_src", ""),  # P1.1AP-N2B: Preserve source metadata
-                    "required_move_pct": result.get("required_move_pct", 0.0),
-                    "size_mult": result.get("size_mult", 0.0),
-                    "max_hold_s": result.get("max_hold_s", 300),
-                    "features": signal.get("features", {}),
-                    "regime": signal.get("regime", "RANGING"),
-                    "score_at_entry": signal.get("score", 0.0),
-                    "score_raw": trade_signal.get("score_raw", trade_signal.get("score", None)),
-                    "score_final": trade_signal.get("score_final", trade_signal.get("score", None)),
-                }
-
-                # P0-FIX (2026-08-06): wire size_mult into an actual dollar size.
-                # Evidence (_workspace/10_wr_low_intake.md): result["size_mult"]
-                # already reflects the learned segment weight (see the paired
-                # fix in paper_training_sampler.py), but open_paper_position()
-                # only honors a size adjustment via extra["final_size_usd"] --
-                # size_mult alone was stored as inert metadata (mirrors the
-                # working pattern already used by the exploration path at
-                # paper_exploration.py:712). Without this, the sampler-path fix
-                # above would be a no-op: the learned weight would be computed
-                # correctly but never change the dollar amount risked.
-                #
-                # IMPORTANT (paper-learning-agent review, 2026-08-06): this also
-                # activates the training bucket's own BASE size fraction, which
-                # was equally dead code -- _get_training_bucket() returns a
-                # small probe fraction per bucket (e.g. 0.01-0.08 for
-                # C_NEG_EV_PROBE/C_WEAK_EV_TRAIN/PAPER_STARVATION_DISCOVERY,
-                # by design: these are meant to be small training/exploration
-                # probes, not full-size bets), which was ALSO never applied
-                # before this fix. So the effective size change here is
-                # (bucket_base_fraction * segment_weight), not segment_weight
-                # alone -- expect training-sample position sizes to shrink by
-                # roughly 12-95x from what they were pre-fix. This is the
-                # designed behavior for this admission path finally taking
-                # effect, not a new bug -- do not mistake the resulting drop
-                # in per-trade dollar P&L magnitude for a regression when
-                # reviewing post-deploy metrics. Segment health should be read
-                # from WR/PF/expectancy (computed on net_pnl_pct, size-
-                # invariant), not from absolute dollar sums, going forward.
-                _sampler_size_mult = result.get("size_mult", 0.0)
-                if _sampler_size_mult and _sampler_size_mult != 1.0:
-                    try:
-                        from src.services.paper_trade_executor import _calculate_dynamic_position_size
-                        extra["final_size_usd"] = _calculate_dynamic_position_size(trade_signal) * _sampler_size_mult
-                    except Exception as e:
-                        log.warning("[PAPER_SAMPLER_SIZE_MULT_APPLY_ERROR] symbol=%s err=%s", sym, e)
-
-                # P1.1AP-N2: Add recovery admission metadata if applicable
-                if result.get("recovery_admission"):
-                    extra["learning_source"] = "paper_adaptive_recovery"
-                    extra["admission_reason"] = "paper_learning_must_continue"
-                    extra["historical_health"] = "BAD"
-
-                open_result = open_paper_position(
-                    signal=trade_signal,
-                    price=current_price,
-                    ts=time.time(),
-                    reason=f"TRAINING_SAMPLER:{reject_reason}",
-                    extra=extra,
-                )
-                if open_result.get("status") == "opened":
-                    # P1.1AB: Record successful entry
-                    trade_id = open_result.get("trade_id", "UNKNOWN")
-                    _pipeline_record_paper_entry_success(sym, result.get("bucket", ""), trade_id)
-
-                    # P1.1AP-N2: Log recovery admission entry (in addition to normal PAPER_TRAIN_ENTRY)
-                    if result.get("recovery_admission"):
-                        log.info(
-                            "[PAPER_LEARNING_ENTRY] trade_id=%s symbol=%s side=%s "
-                            "learning_source=paper_adaptive_recovery admission_reason=paper_learning_must_continue "
-                            "historical_health=BAD original_decision=%s reject_reason=%s ev=%.4f "
-                            "expected_move_pct=%.4f expected_move_src=%s cost_edge_ok=False",
-                            trade_id,
-                            sym,
-                            result["side"],
-                            reject_reason,
-                            reject_reason,
-                            float(signal.get("ev", 0.0)),
-                            result.get("expected_move_pct", 0.0),
-                            result.get("expected_move_src", ""),
-                        )
-
-                    log.info(
-                        "[PAPER_TRAIN_ENTRY] bucket=%s symbol=%s side=%s price=%.8f "
-                        "cost_edge_ok=%s cost_edge_bypassed=%s bypass_reason=%s bootstrap_closed=%d expected_move_pct=%.4f side_inferred=%s source=%s",
-                        result.get("bucket", ""),
-                        sym,
-                        result["side"],
-                        current_price,
-                        result.get("cost_edge_ok", False),
-                        result.get("cost_edge_bypassed", False),
-                        result.get("cost_edge_bypass_reason", "none"),
-                        result.get("bootstrap_closed_trades", 0),
-                        result.get("expected_move_pct", 0.0),
-                        result.get("side_inferred", False),
-                        reject_reason,
-                    )
-
-                    # P1.1AH: Check for quality entry mismatch
-                    from src.services.paper_trade_executor import check_quality_entry_mismatch
-                    check_quality_entry_mismatch(trade_id, sym, "training_sampler")
-
-                    return True
-                else:
-                    # P1.1AB: Record paper entry skip
-                    _pipeline_record_paper_entry_skip(sym, result.get("bucket", ""), open_result.get("reason", "open_failed"))
-                    log.info(
-                        "[PAPER_TRAIN_BLOCKED] symbol=%s bucket=%s reason=%s",
-                        sym,
-                        result.get("bucket", ""),
-                        open_result.get("reason", "open_failed"),
-                    )
-                    return False
-            except Exception as e:
-                log.warning(f"[PAPER_TRAIN_OPEN_ERROR] {sym}: {e}")
-                return False
-        else:
-            # P1.1AP-N1 Fix 2: Recovery admission path for positive candidates rejected for health
-            # If candidate has positive EV but was rejected for health reasons,
-            # P1.1AP-N2: Recovery admission is now handled in paper_training_sampler.py
-            # Training sampler declined (sampler logs [PAPER_TRAIN_SKIP])
-            return False
-
-    except Exception as e:
-        log.warning(f"[PAPER_TRAIN_ROUTING_ERROR] {e}")
-        return False
 
 
 def _pipeline_record_signal(symbol: str, side: str, regime: str, ev: float, p: float, score: float) -> None:
@@ -2008,17 +1809,11 @@ def _pipeline_record_drop(symbol: str, reject_reason: str) -> None:
     )
 
 
-def _drop_and_route_to_training(signal: dict, current_price: float, reject_reason: str) -> None:
-    """P1.1AD: Log drop and route accepted candidate to training sampler in paper_train mode."""
-    sym = signal.get("symbol", "UNKNOWN")
-    _pipeline_record_drop(sym, reject_reason)
-    try:
-        from src.core.runtime_mode import get_trading_mode
-        mode = get_trading_mode()
-        if mode.value == "paper_train":
-            _maybe_route_to_paper_training(signal, current_price, f"PORTFOLIO_GATE:{reject_reason}")
-    except Exception:
-        pass
+def _record_entry_rejection(signal: dict, current_price: float, reject_reason: str) -> None:
+    """Record a final rejection; it cannot initiate another trade.
+    current_price is retained for existing caller signatures.
+    """
+    _pipeline_record_drop(signal.get("symbol", "UNKNOWN"), reject_reason)
 
 
 def _pipeline_emit_summary() -> None:
@@ -2138,7 +1933,6 @@ def handle_signal(signal):
         if not allowed:
             log.info(f"    candidate_gate: {reason}  sym={sym}")
             # P1.1M: Route to paper training in paper_train mode
-            _maybe_route_to_paper_training(signal, signal.get("price", 0), f"DUPLICATE_CANDIDATE:{reason}")
             return
 
         # Check 2: Same symbol + same side in last 30 seconds
@@ -2146,7 +1940,6 @@ def handle_signal(signal):
         if not allowed:
             log.info(f"    candidate_gate: {reason}  sym={sym}")
             # P1.1M: Route to paper training in paper_train mode
-            _maybe_route_to_paper_training(signal, signal.get("price", 0), f"DUPLICATE_CANDIDATE:{reason}")
             return
 
         # Check 3: Bootstrap frequency cap (max 6 opens per 60s during cold start)
@@ -2154,7 +1947,6 @@ def handle_signal(signal):
         if not allowed:
             log.info(f"    candidate_gate: {reason}  sym={sym}")
             # P1.1M: Route to paper training in paper_train mode
-            _maybe_route_to_paper_training(signal, signal.get("price", 0), f"DUPLICATE_CANDIDATE:{reason}")
             return
     except Exception as e:
         log.warning(f"[DEDUP_GUARD_FAIL] {e} — proceeding without dedup checks")
@@ -2265,59 +2057,7 @@ def handle_signal(signal):
                 _replace_if_better(signal)   # fall back to ws/EV rotation
         else:
             # V10.13u+20 P1.1: Paper exploration from rejected signals
-            _explored = False
-            try:
-                from src.core.runtime_mode import is_paper_mode, paper_exploration_enabled
-                from src.services.paper_exploration import paper_exploration_override
-
-                if is_paper_mode() and paper_exploration_enabled():
-                    # Try to explore this rejection
-                    explore_ctx = {
-                        "reject_reason": reason,
-                        "recovery_ready": False,
-                        "probe_ready": False,
-                    }
-                    ov = paper_exploration_override(signal, explore_ctx)
-                    if ov.get("allowed"):
-                        entry_price = signal.get("price")
-                        if entry_price is None or not isinstance(entry_price, (int, float)):
-                            log.warning(
-                                "[PAPER_EXPLORE_SKIP] symbol=%s reason=no_real_price reject_reason=%s",
-                                sym, reason
-                            )
-                        else:
-                            _explored = True
-                            open_paper_position(
-                                signal,
-                                price=entry_price,
-                                ts=time.time(),
-                                reason="PAPER_EXPLORE",
-                                extra={
-                                    "paper_source": "exploration_reject",
-                                    "explore_bucket": ov["bucket"],
-                                    "original_decision": "REJECT",
-                                    "reject_reason": reason,
-                                    "size_mult": ov["size_mult"],
-                                    "max_hold_s": ov["max_hold_s"],
-                                    "tags": ov["tags"],
-                                    "score_raw": signal.get("score_raw", signal.get("score", None)),
-                                    "score_final": signal.get("score_final", signal.get("score", None)),
-                                },
-                            )
-                            log.warning(
-                                "[PAPER_EXPLORE_ENTRY] bucket=%s symbol=%s side=%s original_decision=REJECT "
-                                "ev=%.4f score=%.3f price=%.8f reason=%s",
-                                ov["bucket"], sym, signal.get("action", "BUY"),
-                                signal.get("ev", 0.0), signal.get("score", 0.0),
-                                entry_price, ov["reason"]
-                            )
-            except ImportError:
-                pass  # Paper exploration not available
-            except Exception as e:
-                log.debug(f"[PAPER_EXPLORE_ERROR] {e}")
-
-            if not _explored:
-                log.info(f"    portfolio gate: {reason}  sym={sym}")
+            log.info(f"    portfolio gate: {reason}  sym={sym}")
         return
 
     entry = signal["price"]
@@ -2349,13 +2089,13 @@ def handle_signal(signal):
     if not _is_dev_fade and not _has_min_edge(entry, tp_est, sl_est):
         log.info(f"    portfolio gate: min_edge  sym={sym}  "
               f"tp={abs(tp_est-entry)/entry:.4f}  sl={abs(sl_est-entry)/entry:.4f}")
-        _drop_and_route_to_training(signal, entry, "min_edge")
+        _record_entry_rejection(signal, entry, "min_edge")
         return
     _sig_ev = signal.get("ev", 0.0)   # set by RDE evaluate_signal; 0.0 = conservative
     if not _is_dev_fade and _reject_bad_rr(entry, tp_est, sl_est, ev=_sig_ev, atr_pct=atr_pct):
         rr  = abs(tp_est - entry) / max(abs(sl_est - entry), 1e-9)
         log.info(f"    portfolio gate: bad_rr  sym={sym}  rr={rr:.2f}")
-        _drop_and_route_to_training(signal, entry, "bad_rr")
+        _record_entry_rejection(signal, entry, "bad_rr")
         return
 
     # QUIET_RANGE: skip when ATR < 2.5× round-trip fee.
@@ -2372,7 +2112,7 @@ def handle_signal(signal):
                 if mode.value != "paper_train":
                     log.info(f"    portfolio gate: quiet_atr_fee  sym={sym}  "
                           f"atr={_atr_pct:.4f}<{2.5*FEE_RT:.4f}")
-                    _drop_and_route_to_training(signal, entry, "quiet_atr_fee")
+                    _record_entry_rejection(signal, entry, "quiet_atr_fee")
                     return
                 # In paper_train, bypass gate to route to training sampler
                 log.debug(f"    [QUIET_ATR_BYPASS] symbol={sym} paper_train=true "
@@ -2380,7 +2120,7 @@ def handle_signal(signal):
             except Exception:
                 log.info(f"    portfolio gate: quiet_atr_fee  sym={sym}  "
                       f"atr={_atr_pct:.4f}<{2.5*FEE_RT:.4f}")
-                _drop_and_route_to_training(signal, entry, "quiet_atr_fee")
+                _record_entry_rejection(signal, entry, "quiet_atr_fee")
                 return
 
     # Bootstrap open: bypass staleness/cost gates until 30 closed trades
@@ -2397,7 +2137,7 @@ def handle_signal(signal):
     tick_ms = max(100, min(500, int(atr / max(entry, 1e-9) * 100_000)))
     if not bootstrap_open and not valid(sig_ts, tick_ms, vol_f):
         log.info(f"    portfolio gate: stale_signal  sym={sym}")
-        _drop_and_route_to_training(signal, entry, "stale_signal")
+        _record_entry_rejection(signal, entry, "stale_signal")
         return
 
     # ── Mammon-inspired: dual staleness guards ───────────────────────────────
@@ -2427,7 +2167,7 @@ def handle_signal(signal):
                         "sig=%.6f  cur=%.6f  drift=%.2f%%",
                         sym, entry, _cur, _drift * 100,
                     )
-                    _drop_and_route_to_training(signal, entry, "price_drift")
+                    _record_entry_rejection(signal, entry, "price_drift")
                     return
 
                 # Guard B — ATR-normalised z-score cancel
@@ -2440,7 +2180,7 @@ def handle_signal(signal):
                             "sig=%.6f  cur=%.6f  z=%.2f>=%.1f",
                             sym, entry, _cur, _z, _CANCEL_Z_SIGMA,
                         )
-                        _drop_and_route_to_training(signal, entry, "mean_dev_cancel")
+                        _record_entry_rejection(signal, entry, "mean_dev_cancel")
                         return
         except Exception:
             pass
@@ -2448,7 +2188,7 @@ def handle_signal(signal):
     ws_raw = signal.get("ws", 0.5)
     if not bootstrap_open and not _is_dev_fade and not pre_cost(ws_raw, FEE_RT):
         log.info(f"    portfolio gate: pre_cost  sym={sym}  ws={ws_raw:.3f}")
-        _drop_and_route_to_training(signal, entry, "pre_cost")
+        _record_entry_rejection(signal, entry, "pre_cost")
         return
 
     reg    = signal.get("regime", "RANGING")
@@ -2472,7 +2212,7 @@ def handle_signal(signal):
     if not bootstrap_open and not is_paper and not _is_dev_fade and _fw_score < _FW_MIN:
         log.info(f"    portfolio gate: fw_score  sym={sym}  "
               f"score={_fw_score:.2f}<{_FW_MIN}  regime={reg}")
-        _drop_and_route_to_training(signal, entry, "fw_score")
+        _record_entry_rejection(signal, entry, "fw_score")
         return
     ws_adj = ob_adjust(ws_raw, ob)
     ws_adj = ev_adjust(ws_adj, sym, reg)
@@ -2486,7 +2226,7 @@ def handle_signal(signal):
     force = _force_trade_guard()
     if force and reg == "QUIET_RANGE":
         log.info(f"    portfolio gate: force_quiet  sym={sym}  regime=QUIET_RANGE")
-        _drop_and_route_to_training(signal, entry, "force_quiet")
+        _record_entry_rejection(signal, entry, "force_quiet")
         return
 
     import math
@@ -2517,7 +2257,7 @@ def handle_signal(signal):
                           economic_size_mult=_econ_mult_v1013)
     if base == 0.0:
         log.info(f"    portfolio gate: exposure_full  sym={sym}")
-        _drop_and_route_to_training(signal, entry, "exposure_full")
+        _record_entry_rejection(signal, entry, "exposure_full")
         return
     thr      = get_ev_threshold()
     ws_thr   = ws_threshold()
@@ -2593,7 +2333,7 @@ def handle_signal(signal):
                                 volatility=atr_pct)
     if _meta == 0.0:
         log.info(f"    portfolio gate: meta_hard_stop  DD={_dd_mc:.1%}  sym={sym}")
-        _drop_and_route_to_training(signal, entry, "meta_hard_stop")
+        _record_entry_rejection(signal, entry, "meta_hard_stop")
         return
     size *= _meta
 
@@ -2757,7 +2497,7 @@ def handle_signal(signal):
     ctrl = failure_control(_positions)
     if ctrl == 0.0:
         log.info(f"    portfolio gate: failure_halt  sym={sym}  mode={bootstrap_mode()}")
-        _drop_and_route_to_training(signal, entry, "failure_halt")
+        _record_entry_rejection(signal, entry, "failure_halt")
         return
     size *= ctrl
 
@@ -2801,7 +2541,7 @@ def handle_signal(signal):
     if not _is_dev_fade and not cost_guard_bootstrap(edge):
         log.info(f"    portfolio gate: cost_guard  sym={sym}  "
               f"edge={edge:.4f}  mode={bootstrap_mode()}")
-        _drop_and_route_to_training(signal, entry, "cost_guard")
+        _record_entry_rejection(signal, entry, "cost_guard")
         return
 
     # ── V10.12b: Portfolio Risk Budget ────────────────────────────────────────
@@ -2906,7 +2646,6 @@ def handle_signal(signal):
         if not _can_open:
             log.warning(f"[UNBLOCK_LIMIT] {sym} {_reason} — signal skipped")
             # P1.1M: Route to paper training in paper_train mode instead of silently dropping
-            _maybe_route_to_paper_training(signal, signal.get("price", 0), f"UNBLOCK_LIMIT:{_reason}")
             return  # BUG FIX: return (not return None) for consistency
         record_unblock_trade()
     
@@ -2944,70 +2683,36 @@ def handle_signal(signal):
     # P1.1W: CRITICAL — Route paper_train signals to paper BEFORE live order gates
     # This prevents LIVE_ORDER_DISABLED spam and ensures paper trades never reach live code
     if is_paper_mode_local:
-        # P1.1Y: In paper_train mode, check if A_STRICT_TAKE is enabled
-        # Default: disabled (PAPER_TRAIN_STRICT_TAKE_ENABLED=false) to allow C_WEAK_EV_TRAIN training
-        from src.core.runtime_mode import get_trading_mode
-        trading_mode = get_trading_mode()
-        is_paper_train = trading_mode.value == "paper_train"
-        strict_take_enabled = os.getenv("PAPER_TRAIN_STRICT_TAKE_ENABLED", "false").strip().lower() == "true"
-
-        should_skip_strict_take = is_paper_train and not strict_take_enabled
-
-        if should_skip_strict_take:
-            # P1.1Y: Log throttled [PAPER_STRICT_TAKE_SKIP] to allow C_WEAK_EV_TRAIN training
-            # P1.1AD: Route accepted A_STRICT_TAKE candidate into training sampler instead of dropping
-            now_ts = time.time()
-            last_log = _PAPER_STRICT_TAKE_SKIP_THROTTLE.get(sym, 0.0)
-            if now_ts - last_log >= _PAPER_STRICT_TAKE_SKIP_TTL:
-                log.warning(
-                    f"[PAPER_STRICT_TAKE_SKIP] symbol={sym} mode=paper_train reason=disabled_for_training"
-                )
-                _PAPER_STRICT_TAKE_SKIP_THROTTLE[sym] = now_ts
-
-            # P1.1AD: Bridge accepted A_STRICT_TAKE candidates into training sampler
-            log.info(
-                "[PAPER_TRAIN_BRIDGE] symbol=%s from_bucket=A_STRICT_TAKE "
-                "training_bucket=C_WEAK_EV_TRAIN reason=strict_take_disabled_for_training",
-                sym
-            )
-            _maybe_route_to_paper_training(
-                signal=signal,
-                current_price=actual_entry,
-                reject_reason="STRICT_TAKE_ROUTED_TO_TRAINING"
+        # Both paper modes execute the admitted signal through the same broker.
+        extra_meta = {
+            "paper_source": "strict_take",
+            "training_bucket": "A_STRICT_TAKE",
+            "original_decision": "TAKE",
+            "reject_reason": None,
+            "side_inferred": False,
+            "cost_edge_ok": True,  # Strict TAKE passes cost-edge by definition
+            "expected_move_pct": float(signal.get("ev", 0.0)) * 100,
+            "required_move_pct": 0.23,
+            "size_mult": 1.0,
+            "max_hold_s": int(os.getenv("PAPER_TRAINING_MAX_HOLD_S", "300")),
+            "features": signal.get("features", {}),
+            "regime": regime,
+            "score_at_entry": signal.get("score", 0.0),
+            "score_raw": signal.get("score_raw", signal.get("score", None)),
+            "score_final": signal.get("score_final", signal.get("score", None)),
+            "tp_from_executor": tp,  # V10.22: Pass pre-computed TP from trade_executor
+            "sl_from_executor": sl,  # V10.22: Pass pre-computed SL from trade_executor
+        }
+        _paper_result = open_paper_position(signal, actual_entry, time.time(), "RDE_TAKE", extra=extra_meta)
+        if _paper_result.get("status") == "opened":
+            log.warning(
+                f"[PAPER_ROUTED] symbol={sym} side={signal['action']} "
+                f"price={actual_entry:.8f} ev={signal.get('ev', 0):.4f}"
             )
         else:
-            # P1.1M: Include training metadata for strict TAKE in paper_train mode
-            # V10.22 CRITICAL FIX: Pass computed TP/SL from trade_executor to paper_trade_executor
-            # (Previously these were computed but discarded, causing paper positions to have 0 TP/SL)
-            extra_meta = {
-                "paper_source": "strict_take",
-                "training_bucket": "A_STRICT_TAKE",
-                "original_decision": "TAKE",
-                "reject_reason": None,
-                "side_inferred": False,
-                "cost_edge_ok": True,  # Strict TAKE passes cost-edge by definition
-                "expected_move_pct": float(signal.get("ev", 0.0)) * 100,
-                "required_move_pct": 0.23,
-                "size_mult": 1.0,
-                "max_hold_s": int(os.getenv("PAPER_TRAINING_MAX_HOLD_S", "300")),
-                "features": signal.get("features", {}),
-                "regime": regime,
-                "score_at_entry": signal.get("score", 0.0),
-                "score_raw": signal.get("score_raw", signal.get("score", None)),
-                "score_final": signal.get("score_final", signal.get("score", None)),
-                "tp_from_executor": tp,  # V10.22: Pass pre-computed TP from trade_executor
-                "sl_from_executor": sl,  # V10.22: Pass pre-computed SL from trade_executor
-            }
-            _paper_result = open_paper_position(signal, actual_entry, time.time(), "RDE_TAKE", extra=extra_meta)
-            if _paper_result.get("status") == "opened":
-                log.warning(
-                    f"[PAPER_ROUTED] symbol={sym} side={signal['action']} "
-                    f"price={actual_entry:.8f} ev={signal.get('ev', 0):.4f}"
-                )
-            else:
-                log.warning(
-                    f"[PAPER_BLOCKED] symbol={sym} reason={_paper_result.get('reason', 'unknown')}"
-                )
+            log.warning(
+                f"[PAPER_BLOCKED] symbol={sym} reason={_paper_result.get('reason', 'unknown')}"
+            )
         return  # Paper trades managed separately; do not open in live positions dict
 
     # V10.13u+20: Verify live trading is allowed before opening real orders

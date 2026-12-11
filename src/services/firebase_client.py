@@ -32,7 +32,7 @@ import firebase_admin
 from firebase_admin import credentials, firestore
 import inspect
 import logging
-import os, json, base64, time, requests, threading
+import os, json, base64, time, requests, threading, tempfile
 
 _QUOTA_LOCK = threading.RLock()
 
@@ -406,9 +406,11 @@ _PREV_WINDOW_READ_ATTRIBUTION: dict = {}
 _ATTRIBUTION_LOG_INTERVAL_S = 300
 _LAST_ATTRIBUTION_LOG_TS = 0.0
 _QUOTA_ATTRIBUTION_FILE = "local_learning_storage/quota_attribution_snapshot.json"
+_ATTRIBUTION_WRITE_LOCK = threading.Lock()
+_LAST_ATTRIBUTION_SNAPSHOT_ATTEMPT_MONOTONIC: float | None = None
 
 
-def _persist_attribution_snapshot(reason: str = "periodic") -> None:
+def _persist_attribution_snapshot(reason: str = "periodic", *, only_if_due: bool = False) -> bool:
     """P0-FIX (2026-08-06): durable, file-based read-attribution snapshot.
 
     Evidence (_workspace, task 19 this session): a Firebase quota-exhaustion
@@ -420,31 +422,66 @@ def _persist_attribution_snapshot(reason: str = "periodic") -> None:
     rotated away before anyone could read it. This writes the same
     attribution data to a small local JSON file (survives journald
     rotation/restarts) so a future incident is actually diagnosable.
-    Best-effort only: any failure here must never affect quota
-    accounting/gating itself, which is why it's wrapped and only ever
-    called from places that already hold or have released _QUOTA_LOCK
-    appropriately (never blocks the read/write path on I/O).
+    Best-effort local observability; never performs a Firestore operation.
+    The write lock serializes snapshots so an older periodic capture cannot
+    overwrite a newer 429 capture. The quota lock is released before disk I/O.
+    Periodic attempts are throttled even on disk failure to avoid retry floods;
+    an explicit 429 snapshot bypasses the heartbeat throttle.
     """
-    try:
-        with _QUOTA_LOCK:
-            snapshot = {
-                "generated_at_epoch": time.time(),
-                "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "reason": reason,
-                "reads": _QUOTA_READS,
-                "reads_limit": _QUOTA_MAX_READS,
-                "writes": _QUOTA_WRITES,
-                "writes_limit": _QUOTA_MAX_WRITES,
-                "read_attribution": dict(_READ_ATTRIBUTION),
-                "prev_window_read_attribution": dict(_PREV_WINDOW_READ_ATTRIBUTION),
-            }
-        os.makedirs(os.path.dirname(_QUOTA_ATTRIBUTION_FILE), exist_ok=True)
-        tmp_path = _QUOTA_ATTRIBUTION_FILE + ".tmp"
-        with open(tmp_path, "w") as f:
-            json.dump(snapshot, f, indent=2)
-        os.replace(tmp_path, _QUOTA_ATTRIBUTION_FILE)
-    except Exception:
-        pass  # observability only -- never let this affect quota gating
+    global _LAST_ATTRIBUTION_SNAPSHOT_ATTEMPT_MONOTONIC
+    with _ATTRIBUTION_WRITE_LOCK:
+        now_mono = time.monotonic()
+        previous = _LAST_ATTRIBUTION_SNAPSHOT_ATTEMPT_MONOTONIC
+        if only_if_due and previous is not None and now_mono - previous < _ATTRIBUTION_LOG_INTERVAL_S:
+            return False
+        _LAST_ATTRIBUTION_SNAPSHOT_ATTEMPT_MONOTONIC = now_mono
+        temporary = None
+        try:
+            with _QUOTA_LOCK:
+                now = time.time()
+                snapshot = {
+                    "generated_at_epoch": now,
+                    "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                    "reason": reason,
+                    "reads": _QUOTA_READS,
+                    "reads_limit": _QUOTA_MAX_READS,
+                    "writes": _QUOTA_WRITES,
+                    "writes_limit": _QUOTA_MAX_WRITES,
+                    "read_attribution": dict(_READ_ATTRIBUTION),
+                    "prev_window_read_attribution": dict(_PREV_WINDOW_READ_ATTRIBUTION),
+                }
+            directory = os.path.dirname(_QUOTA_ATTRIBUTION_FILE) or "."
+            os.makedirs(directory, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
+                                             prefix=".quota-attribution-", delete=False) as stream:
+                temporary = stream.name
+                json.dump(snapshot, stream, indent=2, allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if os.name == "posix":
+                os.chmod(temporary, 0o640)
+            os.replace(temporary, _QUOTA_ATTRIBUTION_FILE)
+            return True
+        except Exception as exc:
+            logging.warning("[QUOTA_SNAPSHOT_WRITE_ERROR] type=%s", type(exc).__name__)
+            return False
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    logging.warning("[QUOTA_SNAPSHOT_TEMP_CLEANUP_ERROR]")
+
+
+def refresh_quota_snapshot() -> bool:
+    """Heartbeat for the existing main loop, even with no Firebase read traffic.
+
+    At most one periodic local write attempt per 300 seconds. Counters and quota
+    windows are only observed, never reset or incremented by this heartbeat.
+    """
+    return _persist_attribution_snapshot(reason="periodic", only_if_due=True)
 
 
 def _record_read(count=1, label="unlabeled"):
@@ -462,7 +499,7 @@ def _record_read(count=1, label="unlabeled"):
         logging.warning("[QUOTA_ATTRIBUTION] reads=%d/%d top=%s",
                         _QUOTA_READS, _QUOTA_MAX_READS,
                         " ".join(f"{k}:{v}" for k, v in top))
-        _persist_attribution_snapshot(reason="periodic")
+        refresh_quota_snapshot()
     writes_pct = _QUOTA_WRITES/_QUOTA_MAX_WRITES*100
     severity = _get_quota_severity(reads_pct, writes_pct)
     import logging
@@ -921,8 +958,14 @@ def load_history(limit=HISTORY_LIMIT):
     if db is None:
         return []
 
+    trading_mode = os.getenv("TRADING_MODE", "paper_live").lower()
+    trades_collection = "trades_paper" if "paper" in trading_mode else "trades"
+    collection_name = col(trades_collection)
+    if _HISTORY_CACHE.get("collection") != collection_name:
+        _HISTORY_CACHE.update(collection=collection_name, ts=0, limit=0, data=[])
+
     # V10.15: Check in-memory cache FIRST
-    cache_key = f"history:{limit}"
+    cache_key = f"history:{collection_name}:{limit}"
     if _CACHE_ENABLED:
         cached = _MEMORY_CACHE.get(cache_key)
         if cached is not None:
@@ -953,13 +996,8 @@ def load_history(limit=HISTORY_LIMIT):
         return list(_HISTORY_CACHE["data"][:limit])
 
     try:
-        # V10.15 FIX: Determine which collection to read from based on mode
-        import os as _os_check_mode
-        trading_mode = _os_check_mode.getenv("TRADING_MODE", "paper_live").lower()
-        trades_collection = "trades_paper" if "paper" in trading_mode else "trades"
-
         docs = list(
-            db.collection(col(trades_collection))
+            db.collection(collection_name)
             .order_by("timestamp", direction=firestore.Query.DESCENDING)
             .limit(limit)
             .stream()
@@ -970,7 +1008,7 @@ def load_history(limit=HISTORY_LIMIT):
         _record_read(max(1, len(_HISTORY_CACHE["data"])), label="load_history")
 
         # V10.15: Populate caches with freshly loaded data
-        cache_key = f"history:{limit}"
+        cache_key = f"history:{collection_name}:{limit}"
         if _CACHE_ENABLED and _HISTORY_CACHE["data"]:
             _MEMORY_CACHE.set(cache_key, _HISTORY_CACHE["data"], ttl_s=HISTORY_TTL)
             _PERSISTENT_CACHE.set(cache_key, _HISTORY_CACHE["data"], doc_type="trades", ttl_s=HISTORY_TTL)

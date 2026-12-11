@@ -1,44 +1,45 @@
-"""Centralized Bearer-token auth for the dashboard API (audit PR5 / P1.6).
+"""Centralized Bearer-token auth and bind policy for the dashboard API.
 
 One middleware guards every route. The token is resolved, in order, from:
   1. a systemd credential  ($CREDENTIALS_DIRECTORY/dashboard_api_token)
   2. the DASHBOARD_API_TOKEN env var (development / tests only)
 
-Security contract (audit 9.4 / 9.10):
+Security contract (SEC-01):
   * constant-time comparison (hmac.compare_digest),
   * token never appears in logs, URLs, or error responses,
   * missing / wrong token -> 401,
-  * fail-closed: if auth is not explicitly disabled AND no server token is
-    configured, protected endpoints return 503 (never an open, unauthenticated
-    public API),
+  * fail-closed by default: a missing server token returns 503,
+  * an explicit local-development opt-out is confined to loopback by default,
+  * public unauthenticated access requires a second explicit operator opt-out,
   * the health endpoint is exempt and minimal (no strategy, no metrics),
   * X-Forwarded-For is never trusted for auth decisions.
 
-SHIP-DARK ROLLOUT (hotfix 2026-07-17): the whole security posture (localhost
-bind + auth enforcement) is OFF by default and only activates when
-DASHBOARD_SECURITY_ENABLED=1. This is required because the server autodeploys
-`main` on a timer — landing PR5's fail-closed auth by default locked the Android
-app out (503, no token). With the flag off the dashboard keeps its prior
-behaviour (public bind, no auth); flip the flag ON only once the token is
-provisioned and the app's token flow is ready.
-
-Dev/test escape hatch: DASHBOARD_AUTH_DISABLED=1 — but it applies ONLY while
-security is OFF. Once DASHBOARD_SECURITY_ENABLED=1, it is ignored (auth stays
-enforced) so a hardened posture can never be silently bypassed (audit F4).
+``DASHBOARD_SECURITY_ENABLED=0`` remains a deliberate development escape hatch.
+An operator can explicitly allow public unauthenticated access by ALSO setting
+``DASHBOARD_ALLOW_UNAUTHENTICATED_PUBLIC=1``. Both executable
+entrypoints must call :func:`resolve_bind_host`; the systemd unit also pins the
+listener to numeric loopback.  ``DASHBOARD_AUTH_DISABLED`` is retained only for
+backwards-compatible diagnostics and cannot bypass an enabled posture.
 """
 import hmac
+import ipaddress
 import logging
 import os
 
 log = logging.getLogger(__name__)
 
 _TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
 DEFAULT_EXEMPT = ("/healthz",)
+DEFAULT_BIND_HOST = "127.0.0.1"
 
 
 def security_enabled() -> bool:
-    """Master switch for the dashboard security posture. Default OFF (ship-dark)."""
-    return str(os.getenv("DASHBOARD_SECURITY_ENABLED", "")).strip().lower() in _TRUE
+    """Return whether authentication is enforced; unknown values fail closed."""
+    raw_value = os.getenv("DASHBOARD_SECURITY_ENABLED")
+    if raw_value is None:
+        return True
+    return str(raw_value).strip().lower() not in _FALSE
 
 
 def auth_disabled() -> bool:
@@ -65,6 +66,96 @@ def load_api_token() -> str | None:
     return tok or None
 
 
+def _is_loopback_host(host: str) -> bool:
+    """Classify a bind host without DNS or any external lookup.
+
+    SEC-01-E: the literal string "localhost" is deliberately NOT special-cased
+    as loopback here. Whether "localhost" actually resolves only to loopback
+    addresses depends on host-local DNS/hosts-file configuration that this
+    function cannot verify without introducing a DNS side effect (explicitly
+    disallowed for this check). Treating the literal string as automatically
+    safe would let a misconfigured or poisoned resolver silently widen the
+    insecure local-dev bind mode to a non-loopback listener. Only addresses
+    that are numerically, unconditionally loopback (127.0.0.0/8, ::1) --
+    optionally bracketed IPv6 -- are accepted here. A caller that wants
+    "localhost" must resolve it to a concrete address itself, or fall through
+    to the same enforced-auth-and-token path any other non-numeric-loopback
+    host requires.
+    """
+    normalized = host.strip().lower()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _normalize_bracketed_host(host: str) -> str:
+    """SEC-01 (evidence-closure delta session): `_is_loopback_host()` only
+    ever stripped brackets to CLASSIFY a host as loopback or not -- it never
+    changed what `resolve_bind_host()` actually returned, so a caller
+    passing `[::1]` got the bracketed string back unchanged. Brackets are
+    URL/URI syntax; whether every downstream socket-bind consumer (Flask's
+    `app.run(host=...)`, ultimately `socket.bind()`) accepts a bracketed
+    literal was never verified here, and this module does not import
+    Flask/socket to check. The documented-safe choice: accept only a
+    bracketed NUMERIC IPv6 literal and return its unbracketed canonical
+    form (which every socket API unambiguously accepts); reject malformed
+    brackets and a bracketed hostname outright rather than guess at bind
+    compatibility. A host with no brackets at all is returned unchanged.
+    """
+    starts = host.startswith("[")
+    ends = host.endswith("]")
+    if not starts and not ends:
+        return host
+    if starts != ends:
+        raise RuntimeError("malformed bracketed dashboard bind host")
+    inner = host[1:-1]
+    try:
+        parsed = ipaddress.ip_address(inner)
+    except ValueError:
+        raise RuntimeError(
+            "bracketed dashboard bind host is not a valid numeric IP literal"
+        ) from None
+    if parsed.version != 6:
+        # A bracketed IPv4 literal ("[127.0.0.1]") is not valid bind syntax
+        # for any socket API this service targets -- reject rather than
+        # silently unwrap it.
+        raise RuntimeError("bracketed dashboard bind host must be IPv6")
+    return str(parsed)
+
+
+def resolve_bind_host(configured_host: str | None = None) -> str:
+    """Resolve and validate the dashboard listener before opening a socket.
+
+    Empty/unset values become numeric loopback. Public access requires auth and
+    a configured token unless the operator explicitly selected both opt-outs.
+    Error messages intentionally contain no token value.
+    A bracketed numeric IPv6 literal is normalized to its unbracketed form;
+    malformed brackets or a bracketed non-IP value are rejected fail-closed
+    (see _normalize_bracketed_host).
+    """
+    if configured_host is None:
+        configured_host = os.getenv("DASHBOARD_BIND_HOST", "")
+    host = str(configured_host or "").strip() or DEFAULT_BIND_HOST
+    host = _normalize_bracketed_host(host)
+
+    if _is_loopback_host(host):
+        return host
+    if not security_enabled():
+        if str(os.getenv("DASHBOARD_ALLOW_UNAUTHENTICATED_PUBLIC", "")).strip().lower() in _TRUE:
+            return host
+        raise RuntimeError(
+            "non-loopback dashboard bind requires enforced authentication"
+        )
+    if not load_api_token():
+        raise RuntimeError(
+            "non-loopback dashboard bind requires a configured API token"
+        )
+    return host
+
+
 def _extract_bearer(authorization: str) -> str | None:
     if not authorization:
         return None
@@ -81,17 +172,13 @@ def evaluate(authorization_header: str) -> tuple[bool, int, str | None]:
     error_code is a machine-readable string safe to expose (never the token).
     """
     if not security_enabled():
-        # Ship-dark: with the master switch off the API is open exactly as it was
-        # before PR5 — no 503, no lockout — until security is explicitly enabled.
+        # The bind validator confines this to loopback unless the operator also
+        # explicitly chose DASHBOARD_ALLOW_UNAUTHENTICATED_PUBLIC=1.
         return True, 200, None
     if auth_disabled():
-        # Audit F4: a hardened posture (security ON) must NOT be silently
-        # bypassable. DASHBOARD_AUTH_DISABLED is a dev/test escape that applies
-        # only while security is OFF; once security is ON it is IGNORED and
-        # logged, so auth always stays enforced. (For an open dev dashboard,
-        # leave DASHBOARD_SECURITY_ENABLED unset instead.)
+        # A hardened posture must not be bypassable by a legacy environment key.
         log.warning("[DASHBOARD_AUTH] DASHBOARD_AUTH_DISABLED ignored while "
-                    "DASHBOARD_SECURITY_ENABLED=1 — auth stays enforced")
+                    "dashboard security is enabled — auth stays enforced")
     server_token = load_api_token()
     if not server_token:
         return False, 503, "auth_not_configured"
