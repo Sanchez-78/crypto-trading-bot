@@ -1,0 +1,46 @@
+# SDÍLENÁ PAMĚŤ – Claude · Codex · Gemini (CryptoMaster)
+
+Jediný zdroj pravdy o stavu práce pro všechny tři agenty. Čti celý před každým úkolem. Česky, stručně.
+Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Codex/Gemini na konci každé odpovědi dají sekci
+`ZÁPIS_DO_SDÍLENÉ_PAMĚTI` (max 3 řádky: rozhodnutí + důvod); Claude ji vloží do Deníku rozhodnutí.
+
+## Role a protokol (závazné)
+- **Uživatel** – cíle a hranice; jeho slovo má přednost.
+- **Claude** – připravuje data, implementuje, nasazuje, commituje, udržuje tento soubor. Šetří své kredity: analýzy a rozhodnutí deleguje.
+- **Codex** (`codex exec -s read-only`, vidí repo, smí spouštět read-only příkazy) – hlavní analytik a rozhodčí; review kódu před každým nasazením.
+- **Gemini** (`scripts/tools/ask-gemini.ps1`, model `gemini-4-hydrogen`; nevidí repo, jen přiložené soubory) – nezávislý druhý názor; co nelze rozhodnout z příloh, označí `NEJISTE`.
+- Shoda Codex + Gemini → Claude provede. Rozpor → rozhoduje Codex (ověří v repu). Nevratné kroky (mazání, nasazení) jen se souhlasem Codexu.
+- Zadání píše Claude do `docs/codex_prompts/<AGENT>_<TÉMA>_<DATUM>.md`, odpovědi jdou do `_workspace/<datum>_<agent>_<téma>.md`.
+
+## Pevné hranice
+- Jen PAPER; REAL zablokovaný. Neměnit TP/SL/náklady bez doloženého důkazu mimo vzorek.
+- PAPER ztráta je imaginární → **neomezovat objem obchodů**; cíl = co nejvíc obchodů s čistým učebním signálem (kontrolní rameno, známé pravděpodobnosti).
+- Stonkfly nevypínat, `src/services/stonkfly/` needitovat (hashované).
+- SQLite na serveru jen `mode=ro` + `query_only`; testy nesmí psát do skutečných runtime DB.
+- Nasazení: záloha → pre/post hash → `py_compile` → restart → ověřit PAPER, `tick complete`, bez Traceback; artefakt = bajty serveru + diff (EOL dle serveru). Nikdy necommitovat tajemství (`.env*`, `.claude/settings.local.json`).
+- Server: `root@78.47.2.198`, kód v `/opt/cryptomaster` (nenasazuje se z gitu), služba `cryptomaster`.
+
+## Aktuální stav (aktualizovat při každé změně)
+- **Ekonomika:** epocha od 2026-11-23: n=5 359, WR 30 %, −7,4 bps/obchod, gross +1,5 vs náklad ~9 bps; žádný kladný den. Výstupy nejsou příčina (`NO_EXIT_FIX`, 84 variant). Učení: všechny obchody CONTROL (`PAPER_LEARNING_CONTROL_FRACTION=1`), odhad výsledky neřadí (ρ −0,01).
+- **Nasazeno 2026-12-11:** `PAPER_PROBE_SYMBOL_COOLDOWN_S=180` (07:50 UTC); výzkumný tag Stonkfly `PAPER_STONKFLY_RESEARCH_TAG=1` (08:05 UTC, BTC, okno 1 800 s) – čeká 24h ověření 2026-12-12 ~08:13 UTC.
+- **Nasazeno 2026-12-10:** Firebase/učení opravy A–C (`LEARNING_STALL` 0×); D/E (export P0.8+ do Firebase) odloženo do přestavby žurnálu.
+- **Žurnál rozhodnutí (filtr B):** E2 běh 6 FAIL; projekce 6,45 GB/60 d > 3 GiB → běh 7 neschválen; nejdřív kompaktní replay + offline měření růstu, jinak redesign `path_parts`. Nové předobrazy: `p0_8_plus_live_pipeline.py` 7839958e…, `paper_neural_context.py` 6bce4313….
+- **Momentum test (offline):** preregistrace uzamčena (`_workspace/2026-12-11_momentum_prereg.md` + dodatek 1); stahování dat běží (`C:/Projects/_data/binance_um/`), pak `scripts/research/momentum_test.py` → verdikt Codex.
+- **Úklid git stromu:** probíhá; Gemini názor `_workspace/2026-12-11_gemini_decision_dirty_tree.md`, Codex čeká na obnovu limitu.
+
+## Otevřené úkoly (pořadí)
+1. Úklid + commit necommitovaného stromu (shoda Codex+Gemini).
+2. 24h ověření cooldownu a tagu Stonkfly → další stupeň objemu + preregistrace spárovaného testu bez/frozen/plastic.
+3. Momentum test → verdikt `INSUFFICIENT`/`STOP`/`GO_FILL_MODEL`.
+4. Žurnál: kompaktní replay + měření růstu SQLite.
+5. Recorder order book/likvidace: preregistrovaný test ~2027-01-11.
+
+## Deník rozhodnutí (append-only, nejnovější dole; 1 řádek = datum · kdo · rozhodnutí · odkaz)
+- 2026-12-10 · Codex · E2 běh 5 FAIL = vada testu (/opt EROFS) → opt_sandbox, běh 6 · `_workspace/2026-12-10_codex_decision_phase3c_e2_run5_fail.md`
+- 2026-12-10 · Codex · Ziskovost: žádný edge; momentum offline, učení v CONTROL, bez retune · `_workspace/2026-12-10_codex_design_profitability_learning.md`
+- 2026-12-10 · Codex · `NO_EXIT_FIX` – větší výhry výstupy nezískáme · `_workspace/2026-12-10_win_size/codex_win_size.md`
+- 2026-12-11 · Codex · E2 běh 6 FAIL; běh 7 neschválen (paměť replay + projekce 6,45 GB) · `_workspace/2026-12-11_codex_decision_phase3c_e2_run6_fail.md`
+- 2026-12-11 · Uživatel · Neomezovat PAPER objem (ztráta imaginární); zamítnut `PAPER_DATA_COLLECTION_ONLY` · —
+- 2026-12-11 · Codex · Momentum preregistrace + dodatek 1 (vesmír z Vision) · `_workspace/2026-12-11_momentum_prereg.md`
+- 2026-12-11 · Codex · Cooldown 300→180 s; tag Stonkfly (APPROVE_TO_DEPLOY r2) · `_workspace/2026-12-11_codex_review_learning_stonkfly.md`, `_workspace/2026-12-11_stonkfly_tag/`
+- 2026-12-11 · Uživatel · Zapojit Gemini (nejvyšší model) jako druhého poradce; sdílená paměť v tomto souboru · —

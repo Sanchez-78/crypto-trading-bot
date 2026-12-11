@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Position = 0)]
     [string]$Prompt,
 
@@ -7,6 +7,8 @@ param(
 
     # Optional: write the answer here (UTF-8) instead of only printing it.
     [string]$OutFile,
+
+    [switch]$NoShared,
 
     [string]$Model = "gemini-4-hydrogen"   # highest model that answers on this key (2026-12-11)
 )
@@ -18,7 +20,13 @@ if (-not $ApiKey) {
     exit 1
 }
 
-$Text = if ($Prompt) { $Prompt } else { "" }
+# Shared memory for Claude/Codex/Gemini is always sent first (prevents divergent context).
+$Shared = Join-Path $PSScriptRoot "..\..\docs\agents\SHARED_STATE.md"
+$Text = ""
+if (-not $NoShared -and (Test-Path $Shared)) {
+    $Text = "===== SDÍLENÁ PAMĚŤ (docs/agents/SHARED_STATE.md) – respektuj role, hranice a deník rozhodnutí; na konci odpovědi přidej sekci ZÁPIS_DO_SDÍLENÉ_PAMĚTI (max 3 řádky) =====`n" + [IO.File]::ReadAllText((Resolve-Path $Shared), [Text.Encoding]::UTF8) + "`n`n===== ZADÁNÍ =====`n"
+}
+if ($Prompt) { $Text += $Prompt }
 foreach ($f in $PromptFile) {
     $name = Split-Path $f -Leaf
     if ($name -match '^\.env' -or $name -match 'settings\.local\.json$' -or $name -match '\.(sqlite|db|pem|key)$') {

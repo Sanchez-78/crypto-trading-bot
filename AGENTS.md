@@ -1,5 +1,7 @@
 # AGENTS.md — pravidla pro Codex a další kódovací agenty
 
+> **SDÍLENÁ PAMĚŤ (čti jako první):** `docs/agents/SHARED_STATE.md` – role Claude/Codex/Gemini, hranice, aktuální stav, deník rozhodnutí. Na konci každé odpovědi přidej sekci `ZÁPIS_DO_SDÍLENÉ_PAMĚTI` (max 3 řádky).
+
 Projekt: **CryptoMaster** — papírový (PAPER) obchodní bot pro krypto, Python.
 Komunikace s uživatelem a reporty: **česky**. Identifikátory a kód: anglicky.
 
