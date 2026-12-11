@@ -21,6 +21,8 @@ def _init_git_repo(path):
 
 
 def test_current_git_sha_in_real_repo():
+    if not (REPO / ".git").exists():
+        pytest.skip("Code-only snapshot has no Git metadata")
     sha = dm.current_git_sha(str(REPO))
     assert sha and len(sha) == 40 and all(c in "0123456789abcdef" for c in sha)
 

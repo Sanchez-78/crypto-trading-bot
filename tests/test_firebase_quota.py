@@ -161,7 +161,7 @@ def test_load_bot2_metrics_uses_cache():
     assert fc.get_quota_status()["reads"] == 1
 
 
-def test_load_history_counts_documents_and_caches_by_limit():
+def test_load_history_counts_documents_and_caches_by_limit(monkeypatch):
     docs = [
         FakeSnapshot({"timestamp": 5, "symbol": "BTCUSDT"}, "a"),
         FakeSnapshot({"timestamp": 4, "symbol": "ETHUSDT"}, "b"),
@@ -169,7 +169,10 @@ def test_load_history_counts_documents_and_caches_by_limit():
         FakeSnapshot({"timestamp": 2, "symbol": "XRPUSDT"}, "d"),
         FakeSnapshot({"timestamp": 1, "symbol": "BNBUSDT"}, "e"),
     ]
-    fake_db = FakeDB(collections={"trades": FakeCollection(docs=docs)})
+    monkeypatch.setenv("TRADING_MODE", "paper_train")
+    monkeypatch.setattr(fc, "_CACHE_ENABLED", False)
+    monkeypatch.setattr(fc, "PREFIX", "")
+    fake_db = FakeDB(collections={"trades_paper": FakeCollection(docs=docs)})
     _reset_firebase_state(fake_db)
 
     history = fc.load_history(limit=5)

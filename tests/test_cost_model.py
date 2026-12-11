@@ -336,3 +336,56 @@ def test_log_effective_cost_config_does_not_raise():
 
     log = logging.getLogger("test.cost_model")
     cm.log_effective_cost_config(log)  # must not raise
+
+
+@pytest.mark.parametrize("net_edge,minimum_net,buffer,allowed", [
+    (0.5, 0.0, 1.0, False),
+    (1.0, 0.0, 1.0, False),
+    (1.01, 0.0, 1.0, True),
+    (2.0, 2.0, 1.0, False),
+    (2.01, 2.0, 1.0, True),
+])
+def test_admission_enforces_both_edge_requirements(net_edge, minimum_net, buffer, allowed):
+    # Exact arithmetic: 8bps fees + 1bps slippage + 0.5bps latency + 2bps uncertainty.
+    ev = cm.evaluate_edge(**_base_kwargs(
+        best_bid=100.0, best_ask=100.0, realized_volatility_bps=0.0,
+        decision_latency_ms=0.0, gross_expected_move_bps=11.5 + net_edge,
+        minimum_net_edge_bps=minimum_net, minimum_edge_buffer_bps=buffer,
+    ))
+    assert ev.admitted is allowed
+
+
+@pytest.mark.parametrize("field", [
+    "uncertainty_buffer_bps", "minimum_edge_buffer_bps", "minimum_net_edge_bps",
+    "seconds_to_next_funding", "current_funding_rate_bps",
+])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_cost_parameters_cannot_bypass_admission(field, value):
+    with pytest.raises(ValueError):
+        cm.evaluate_edge(**_base_kwargs(**{field: value}))
+
+
+@pytest.mark.parametrize("field", [
+    "uncertainty_buffer_bps", "minimum_edge_buffer_bps", "minimum_net_edge_bps",
+    "realized_volatility_bps", "realized_volatility_bps_per_second",
+])
+def test_negative_cost_buffers_and_volatility_rejected(field):
+    with pytest.raises(ValueError):
+        cm.evaluate_edge(**_base_kwargs(**{field: -1.0}))
+
+
+@pytest.mark.parametrize("horizon,expected", [(59, 0), (60, 5), (3659, 5), (3660, 10), (7260, 15)])
+def test_funding_counts_every_settlement_in_horizon(horizon, expected):
+    assert cm.funding_cost_bps(
+        side="BUY", expected_horizon_seconds=horizon,
+        seconds_to_next_funding=60, current_funding_rate_bps=5,
+        funding_interval_seconds=3600,
+    ) == pytest.approx(expected + (cm.FUNDING_BUFFER_BPS if horizon >= 60 else 0))
+
+
+@pytest.mark.parametrize("name", ["MAKER_FEE_BPS", "TAKER_FEE_BPS", "FUNDING_BUFFER_BPS"])
+@pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf")])
+def test_invalid_configured_cost_cannot_admit_a_trade(monkeypatch, name, value):
+    monkeypatch.setattr(cm, name, value)
+    with pytest.raises(ValueError):
+        cm.evaluate_edge(**_base_kwargs(expected_exit_order_type="maker"))

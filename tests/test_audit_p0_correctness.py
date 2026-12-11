@@ -110,7 +110,7 @@ def test_p0_1_paper_env_left_untouched(monkeypatch):
 
 def test_p0_1_dotenv_loaded_non_overriding():
     """The module must load .env with override=False (systemd env is source of truth)."""
-    src = Path(pte.__file__).read_text()
+    src = Path(pte.__file__).read_text(encoding="utf-8")
     assert "load_dotenv(override=False)" in src
     assert "load_dotenv(override=True)" not in src
 

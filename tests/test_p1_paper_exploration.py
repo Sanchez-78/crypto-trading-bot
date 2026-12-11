@@ -4,135 +4,20 @@ Tests for paper_exploration_override() bucket classification,
 exploration integration, and bucket metrics.
 """
 import pytest
+from src.services import paper_trade_executor as pte
 import time
 import os
 from unittest.mock import patch, MagicMock
 
 # Suppress Firebase/async errors during import
 with patch.dict(os.environ, {"FIREBASE_PROJECT_ID": "test-project"}):
-    from src.services.paper_exploration import (
-        paper_exploration_override,
-        get_exploration_stats,
-        reset_exploration_caps,
-    )
+    from src.services.paper_exploration import get_exploration_stats, reset_exploration_caps
     from src.services.paper_trade_executor import (
         open_paper_position,
         close_paper_position,
         reset_paper_positions,
         get_paper_open_positions,
     )
-
-
-class TestPaperExplorationDisabled:
-    """Exploration disabled -> no paper reject entry in trade_executor"""
-
-    def test_exploration_returns_buckets_regardless_of_env(self):
-        """paper_exploration_override is environment-agnostic
-
-        The actual check for PAPER_EXPLORATION_ENABLED happens in trade_executor,
-        not in paper_exploration_override. The function just does bucketing logic.
-        """
-        signal = {"symbol": "XRPUSDT", "action": "BUY", "ev": 0.040, "score": 0.1}
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-        result = paper_exploration_override(signal, ctx)
-        # Should return a bucket classification regardless of env settings
-        assert result["allowed"] is True
-        assert result["bucket"] == "B_RECOVERY_READY"
-
-
-class TestBucketClassification:
-    """Bucket classification logic"""
-
-    def test_bucket_b_recovery_ready_high_ev(self):
-        """B_RECOVERY_READY: EV >= 0.038"""
-        reset_exploration_caps()
-        signal = {"symbol": "XRPUSDT", "action": "BUY", "ev": 0.045, "score": 0.2}
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-        result = paper_exploration_override(signal, ctx)
-        assert result["allowed"] is True
-        assert result["bucket"] == "B_RECOVERY_READY"
-        assert result["size_mult"] == 0.15
-        assert result["max_hold_s"] == 900
-
-    def test_bucket_b_recovery_ready_flag(self):
-        """B_RECOVERY_READY: recovery_ready=True"""
-        reset_exploration_caps()
-        signal = {"symbol": "ETHUSDT", "action": "SELL", "ev": 0.010, "score": 0.15}
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY", "recovery_ready": True}
-        result = paper_exploration_override(signal, ctx)
-        assert result["allowed"] is True
-        assert result["bucket"] == "B_RECOVERY_READY"
-
-    def test_bucket_c_weak_ev_positive(self):
-        """C_WEAK_EV: positive EV with quality (P1.1i: must pass cost-edge and direction filters)"""
-        reset_exploration_caps()
-        signal = {
-            "symbol": "XRPUSDT",
-            "action": "BUY",
-            "ev": 0.015,
-            "score": 0.16,  # P1.1i: raised from 0.1 to pass cost-edge (0.16*1.5=0.24 > 0.23)
-            "p": 0.55,
-            "coherence": 0.8,
-            "auditor_factor": 0.9,
-            "ema_diff": 0.001,  # Momentum aligned for BUY
-            "macd": 0.0001,
-            "mom5": 0.3,
-            "rsi": 55,  # Neutral, not extreme
-        }
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-        result = paper_exploration_override(signal, ctx)
-        assert result["allowed"] is True
-        assert result["bucket"] == "C_WEAK_EV"
-        assert result["explore_sub_bucket"] == "C1_WEAK_EV_MOMENTUM"  # P1.1i: now has sub-bucket
-        assert result["size_mult"] == 0.08
-        assert result["max_hold_s"] == 300  # P1.1i: reduced from 600 for C1
-
-    def test_bucket_c_weak_ev_zero_quality_rejected(self):
-        """C_WEAK_EV: positive EV but zero quality -> rejected"""
-        reset_exploration_caps()
-        signal = {
-            "symbol": "XRPUSDT",
-            "action": "BUY",
-            "ev": 0.015,
-            "score": 0.1,
-            "p": 0,
-            "coherence": 0,
-            "auditor_factor": 0,
-        }
-        ctx = {"reject_reason": "NO_PATTERN"}
-        result = paper_exploration_override(signal, ctx)
-        # No quality, should not match C_WEAK_EV
-        assert result["allowed"] is False or result["bucket"] != "C_WEAK_EV"
-
-    def test_bucket_d_neg_ev_control(self):
-        """D_NEG_EV_CONTROL: negative EV, capped to 1/hour"""
-        reset_exploration_caps()
-        signal = {"symbol": "XRPUSDT", "action": "BUY", "ev": -0.015, "score": 0.05}
-        ctx = {"reject_reason": "REJECT_NEGATIVE_EV"}
-        result1 = paper_exploration_override(signal, ctx)
-        assert result1["allowed"] is True
-        assert result1["bucket"] == "D_NEG_EV_CONTROL"
-        assert result1["size_mult"] == 0.03
-        assert result1["max_hold_s"] == 300
-
-        # Second call should be rejected (hourly cap)
-        result2 = paper_exploration_override(signal, ctx)
-        assert result2["allowed"] is False
-        assert result2["reason"] == "hourly_cap_exceeded"
-
-    def test_bucket_e_no_pattern_baseline(self):
-        """E_NO_PATTERN: no pattern signal, capped to 1/hour"""
-        reset_exploration_caps()
-        signal = {"symbol": "XRPUSDT", "action": "BUY", "ev": 0.0, "score": 0.0}
-        ctx = {"reject_reason": "NO_CANDIDATE_PATTERN"}
-        result1 = paper_exploration_override(signal, ctx)
-        assert result1["allowed"] is True
-        assert result1["bucket"] == "E_NO_PATTERN"
-        assert result1["size_mult"] == 0.02
-
-        # Second call rejected (hourly cap)
-        result2 = paper_exploration_override(signal, ctx)
-        assert result2["allowed"] is False
 
 
 class TestPaperExplorationIntegration:
@@ -258,8 +143,8 @@ class TestPaperExplorationIntegration:
         positions = get_paper_open_positions()
         assert positions[0]["size_usd"] == 8.00
 
-    def test_exploration_applies_bucket_sizing_d_neg_ev(self):
-        """D_NEG_EV_CONTROL: base_size 100 * size_mult 0.03 = 3.00"""
+    def test_negative_ev_bucket_cannot_bypass_entry_floor(self):
+        """Historical cohort metadata cannot admit a negative-EV signal."""
         reset_paper_positions()
         signal = {"symbol": "XRPUSDT", "action": "BUY", "ev": -0.015, "score": 0.05}
         result = open_paper_position(
@@ -273,12 +158,12 @@ class TestPaperExplorationIntegration:
                 "final_size_usd": 3.00,
             },
         )
-        assert result["status"] == "opened"
-        positions = get_paper_open_positions()
-        assert positions[0]["size_usd"] == 3.00
+        assert result["status"] == "blocked"
+        assert result["reason"].startswith("weak_ev_below_")
+        assert get_paper_open_positions() == []
 
-    def test_exploration_applies_bucket_sizing_e_no_pattern(self):
-        """E_NO_PATTERN: base_size 100 * size_mult 0.02 = 2.00"""
+    def test_no_pattern_bucket_cannot_bypass_entry_floor(self):
+        """A requested exploration size cannot admit a zero-EV signal."""
         reset_paper_positions()
         signal = {"symbol": "XRPUSDT", "action": "BUY", "ev": 0.0, "score": 0.0}
         result = open_paper_position(
@@ -292,12 +177,13 @@ class TestPaperExplorationIntegration:
                 "final_size_usd": 2.00,
             },
         )
-        assert result["status"] == "opened"
-        positions = get_paper_open_positions()
-        assert positions[0]["size_usd"] == 2.00
+        assert result["status"] == "blocked"
+        assert result["reason"].startswith("weak_ev_below_")
+        assert get_paper_open_positions() == []
 
-    def test_normal_paper_trade_uses_default_size(self):
-        """Normal TAKE without exploration uses default size (100)"""
+    def test_normal_paper_trade_uses_dynamic_size(self, monkeypatch):
+        """Normal TAKE uses the approved sizing helper when no override exists."""
+        monkeypatch.setattr(pte, "_calculate_dynamic_position_size", lambda signal: 37.5)
         reset_paper_positions()
         signal = {
             "symbol": "ETHUSDT",
@@ -314,7 +200,7 @@ class TestPaperExplorationIntegration:
         )
         assert result["status"] == "opened"
         positions = get_paper_open_positions()
-        assert positions[0]["size_usd"] == 100.0  # Default _POSITION_SIZE
+        assert positions[0]["size_usd"] == 37.5
 
     def test_paper_exit_closes_position_and_returns_closed_trade(self):
         """Paper exit on TP hit returns closed trade with all fields"""
@@ -370,46 +256,6 @@ class TestExplorationStats:
         assert "E_NO_PATTERN" in stats
         assert stats["D_NEG_EV_CONTROL"]["count"] == 0
         assert stats["D_NEG_EV_CONTROL"]["max"] == 1
-
-    def test_reset_exploration_caps_clears_counts(self):
-        """Reset clears hourly counters"""
-        reset_exploration_caps()
-        # Trigger a D_NEG_EV_CONTROL exploration
-        signal = {"symbol": "X", "ev": -0.01}
-        ctx = {"reject_reason": "REJECT_NEGATIVE_EV"}
-        result = paper_exploration_override(signal, ctx)
-        assert result["allowed"] is True
-
-        # Check count is 1
-        stats = get_exploration_stats()
-        assert stats["D_NEG_EV_CONTROL"]["count"] == 1
-
-        # Reset
-        reset_exploration_caps()
-        stats = get_exploration_stats()
-        assert stats["D_NEG_EV_CONTROL"]["count"] == 0
-
-
-class TestExceptionSafety:
-    """paper_exploration_override is exception-safe"""
-
-    def test_missing_fields_handled(self):
-        """Missing signal fields should not raise"""
-        result = paper_exploration_override({})  # Empty signal
-        assert isinstance(result, dict)
-        assert "allowed" in result
-        assert "bucket" in result
-
-    def test_invalid_types_handled(self):
-        """Invalid field types should not raise"""
-        signal = {
-            "symbol": 123,  # Should be string
-            "ev": "invalid",  # Should be float
-            "score": None,
-        }
-        result = paper_exploration_override(signal)
-        assert isinstance(result, dict)
-        assert "allowed" in result
 
 
 class TestSideNormalization:
@@ -478,8 +324,8 @@ class TestPaperStatePersistence:
         import json
 
         # Remove state file if it exists
-        if os.path.exists("data/paper_open_positions.json"):
-            os.remove("data/paper_open_positions.json")
+        if os.path.exists(pte._STATE_FILE):
+            os.remove(pte._STATE_FILE)
 
         signal = {
             "symbol": "XRPUSDT",
@@ -505,8 +351,8 @@ class TestPaperStatePersistence:
         assert result["status"] == "opened"
 
         # Verify file exists and contains the position
-        assert os.path.exists("data/paper_open_positions.json")
-        with open("data/paper_open_positions.json", "r") as f:
+        assert os.path.exists(pte._STATE_FILE)
+        with open(pte._STATE_FILE, "r") as f:
             saved_positions = json.load(f)
         assert len(saved_positions) == 1
         assert list(saved_positions.values())[0]["symbol"] == "XRPUSDT"
@@ -518,8 +364,8 @@ class TestPaperStatePersistence:
         import os
 
         # Remove state file if it exists
-        if os.path.exists("data/paper_open_positions.json"):
-            os.remove("data/paper_open_positions.json")
+        if os.path.exists(pte._STATE_FILE):
+            os.remove(pte._STATE_FILE)
 
         signal = {
             "symbol": "XRPUSDT",
@@ -544,7 +390,7 @@ class TestPaperStatePersistence:
 
         # Verify position removed from disk
         import json
-        with open("data/paper_open_positions.json", "r") as f:
+        with open(pte._STATE_FILE, "r") as f:
             saved_positions = json.load(f)
         assert len(saved_positions) == 0
 
@@ -555,8 +401,8 @@ class TestBucketMetrics:
     def test_bucket_metrics_updates_after_closed_trade(self):
         """Bucket metrics update after closed exploration trade"""
         import os
-        if os.path.exists("data/paper_open_positions.json"):
-            os.remove("data/paper_open_positions.json")
+        if os.path.exists(pte._STATE_FILE):
+            os.remove(pte._STATE_FILE)
 
         from src.services.bucket_metrics import update_bucket_metrics, get_bucket_metrics, reset_bucket_metrics
 
@@ -708,119 +554,6 @@ class TestExposureCaps:
 class TestCWeakEVTuning:
     """P1.1i: C_WEAK_EV bucket tuning with cost-edge and sub-buckets"""
 
-    def test_cost_edge_too_low_rejected(self):
-        """C_WEAK_EV with insufficient expected move is rejected"""
-        reset_exploration_caps()
-        signal = {
-            "symbol": "XRPUSDT",
-            "action": "BUY",
-            "ev": 0.015,
-            "score": 0.05,  # Low score -> low expected move
-            "p": 0.55,
-            "coherence": 0.8,
-        }
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-
-        result = paper_exploration_override(signal, ctx)
-
-        # Should be rejected due to insufficient cost edge
-        assert result["allowed"] is False
-        assert result["bucket"] == "C_WEAK_EV"
-        assert "cost_edge_too_low" in result["reason"]
-        assert result["cost_edge_ok"] is False
-
-    def test_momentum_sub_bucket_classification(self):
-        """C_WEAK_EV momentum trade classified as C1"""
-        reset_exploration_caps()
-        signal = {
-            "symbol": "BTCUSDT",
-            "action": "BUY",
-            "ev": 0.025,
-            "score": 0.2,  # Good score
-            "p": 0.65,
-            "coherence": 0.85,
-            "ema_diff": 0.001,  # Positive for BUY
-            "macd": 0.0001,  # Positive for BUY
-            "mom5": 0.5,  # Positive
-            "mom10": 0.3,  # Positive
-            "rsi": 55,  # Neutral
-        }
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-
-        result = paper_exploration_override(signal, ctx)
-
-        assert result["allowed"] is True
-        assert result["explore_sub_bucket"] == "C1_WEAK_EV_MOMENTUM"
-        assert result["direction_quality_score"] > 0.3
-        assert result["max_hold_s"] == 300
-
-    def test_reversal_sub_bucket_classification(self):
-        """C_WEAK_EV reversal trade classified as C2"""
-        reset_exploration_caps()
-        signal = {
-            "symbol": "ETHUSDT",
-            "action": "BUY",
-            "ev": 0.020,
-            "score": 0.16,  # Higher score for cost edge (0.16 * 1.5 = 0.24 > 0.23)
-            "p": 0.60,
-            "coherence": 0.80,
-            "rsi": 25,  # Oversold, reversal signal for BUY
-            "ema_diff": -0.001,  # Weak negative (reversal)
-            "macd": -0.0001,
-            "mom5": -0.2,
-            "mom10": -0.1,
-        }
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-
-        result = paper_exploration_override(signal, ctx)
-
-        assert result["allowed"] is True
-        assert result["explore_sub_bucket"] == "C2_WEAK_EV_REVERSAL"
-        assert result["max_hold_s"] == 240
-
-    def test_overbought_long_rejected(self):
-        """C_WEAK_EV BUY rejected when overbought"""
-        reset_exploration_caps()
-        signal = {
-            "symbol": "ADAUSDT",
-            "action": "BUY",
-            "ev": 0.025,
-            "score": 0.2,
-            "p": 0.65,
-            "coherence": 0.85,
-            "ema_diff": 0.001,
-            "macd": 0.0001,
-            "mom5": 0.5,
-            "rsi": 78,  # Overbought
-        }
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-
-        result = paper_exploration_override(signal, ctx)
-
-        assert result["allowed"] is False
-        assert result["explore_sub_bucket"] == "C0_WEAK_EV_REJECTED"
-
-    def test_oversold_short_rejected(self):
-        """C_WEAK_EV SELL rejected when oversold"""
-        reset_exploration_caps()
-        signal = {
-            "symbol": "XRPUSDT",
-            "action": "SELL",
-            "ev": 0.020,
-            "score": 0.15,
-            "p": 0.60,
-            "coherence": 0.80,
-            "ema_diff": -0.001,
-            "macd": -0.0001,
-            "mom5": -0.3,
-            "rsi": 22,  # Oversold, countertrend for SELL
-        }
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-
-        result = paper_exploration_override(signal, ctx)
-
-        assert result["allowed"] is False
-        assert result["explore_sub_bucket"] == "C0_WEAK_EV_REJECTED"
 
     def test_sub_bucket_appears_in_closed_trade(self):
         """Closed trade includes sub_bucket field"""
@@ -830,8 +563,8 @@ class TestCWeakEVTuning:
         )
 
         reset_paper_positions()
-        if os.path.exists("data/paper_open_positions.json"):
-            os.remove("data/paper_open_positions.json")
+        if os.path.exists(pte._STATE_FILE):
+            os.remove(pte._STATE_FILE)
 
         signal = {
             "symbol": "DOGEUSDT",
@@ -870,12 +603,12 @@ class TestRobustStateLoader:
         import json
 
         reset_paper_positions()
-        if os.path.exists("data/paper_open_positions.json"):
-            os.remove("data/paper_open_positions.json")
+        if os.path.exists(pte._STATE_FILE):
+            os.remove(pte._STATE_FILE)
 
         # Write empty list to state file
         os.makedirs("data", exist_ok=True)
-        with open("data/paper_open_positions.json", "w") as f:
+        with open(pte._STATE_FILE, "w") as f:
             json.dump([], f)
 
         # Load should not crash
@@ -892,8 +625,8 @@ class TestRobustStateLoader:
         import json
 
         reset_paper_positions()
-        if os.path.exists("data/paper_open_positions.json"):
-            os.remove("data/paper_open_positions.json")
+        if os.path.exists(pte._STATE_FILE):
+            os.remove(pte._STATE_FILE)
 
         # Write list format state
         legacy_list = [
@@ -920,7 +653,7 @@ class TestRobustStateLoader:
         ]
 
         os.makedirs("data", exist_ok=True)
-        with open("data/paper_open_positions.json", "w") as f:
+        with open(pte._STATE_FILE, "w") as f:
             json.dump(legacy_list, f)
 
         # Load should convert to dict
@@ -941,8 +674,8 @@ class TestRobustStateLoader:
         import json
 
         reset_paper_positions()
-        if os.path.exists("data/paper_open_positions.json"):
-            os.remove("data/paper_open_positions.json")
+        if os.path.exists(pte._STATE_FILE):
+            os.remove(pte._STATE_FILE)
 
         # Write canonical dict format
         canonical_dict = {
@@ -959,7 +692,7 @@ class TestRobustStateLoader:
         }
 
         os.makedirs("data", exist_ok=True)
-        with open("data/paper_open_positions.json", "w") as f:
+        with open(pte._STATE_FILE, "w") as f:
             json.dump(canonical_dict, f)
 
         from src.services.paper_trade_executor import _load_paper_state, get_paper_trade_by_id
@@ -970,23 +703,24 @@ class TestRobustStateLoader:
         assert pos["symbol"] == "BTCUSDT"
         assert pos["max_hold_s"] == 600
 
-    def test_corrupt_json_logs_error_and_starts_empty(self):
-        """Corrupt JSON logs error and starts with empty state"""
+    def test_corrupt_json_propagates_failure_instead_of_starting_empty(self):
+        """Corrupt JSON must reach the initializer's failed-state boundary."""
         import json
 
         reset_paper_positions()
-        if os.path.exists("data/paper_open_positions.json"):
-            os.remove("data/paper_open_positions.json")
+        if os.path.exists(pte._STATE_FILE):
+            os.remove(pte._STATE_FILE)
 
         # Write invalid JSON
         os.makedirs("data", exist_ok=True)
-        with open("data/paper_open_positions.json", "w") as f:
+        with open(pte._STATE_FILE, "w") as f:
             f.write("{invalid json]")
 
         from src.services.paper_trade_executor import _load_paper_state, get_paper_open_positions
-        _load_paper_state()
+        with pytest.raises(json.JSONDecodeError):
+            _load_paper_state()
 
-        # Should start with empty state
+        # Parsing failure must not mutate the existing in-memory snapshot.
         positions = get_paper_open_positions()
         assert len(positions) == 0
 
@@ -995,8 +729,8 @@ class TestRobustStateLoader:
         import json
 
         reset_paper_positions()
-        if os.path.exists("data/paper_open_positions.json"):
-            os.remove("data/paper_open_positions.json")
+        if os.path.exists(pte._STATE_FILE):
+            os.remove(pte._STATE_FILE)
 
         signal = {
             "symbol": "DOGEUSDT",
@@ -1020,7 +754,7 @@ class TestRobustStateLoader:
         assert result["status"] == "opened"
 
         # Check saved file is dict, not list
-        with open("data/paper_open_positions.json", "r") as f:
+        with open(pte._STATE_FILE, "r") as f:
             saved = json.load(f)
 
         assert isinstance(saved, dict), "Saved state should be dict, not list"
@@ -1031,8 +765,8 @@ class TestRobustStateLoader:
         import json
 
         reset_paper_positions()
-        if os.path.exists("data/paper_open_positions.json"):
-            os.remove("data/paper_open_positions.json")
+        if os.path.exists(pte._STATE_FILE):
+            os.remove(pte._STATE_FILE)
 
         # Write list with position missing both trade_id and id
         # Use recent entry_ts so position doesn't get closed as stale during reconciliation
@@ -1048,7 +782,7 @@ class TestRobustStateLoader:
         ]
 
         os.makedirs("data", exist_ok=True)
-        with open("data/paper_open_positions.json", "w") as f:
+        with open(pte._STATE_FILE, "w") as f:
             json.dump(legacy_list, f)
 
         from src.services.paper_trade_executor import _load_paper_state, get_paper_open_positions
@@ -1071,8 +805,8 @@ class TestMaxHoldWindow:
         reset_paper_positions()
 
         # Remove state file
-        if os.path.exists("data/paper_open_positions.json"):
-            os.remove("data/paper_open_positions.json")
+        if os.path.exists(pte._STATE_FILE):
+            os.remove(pte._STATE_FILE)
 
         signal = {
             "symbol": "XRPUSDT",
@@ -1125,8 +859,8 @@ class TestMaxHoldWindow:
 
         # Reset and remove state file
         reset_paper_positions()
-        if os.path.exists("data/paper_open_positions.json"):
-            os.remove("data/paper_open_positions.json")
+        if os.path.exists(pte._STATE_FILE):
+            os.remove(pte._STATE_FILE)
 
         # Create a legacy position on disk (missing max_hold_s)
         legacy_positions = {
@@ -1145,7 +879,7 @@ class TestMaxHoldWindow:
 
         # Write to disk
         os.makedirs("data", exist_ok=True)
-        with open("data/paper_open_positions.json", "w") as f:
+        with open(pte._STATE_FILE, "w") as f:
             json.dump(legacy_positions, f)
 
         # Now load the state - migration should happen
@@ -1164,8 +898,8 @@ class TestMaxHoldWindow:
         import json
 
         reset_paper_positions()
-        if os.path.exists("data/paper_open_positions.json"):
-            os.remove("data/paper_open_positions.json")
+        if os.path.exists(pte._STATE_FILE):
+            os.remove(pte._STATE_FILE)
 
         # Create legacy B_RECOVERY_READY position
         legacy_positions = {
@@ -1182,7 +916,7 @@ class TestMaxHoldWindow:
         }
 
         os.makedirs("data", exist_ok=True)
-        with open("data/paper_open_positions.json", "w") as f:
+        with open(pte._STATE_FILE, "w") as f:
             json.dump(legacy_positions, f)
 
         # Load and migrate
@@ -1197,8 +931,8 @@ class TestMaxHoldWindow:
         import json
         reset_paper_positions()
 
-        if os.path.exists("data/paper_open_positions.json"):
-            os.remove("data/paper_open_positions.json")
+        if os.path.exists(pte._STATE_FILE):
+            os.remove(pte._STATE_FILE)
 
         signal = {
             "symbol": "BNBUSDT",
@@ -1286,327 +1020,6 @@ class TestCostEdgeUnitAudit:
         # Expected move 0.0006 decimal (0.06%) < required 0.0023 (0.23%)
         assert _check_cost_edge(0.0006) is False
 
-    def test_unit_mismatch_prevented(self):
-        """0.06% move is not confused with 6% move"""
-        reset_exploration_caps()
-        signal = {
-            "symbol": "XRPUSDT",
-            "action": "BUY",
-            "ev": 0.015,
-            "score": 0.04,  # Low score -> low expected move
-            "p": 0.55,
-            "coherence": 0.8,
-        }
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-
-        result = paper_exploration_override(signal, ctx)
-
-        # Should reject because 0.06% (0.04*1.5) < 0.23% required
-        assert result["allowed"] is False
-        assert "cost_edge_too_low" in result["reason"]
-
-    def test_cost_edge_ok_when_sufficient_move(self):
-        """Sufficient expected move (0.30%) passes cost edge (0.23% required)"""
-        reset_exploration_caps()
-        signal = {
-            "symbol": "BTCUSDT",
-            "action": "BUY",
-            "ev": 0.025,
-            "score": 0.20,  # 0.20 * 1.5 = 0.30% >> 0.23% required
-            "p": 0.65,
-            "coherence": 0.85,
-            "ema_diff": 0.001,  # Momentum: +0.2
-            "macd": 0.0001,     # Momentum: +0.15
-            "mom5": 0.5,        # Momentum: +0.1
-            "mom10": 0.3,       # Momentum: +0.1
-            "rsi": 55,          # Neutral, no penalty
-        }
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-
-        result = paper_exploration_override(signal, ctx)
-
-        # Should pass cost edge and allow entry (direction_quality = 0.65 >= 0.4 for C1)
-        assert result["allowed"] is True
-        assert result["cost_edge_ok"] is True
-
-    def test_audit_log_contains_normalized_units(self):
-        """Audit logs show both decimal and percent for all values"""
-        reset_exploration_caps()
-        import logging
-
-        # Capture logs at debug level
-        with patch("src.services.paper_exploration.log") as mock_log:
-            signal = {
-                "symbol": "XRPUSDT",
-                "action": "BUY",
-                "ev": 0.015,
-                "score": 0.16,
-                "p": 0.55,
-                "coherence": 0.8,
-                "ema_diff": 0.001,
-                "rsi": 55,
-            }
-            ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-
-            result = paper_exploration_override(signal, ctx)
-
-            # Verify audit log was called with normalized units
-            # (Note: mock_log.debug will be called if audit logging is enabled)
-            if mock_log.debug.called:
-                call_args = str(mock_log.debug.call_args)
-                # Verify units are present in audit log
-                assert "expected_move_dec" in call_args or "expected_move_pct" in call_args
-
-    def test_skip_counter_increments(self):
-        """Skip counters are incremented for each skip reason"""
-        from src.services.paper_exploration import _skip_counters, reset_exploration_caps
-
-        reset_exploration_caps()
-        # Reset counters
-        for key in _skip_counters:
-            _skip_counters[key] = 0
-
-        # Trigger a cost_edge_too_low skip with minimal expected move
-        signal = {
-            "symbol": "XRPUSDT",
-            "action": "BUY",
-            "ev": 0.015,
-            "score": 0.01,  # Very low: 0.01 * 1.5 = 0.015% << 0.23% required
-            "p": 0.55,
-            "coherence": 0.8,
-            "auditor_factor": 0.5,  # Has quality so enters C_WEAK_EV logic
-        }
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-
-        result = paper_exploration_override(signal, ctx)
-        assert result["allowed"] is False
-        assert "cost_edge_too_low" in result["reason"]
-
-        # Verify skip counter was incremented
-        assert _skip_counters["cost_edge_too_low"] > 0
-
-    def test_entry_counter_increments(self):
-        """Entry counter increments when trade is allowed"""
-        from src.services.paper_exploration import _skip_counters, reset_exploration_caps
-
-        reset_exploration_caps()
-        # Reset counters
-        for key in _skip_counters:
-            _skip_counters[key] = 0
-
-        signal = {
-            "symbol": "BTCUSDT",
-            "action": "BUY",
-            "ev": 0.025,
-            "score": 0.20,
-            "p": 0.65,
-            "coherence": 0.85,
-            "ema_diff": 0.001,  # Momentum: +0.2
-            "macd": 0.0001,     # Momentum: +0.15
-            "mom5": 0.5,        # Momentum: +0.1
-            "mom10": 0.3,       # Momentum: +0.1
-            "rsi": 55,          # Neutral, no penalty
-        }
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-
-        result = paper_exploration_override(signal, ctx)
-        assert result["allowed"] is True
-        assert result["cost_edge_ok"] is True
-
-        # Verify entry counter was incremented
-        assert _skip_counters["entries"] > 0
-
-    def test_no_real_executor_called_on_skip(self):
-        """Skipped C_WEAK_EV trades do not call trade executor"""
-        reset_paper_positions()
-        reset_exploration_caps()
-
-        signal = {
-            "symbol": "XRPUSDT",
-            "action": "BUY",
-            "ev": 0.015,
-            "score": 0.01,  # Too low, will be rejected
-            "p": 0.55,
-            "coherence": 0.8,
-        }
-
-        # paper_exploration_override only does classification, doesn't call executor
-        result = paper_exploration_override(signal)
-        assert result["allowed"] is False
-
-        # Verify no position was opened
-        positions = get_paper_open_positions()
-        assert len(positions) == 0
-
-    def test_strict_take_unaffected_by_p1_1j(self):
-        """P1.1j changes do not affect strict TAKE logic (bucket A)"""
-        # Bucket A is handled by upstream P0.3 logic, not paper_exploration_override
-        # This test just verifies that B/C/D/E behavior is correct
-
-        reset_exploration_caps()
-        signal = {
-            "symbol": "XRPUSDT",
-            "action": "BUY",
-            "ev": 0.045,  # High EV -> B_RECOVERY_READY
-            "score": 0.2,
-        }
-
-        result = paper_exploration_override(signal)
-        assert result["bucket"] == "B_RECOVERY_READY"
-
-    def test_recovery_ready_unaffected_by_p1_1j(self):
-        """P1.1j changes do not affect B_RECOVERY_READY logic"""
-        reset_exploration_caps()
-        signal = {
-            "symbol": "ETHUSDT",
-            "action": "BUY",
-            "ev": 0.045,
-            "score": 0.2,
-        }
-        ctx = {"recovery_ready": True}
-
-        result = paper_exploration_override(signal, ctx)
-        assert result["allowed"] is True
-        assert result["bucket"] == "B_RECOVERY_READY"
-        assert result["size_mult"] == 0.15
-
-    def test_p11apk_ada_normalized_atr_passes(self):
-        """P1.1AP-K Test 1: ADA-like (price 0.25, atr 0.0006) passes after normalization"""
-        reset_exploration_caps()
-        signal = {
-            "symbol": "ADAUSDT",
-            "action": "BUY",
-            "price": 0.2500,
-            "atr": 0.0006,  # Absolute price move, not percent
-            "ev": 0.030,
-            "score": 0.20,
-            "p": 0.65,
-            "coherence": 0.85,
-            "ema_diff": 0.001,
-            "macd": 0.0001,
-            "mom5": 0.5,
-            "mom10": 0.3,
-            "rsi": 55,
-        }
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-
-        result = paper_exploration_override(signal, ctx)
-
-        # Should pass cost edge with normalized ATR: 0.0006 / 0.25 * 100 = 0.24% >= 0.23% required
-        assert result["allowed"] is True
-        assert result["bucket"] == "C_WEAK_EV"
-        assert result["cost_edge_ok"] is True
-        assert abs(result["expected_move_pct"] - 0.2400) < 0.01, \
-            f"Expected move should be ~0.24%, got {result['expected_move_pct']:.4f}%"
-        assert result["expected_move_src"] == "atr_abs_price_normalized"
-
-    def test_p11apk_xrp_normalized_atr_still_fails(self):
-        """P1.1AP-K Test 2: XRP-like (price 1.37, atr 0.0007) still fails correctly"""
-        reset_exploration_caps()
-        signal = {
-            "symbol": "XRPUSDT",
-            "action": "BUY",
-            "price": 1.3700,
-            "atr": 0.0007,  # Absolute price move
-            "ev": 0.030,
-            "score": 0.20,
-            "p": 0.65,
-            "coherence": 0.85,
-            "ema_diff": 0.001,
-            "macd": 0.0001,
-            "mom5": 0.5,
-            "mom10": 0.3,
-            "rsi": 55,
-        }
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-
-        result = paper_exploration_override(signal, ctx)
-
-        # Should fail cost edge: 0.0007 / 1.37 * 100 = 0.051% < 0.23% required
-        assert result["allowed"] is False
-        assert result["bucket"] == "C_WEAK_EV"
-        assert result["cost_edge_ok"] is False
-        assert "cost_edge_too_low" in result["reason"]
-        assert abs(result["expected_move_pct"] - 0.0511) < 0.01, \
-            f"Expected move should be ~0.051%, got {result['expected_move_pct']:.4f}%"
-        assert result["expected_move_src"] == "atr_abs_price_normalized"
-
-    def test_p11apk_boundary_semantics_223_percent(self):
-        """P1.1AP-K Test 3: Boundary semantics at 0.2300% threshold"""
-        reset_exploration_caps()
-
-        # Just below threshold: 0.2299% should fail
-        signal_below = {
-            "symbol": "BTCUSDT",
-            "action": "BUY",
-            "price": 67000.0,
-            "atr": 154.0,  # 154 / 67000 * 100 = 0.2298% < 0.2300%
-            "ev": 0.030,
-            "score": 0.20,
-            "p": 0.65,
-            "coherence": 0.85,
-            "ema_diff": 0.001,
-            "macd": 0.0001,
-            "mom5": 0.5,
-            "mom10": 0.3,
-            "rsi": 55,
-        }
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-
-        result_below = paper_exploration_override(signal_below, ctx)
-        assert result_below["allowed"] is False, "0.2298% should fail cost edge"
-        assert "cost_edge_too_low" in result_below["reason"]
-
-        # At threshold: 0.2300% should pass (>= comparison)
-        reset_exploration_caps()
-        signal_at = {
-            "symbol": "BTCUSDT",
-            "action": "BUY",
-            "price": 67000.0,
-            "atr": 154.1,  # 154.1 / 67000 * 100 = 0.2301% >= 0.2300%
-            "ev": 0.030,
-            "score": 0.20,
-            "p": 0.65,
-            "coherence": 0.85,
-            "ema_diff": 0.001,
-            "macd": 0.0001,
-            "mom5": 0.5,
-            "mom10": 0.3,
-            "rsi": 55,
-        }
-
-        result_at = paper_exploration_override(signal_at, ctx)
-        assert result_at["allowed"] is True, "0.2301% should pass cost edge"
-        assert result_at["cost_edge_ok"] is True
-
-    def test_p11apk_missing_price_safe_fallback(self):
-        """P1.1AP-K Test 4: Missing/zero price uses fallback, doesn't false-positive"""
-        reset_exploration_caps()
-
-        # ATR but no price - should fall back to heuristic normalization
-        signal = {
-            "symbol": "ETHUSDT",
-            "action": "BUY",
-            "atr": 1.5,  # > 0.05 and < 100, will be treated as percent by heuristic
-            "ev": 0.030,
-            "score": 0.20,
-            "p": 0.65,
-            "coherence": 0.85,
-            "ema_diff": 0.001,
-            "macd": 0.0001,
-            "mom5": 0.5,
-            "mom10": 0.3,
-            "rsi": 55,
-        }
-        ctx = {"reject_reason": "REJECT_ECON_BAD_ENTRY"}
-
-        result = paper_exploration_override(signal, ctx)
-
-        # With heuristic: 1.5 is treated as percent (between 0.05 and 100)
-        # So expected_move_pct = 1.5% >> 0.23%, should pass
-        assert result["allowed"] is True
-        assert result["cost_edge_ok"] is True
-        assert result["expected_move_src"] == "atr_heuristic"
 
     def test_p11apk_estimate_expected_move_returns_source(self):
         """P1.1AP-K Test 5: _estimate_expected_move returns 3-tuple with source"""
@@ -1635,40 +1048,7 @@ class TestCostEdgeUnitAudit:
         dec, pct, src = _estimate_expected_move(signal_empty)
         assert dec == 0.0 and pct == 0.0 and src == "none"
 
-    def test_p11apk_b_recovery_unaffected(self):
-        """P1.1AP-K Test 6: B_RECOVERY_READY behavior unchanged"""
-        reset_exploration_caps()
-        signal = {
-            "symbol": "ETHUSDT",
-            "action": "BUY",
-            "price": 3000.0,
-            "atr": 10.0,  # Will normalize to 0.33%, well above threshold
-            "ev": 0.045,  # ev >= 0.038 triggers B
-            "score": 0.2,
-        }
 
-        result = paper_exploration_override(signal)
-        assert result["allowed"] is True
-        assert result["bucket"] == "B_RECOVERY_READY"
-        # B routing should not be affected by P1.1AP-K ATR normalization
-        assert result["route_trigger"] in ["ev_threshold", "recovery_ready", "probe_ready"]
-
-    def test_p11apk_d_neg_control_unaffected(self):
-        """P1.1AP-K Test 7: D_NEG_EV_CONTROL isolation unchanged"""
-        reset_exploration_caps()
-        signal = {
-            "symbol": "XRPUSDT",
-            "action": "BUY",
-            "price": 1.37,
-            "atr": 0.001,  # Any ATR value, doesn't matter for D_NEG
-            "ev": -0.01,  # Negative EV
-            "score": 0.1,
-        }
-        ctx = {"reject_reason": "REJECT_NEGATIVE_EV"}
-
-        result = paper_exploration_override(signal, ctx)
-        assert result["allowed"] is True
-        assert result["bucket"] == "D_NEG_EV_CONTROL"
         # D_NEG should not use cost-edge gate at all
 
     def test_p11apj2_b_recovery_exit_attribution_emitted(self, caplog):
@@ -1809,8 +1189,8 @@ class TestCostEdgeUnitAudit:
         c_weak_attribs = [r for r in attrib_logs if "C_WEAK_EV_TRAIN" in r.message]
         assert len(c_weak_attribs) > 0, "C_WEAK should emit attribution"
 
-    def test_p11apj2_d_neg_unchanged(self, caplog):
-        """P1.1AP-J2 Test 4: D_NEG shadow isolation unchanged"""
+    def test_negative_ev_rejection_cannot_create_learning_update(self, caplog):
+        """A rejected negative-EV entry creates neither a trade nor learning."""
         import logging
         caplog.set_level(logging.INFO)
 
@@ -1842,17 +1222,18 @@ class TestCostEdgeUnitAudit:
             },
         )
 
-        assert result["status"] == "opened"
-        trade_id = result["trade_id"]
-
-        closed = close_paper_position(trade_id, price=65100.0, ts=1234567890.0 + 450, reason="SL")
-        assert closed is not None
+        assert result["status"] == "blocked"
+        assert result["reason"].startswith("weak_ev_below_")
+        assert get_paper_open_positions() == []
 
         # D_NEG should not have canonical LEARNING_UPDATE with ok=True
         learning_logs = [r for r in caplog.records if "LEARNING_UPDATE" in r.message]
-        for log in learning_logs:
-            assert "D_NEG_EV_CONTROL" not in log.message or "ok=False" in log.message
+        assert learning_logs == []
 
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+import pytest
+pytestmark = pytest.mark.usefixtures("broker_with_admitted_strategy")

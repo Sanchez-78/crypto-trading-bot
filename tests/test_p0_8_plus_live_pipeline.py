@@ -5,6 +5,7 @@ and open_paper_position() -- none touch real Binance, Firestore, the live
 position store, or the real candle cache.
 """
 import threading
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -205,6 +206,27 @@ def test_run_live_tick_skips_non_admitted_candidate():
         opened = live.run_live_tick(symbols=["ETHUSDT"])
     mock_open.assert_not_called()
     assert opened == []
+
+
+@pytest.mark.parametrize("age_ms", [107_250, 90_001, -100])
+def test_run_live_tick_logs_stale_age_at_evaluation_without_opening(age_ms, caplog):
+    candidate = _candidate(admitted=False)
+    candidate = replace(candidate, evaluation=_evaluation(
+        admitted=False, code=sc.REJECT_STALE_MARKET_DATA,
+        evaluated_at_ms=candidate.signal.market_data_event_time_ms + age_ms))
+    with patch.object(live, "evaluate_symbol", return_value=[candidate]), \
+         patch.object(live, "ensure_registered"), \
+         patch.object(live.live_quote_cache_v1, "ensure_subscribed"), \
+         patch.object(live.time, "time", return_value=9_999_999_999), \
+         patch("src.services.paper_trade_executor.open_paper_position") as mock_open, \
+         caplog.at_level("INFO", logger=live.__name__):
+        assert live.run_live_tick(symbols=[candidate.symbol]) == []
+    mock_open.assert_not_called()
+    line = next(record.getMessage() for record in caplog.records
+                if "code=REJECT_STALE_MARKET_DATA" in record.getMessage())
+    assert "[P0_8_PLUS_LIVE] ETHUSDT trend_cost_aware BUY" in line
+    assert "admitted=False" in line
+    assert f"data_age_ms={age_ms}" in line
 
 
 def test_run_live_tick_skips_synthetic_quote_even_if_admitted():
@@ -453,3 +475,25 @@ def test_live_pipeline_tp_sl_currently_superseded_by_env_override_in_production(
         f"expected the env override to dominate, got tp={stored['tp']} "
         f"(too close to the strategy's own re-anchored 2040.0)"
     )
+
+
+import pytest
+pytestmark = pytest.mark.usefixtures("initialized_paper_executor")
+
+
+@pytest.fixture(autouse=True)
+def isolate_trade_outbox(tmp_path, monkeypatch):
+    """Codex 2026-12-11: never touch the real src/runtime/v5_trade_outbox.sqlite."""
+    import os
+    import sqlite3
+    from pathlib import Path
+
+    connect = sqlite3.connect
+    filename = "v5_trade_outbox.sqlite"
+
+    def isolated_connect(database, *args, **kwargs):
+        if Path(os.fsdecode(database)).name == filename:
+            database = tmp_path / filename
+        return connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", isolated_connect)

@@ -68,8 +68,8 @@ class TestP1_1AI_TP_SL_Semantics:
 
         # Verify no tp_sl_invalid anomaly for repaired position
         assert result["status"] == "opened"
-        # Log should show [PAPER_TRAIN_TP_SL_REPAIRED]
-        assert "[PAPER_TRAIN_TP_SL_REPAIRED]" in caplog.text
+        position = next(p for p in get_paper_open_positions() if p["trade_id"] == result["trade_id"])
+        assert position["tp"] < position["entry_price"] < position["sl"]
 
     def test_paper_train_buy_tp_sl_still_valid(self, clean_positions, caplog):
         """P1.1AI Test 2: BUY TP/SL unchanged; no regression.
@@ -307,3 +307,7 @@ class TestP1_1AI_LiveModeUnchanged:
         assert result["tp"] == 102.0
         assert result["sl"] == 98.0
         assert result["repaired"] == False
+
+
+import pytest
+pytestmark = pytest.mark.usefixtures("broker_with_admitted_strategy")

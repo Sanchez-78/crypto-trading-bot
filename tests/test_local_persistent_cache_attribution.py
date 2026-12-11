@@ -183,3 +183,48 @@ def test_init_db_is_idempotent_on_already_migrated_database(temp_db):
     """Calling _init_db() a second time (e.g. on every process restart)
     against an already-migrated database must not raise."""
     lpc._init_db()  # must not raise (the fixture already called it once)
+
+
+def test_p0_8_plus_fraction_predictions_persist_as_bps(temp_db):
+    assert lpc.save_closed_trade(_full_trade(explore_bucket="P0_8_PLUS_EVIDENCE_COLLECTION",
+                                           expected_move_pct=.0035, ev_at_entry=.0012))
+    stored = _read_trade(temp_db, "paper_test1")
+    assert stored["predicted_gross_move_bps"] == pytest.approx(35)
+    assert stored["predicted_net_edge_bps"] == pytest.approx(12)
+
+
+@pytest.mark.parametrize("bucket", [None, "LEGACY", "p0_8_plus_evidence_collection"])
+def test_prediction_units_are_not_assumed_for_other_buckets(temp_db, bucket):
+    assert lpc.save_closed_trade(_full_trade(explore_bucket=bucket, bucket="P0_8_PLUS_EVIDENCE_COLLECTION",
+                                           expected_move_pct=.0035, ev_at_entry=.0012))
+    stored = _read_trade(temp_db, "paper_test1")
+    assert stored["predicted_gross_move_bps"] is None and stored["predicted_net_edge_bps"] is None
+
+
+@pytest.mark.parametrize("value", [None, "bad", True, float("nan"), float("inf"), -float("inf"), 1e308, 10**1000])
+def test_invalid_predictions_stay_null_without_losing_trade(temp_db, value):
+    assert lpc.save_closed_trade(_full_trade(explore_bucket="P0_8_PLUS_EVIDENCE_COLLECTION",
+                                           expected_move_pct=value, ev_at_entry=value))
+    stored = _read_trade(temp_db, "paper_test1")
+    assert stored["predicted_gross_move_bps"] is None and stored["predicted_net_edge_bps"] is None
+    assert stored["pnl_pct"] == .5
+
+
+def test_missing_prediction_and_clipped_zero_are_distinct(temp_db):
+    assert lpc.save_closed_trade(_full_trade(explore_bucket="P0_8_PLUS_EVIDENCE_COLLECTION", ev_at_entry=0))
+    stored = _read_trade(temp_db, "paper_test1")
+    assert stored["predicted_gross_move_bps"] is None
+    assert stored["predicted_net_edge_bps"] == 0
+
+
+def test_prediction_migration_preserves_historical_nulls(tmp_path, monkeypatch):
+    path = tmp_path / "legacy.sqlite"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE closed_trades (trade_id TEXT UNIQUE, pnl_pct REAL)")
+        conn.execute("INSERT INTO closed_trades VALUES ('legacy', .25)")
+    monkeypatch.setattr(lpc, "LOCAL_DB_PATH", str(path))
+    lpc._init_db()
+    lpc._init_db()
+    stored = _read_trade(path, "legacy")
+    assert stored["pnl_pct"] == .25
+    assert stored["predicted_gross_move_bps"] is None and stored["predicted_net_edge_bps"] is None

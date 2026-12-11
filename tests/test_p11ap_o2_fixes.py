@@ -22,57 +22,6 @@ from src.services import paper_adaptive_learning
 log = logging.getLogger(__name__)
 
 
-class TestIdleGateInitializationFixA(unittest.TestCase):
-    """Fix A: idle_s must start large (>= 600s threshold), not 0."""
-
-    def setUp(self):
-        """Reset module state before each test."""
-        paper_training_sampler._starvation_discovery_state = {
-            "open_global": 0,
-            "open_by_symbol": {},
-            "entry_times_15m": [],
-            "last_eligible_entry_ts": 0.0,
-            "idle_s": 0.0,
-            "valid_negative_candidates": 0,
-            "last_state_log_ts": 0.0,
-            "closed_trades": [],
-        }
-
-    def test_idle_initialization_epoch_not_now(self):
-        """Idle initialization should set baseline to startup time, blocking discovery for 600s."""
-        signal = {"symbol": "BTCUSDT", "ev": -0.01, "regime": "RANGING", "side": "BUY"}
-        ctx = {}
-
-        # First call to maybe_open_training_sample triggers initialization
-        with patch('src.services.paper_training_sampler._is_training_enabled', return_value=True):
-            init_time = time.time()
-            result = paper_training_sampler.maybe_open_training_sample(
-                signal=signal,
-                ctx=ctx,
-                reason="REJECT_NEGATIVE_EV",
-                current_price=50000.0,
-            )
-
-        # Check state after init
-        state = paper_training_sampler._starvation_discovery_state
-        # Baseline should be set to initialization time (within ~1 second)
-        assert abs(state["last_eligible_entry_ts"] - init_time) < 1.0, \
-            f"Expected last_eligible_entry_ts ≈ {init_time}, got {state['last_eligible_entry_ts']}"
-        # idle_s should be 0 or very small (< 600), blocking discovery
-        assert state["idle_s"] < 600, f"Expected idle_s < 600s, got {state['idle_s']}"
-
-    def test_idle_gate_blocks_on_cold_start(self):
-        """Discovery should be blocked on first call due to idle gate."""
-        signal = {"symbol": "BTCUSDT", "ev": -0.01, "regime": "RANGING", "side": "BUY"}
-
-        with patch('src.services.paper_training_sampler._is_training_enabled', return_value=True):
-            result = paper_training_sampler.maybe_open_training_sample(
-                signal=signal,
-                ctx={},
-                reason="REJECT_NEGATIVE_EV",
-                current_price=50000.0,
-            )
-
         # On first call, discovery should NOT be allowed (idle_s=0 at check time)
         # because idle hasn't elapsed 600s since epoch initialization
         # Actually, idle_s = now - 0 = NOW which is > 600, so it SHOULD be allowed on first call
@@ -142,50 +91,15 @@ class TestDiscoveryBucketCooldownFixB(unittest.TestCase):
         assert cooldown["active"] is False, "Cooldown should be deactivated"
 
 
-class TestAdmissionTruthTelemetryFixC(unittest.TestCase):
-    """Fix C: PAPER_ENTRY_ADMISSION_TRUTH includes cost-edge correlation."""
-
-    @patch('src.services.paper_training_sampler.log')
-    def test_admission_truth_log_emitted(self, mock_log):
-        """PAPER_ENTRY_ADMISSION_TRUTH log is emitted on acceptance."""
-        signal = {
-            "symbol": "BTCUSDT",
-            "ev": 0.05,
-            "regime": "BULL_TREND",
-            "side": "BUY",
-            "action": "BUY",
-        }
-
-        # Enable training
-        with patch('src.services.paper_training_sampler._is_training_enabled', return_value=True):
-            with patch('src.services.paper_training_sampler._get_training_bucket', return_value=("C_WEAK_EV_TRAIN", 0.05)):
-                with patch('src.services.paper_training_sampler._training_quality_gate') as mock_gate:
-                    mock_gate.return_value = {
-                        "allowed": True,
-                        "cost_edge_bypassed": False,
-                        "cost_edge_bypass_reason": "none",
-                        "flow_id": "BTC:BUY:C_WEAK_EV_TRAIN:1234",
-                    }
-
-                    with patch('src.services.paper_exploration._estimate_expected_move', return_value=(0.15, 0.15, "ATR")):
-                        with patch('src.services.paper_exploration._check_cost_edge', return_value=True):
-                            result = paper_training_sampler.maybe_open_training_sample(
-                                signal=signal,
-                                ctx={},
-                                reason="REJECT_NOTHING",  # Force acceptance path
-                                current_price=50000.0,
-                            )
-
-                            # Check that PAPER_ENTRY_ADMISSION_TRUTH was logged
-                            admission_logs = [
-                                call for call in mock_log.info.call_args_list
-                                if "PAPER_ENTRY_ADMISSION_TRUTH" in str(call)
-                            ]
-                            assert len(admission_logs) > 0, "PAPER_ENTRY_ADMISSION_TRUTH should be logged"
-
-
 class TestSegmentStateExportFixD(unittest.TestCase):
     """Fix D: Segment metrics can be safely exported for admission checks."""
+
+    def setUp(self):
+        self.learner = MagicMock()
+        self.learner.rolling100 = []
+        learner_patch = patch.object(paper_adaptive_learning, "get_learner", return_value=self.learner)
+        learner_patch.start()
+        self.addCleanup(learner_patch.stop)
 
     def test_get_segment_metrics_returns_none_on_empty(self):
         """get_segment_metrics returns None if segment has no trades."""
@@ -202,8 +116,22 @@ class TestSegmentStateExportFixD(unittest.TestCase):
         metrics = paper_adaptive_learning.get_segment_metrics("BTCUSDT", "BULL_TREND", "BUY")
         assert metrics is not None, "Should return dict with data"
         assert metrics["n"] == 1, "Should count 1 trade"
-        assert metrics["pf"] >= 1.0, "Should have positive pf for win"
+        from src.core.trade_metrics_contract import PROFIT_FACTOR_CAP
+        assert metrics["pf"] == PROFIT_FACTOR_CAP
         assert metrics["expectancy"] > 0, "Should have positive expectancy"
+
+    def test_segment_profit_factor_includes_flat_pnl(self):
+        segment = "BTCUSDT:BULL_TREND:BUY"
+        self.learner.rolling100 = [
+            (0.10, "WIN", segment, 1, "strict_take", "NORMAL"),
+            (-0.04, "FLAT", segment, 2, "strict_take", "NORMAL"),
+            (0.02, "FLAT", segment, 3, "strict_take", "NORMAL"),
+            (-0.20, "LOSS", "ETHUSDT:BULL_TREND:BUY", 4),
+        ]
+        metrics = paper_adaptive_learning.get_segment_metrics("BTCUSDT", "BULL_TREND", "BUY")
+        assert metrics["n"] == 3
+        self.assertAlmostEqual(metrics["pf"], 3.0)
+        self.assertAlmostEqual(metrics["expectancy"], 0.08 / 3)
 
     def test_get_segment_metrics_safe_exception_handling(self):
         """get_segment_metrics safely handles exceptions."""

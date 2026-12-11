@@ -26,6 +26,10 @@ def _disable_dashboard_auth(monkeypatch):
     """These tests exercise contract/degradation, not the PR5 Bearer-token gate
     (that has its own suite in test_dashboard_auth.py). Run them with auth off so
     the endpoint logic is reached."""
+    # SEC-01: insecure mode is an explicit loopback-only test configuration;
+    # production defaults to enforced authentication.
+    monkeypatch.setenv("DASHBOARD_SECURITY_ENABLED", "0")
+    monkeypatch.setenv("DASHBOARD_BIND_HOST", "127.0.0.1")
     monkeypatch.setenv("DASHBOARD_AUTH_DISABLED", "1")
 
 
@@ -356,7 +360,6 @@ def test_closed_trades_table_js_only_reads_fields_the_api_actually_sends(tmp_pat
             f"column (or whichever column reads this field) will silently "
             f"render '—' for every trade."
         )
-
 
 
 def test_live_metrics_carry_android_contract_fields(tmp_path, monkeypatch):

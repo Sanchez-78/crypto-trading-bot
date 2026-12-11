@@ -1,0 +1,92 @@
+"""New training policy is a restriction inside the existing admission path."""
+from dataclasses import replace
+from unittest.mock import Mock
+
+import pytest
+
+from src.services import paper_source_learning as policy, signal_router as router, strategy_contracts as sc
+from src.services.evidence_budget import decide_evidence_budget
+from src.services.p0_risk_guard_v1 import RiskGuardResult
+from tests.test_signal_router import _signal, _registry, _market_kwargs
+from tests.test_paper_source_learning import context, history, NOW
+
+
+def training_decision(allowed=True):
+    result = policy.decide(context(), history(-30), decision_id="candidate", as_of_ms=NOW)
+    return replace(result, allowed=allowed, action="ADAPTIVE" if allowed else "HOLD")
+
+
+def run(*, sig=None, policy_fn=None, risk=None, **kwargs):
+    return router.evaluate_signal_for_paper_entry(sig or _signal(), registry=_registry(),
+        risk_guard_fn=risk or Mock(return_value=RiskGuardResult(True, "ok")),
+        paper_learning_fn=policy_fn, **(_market_kwargs() | kwargs))
+
+
+def test_default_keeps_existing_admission_and_empty_metadata():
+    result = run()
+    assert result.admitted and result.learning_metadata == {}
+
+
+def test_training_rejection_prevents_risk_and_carries_provenance():
+    risk = Mock()
+    result = run(policy_fn=lambda _: training_decision(False), risk=risk)
+    assert not result.admitted and result.decision_code == sc.P0_REJECT_PAPER_LEARNING
+    assert result.learning_metadata["policy_action"] == "HOLD"
+    risk.assert_not_called()
+
+
+def test_training_accept_still_requires_risk_and_never_grants_readiness():
+    risk = Mock(return_value=RiskGuardResult(False, "quota"))
+    result = run(policy_fn=lambda _: training_decision(), risk=risk)
+    assert not result.admitted and result.decision_code == sc.REJECT_RISK_DENIED
+    assert not result.p0_strict_ev and not result.p0_readiness_eligible
+    risk.assert_called_once()
+
+
+@pytest.mark.parametrize("sig,kwargs,code", [
+    (_signal(gross_expected_move_bps=0.01), {}, sc.REJECT_NEGATIVE_NET_EDGE),
+    (_signal(shadow_only=True), {}, sc.REJECT_SHADOW_ONLY),
+    (_signal(learning_source="stonkfly_plastic_v1"), {}, sc.REJECT_SHADOW_ONLY),
+    (_signal(), {"now_ms": 1_700_100_000_000}, sc.REJECT_STALE_MARKET_DATA),
+    (_signal(), {"quarantine_fn": lambda *_: (True, "quarantine")}, sc.P0_REJECT_QUARANTINED),
+    (_signal(), {"evidence_budget_fn": lambda _: decide_evidence_budget([-1] * 40)}, sc.P0_REJECT_EVIDENCE_BUDGET),
+])
+def test_learner_cannot_override_prior_gate(sig, kwargs, code):
+    learner = Mock(return_value=training_decision())
+    result = run(sig=sig, policy_fn=learner, **kwargs)
+    assert not result.admitted and result.decision_code == code
+    learner.assert_not_called()
+
+
+@pytest.mark.parametrize("value", [True, None, {}, "ALLOW"])
+def test_invalid_learner_result_is_rejected(value):
+    result = run(policy_fn=lambda _: value)
+    assert not result.admitted and result.decision_code == sc.P0_REJECT_PAPER_LEARNING
+
+
+def test_learner_io_error_fails_closed():
+    result = run(policy_fn=Mock(side_effect=OSError("unavailable")))
+    assert not result.admitted and result.decision_code == sc.P0_REJECT_PAPER_LEARNING
+
+
+def test_snapshot_exposes_bounded_policy_statistics_without_trade_hashes(monkeypatch):
+    from src.services.decision_metrics_snapshot import sanitize_metrics
+    monkeypatch.setattr(router, "_source_metrics", {})
+    monkeypatch.setenv(policy.FLAG, "true")
+    run(policy_fn=lambda _: training_decision())
+    raw = router.get_decision_metrics()
+    engine, _ = sanitize_metrics(raw, {})
+    assert engine["adaptive_exploration_enabled"] is True
+    row = engine["sources"]["trend_cost_aware"]
+    assert row["policy_n"] == 20 and row["policy_mean_net_bps"] < 0
+    assert not any(key in row for key in ("policy_context", "policy_training_hash", "policy_draw"))
+
+
+def test_snapshot_older_schema_still_readable_and_invalid_probability_rejected():
+    from src.services.decision_metrics_snapshot import sanitize_metrics
+    raw = {"engine": "central_p0", "counter_scope": "since_start", "unified_scheduler_enabled": True,
+           "evidence_stop_rule_enabled": True, "sources": {}}
+    assert "adaptive_exploration_enabled" not in sanitize_metrics(raw, {})[0]
+    raw["sources"] = {"source": {"policy_probability": 2}}
+    with pytest.raises(ValueError):
+        sanitize_metrics(raw, {})

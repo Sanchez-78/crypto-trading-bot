@@ -35,12 +35,14 @@ class TestDashboardSnapshotCadence:
             snapshot2 = {"generated_at": 1010.0, "schema_version": "dashboard_snapshot_v1"}  # Only 10s later
 
             # First write should succeed
-            result1 = firebase_client.save_dashboard_snapshot(snapshot1, force=False)
+            result1, reason1 = firebase_client.save_dashboard_snapshot(snapshot1, force=False)
             assert result1 is True, "First snapshot should save"
+            assert reason1 == ""
 
             # Second write within 30s should be throttled (unless hash changed significantly)
-            result2 = firebase_client.save_dashboard_snapshot(snapshot2, force=False)
+            result2, reason2 = firebase_client.save_dashboard_snapshot(snapshot2, force=False)
             assert result2 is False, "Write within 30s should be throttled"
+            assert reason2
 
     def test_dashboard_snapshot_force_flag_bypasses_throttle(self):
         """force=True bypasses the 30s throttle."""
@@ -49,8 +51,9 @@ class TestDashboardSnapshotCadence:
 
         with patch.object(firebase_client, 'db', MagicMock()) as mock_db:
             snapshot = {"generated_at": time.time(), "schema_version": "dashboard_snapshot_v1"}
-            result = firebase_client.save_dashboard_snapshot(snapshot, force=True)
+            result, reason = firebase_client.save_dashboard_snapshot(snapshot, force=True)
             assert result is True, "force=True should bypass throttle"
+            assert reason == ""
 
     def test_dashboard_snapshot_heartbeat_forces_write_at_300s(self):
         """Heartbeat interval (300s) forces write even if data unchanged."""
@@ -64,9 +67,10 @@ class TestDashboardSnapshotCadence:
                 "schema_version": "dashboard_snapshot_v1",
                 "trading": {"all_time": {"total_trades": 10}}  # Same data
             }
-            result = firebase_client.save_dashboard_snapshot(snapshot, force=False)
+            result, reason = firebase_client.save_dashboard_snapshot(snapshot, force=False)
             # Should write because heartbeat is due (>=300s)
             assert result is True, "Heartbeat should force write at 300s+ interval"
+            assert reason == ""
 
 
 class TestSignalSummaryCadence:

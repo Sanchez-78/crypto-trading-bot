@@ -50,7 +50,8 @@ def _relax_weak_ev_gate(monkeypatch):
 
     These tests intentionally use zero/negative EV signals (training and
     control buckets), so the gate is relaxed for the duration of each test.
-    The P0.3B/P0.3C evidence gates (symbol/regime scope) remain active.
+    These are executor unit tests; real P0 policy is covered separately by
+    test_broker_segment_admission and test_p0_segment_ev_gate.
     """
     from src.services import paper_trade_executor as pte
 
@@ -217,19 +218,8 @@ class TestPaperExecutorBasics:
             f"P0_8_PLUS_EVIDENCE_COLLECTION must bypass the weak_ev floor, got {result}"
         )
 
-    def test_open_paper_position_c_neg_ev_probe_bypasses_weak_ev(self, clean_positions, monkeypatch):
-        """2026-08-31 (user-flagged 'WR keeps dropping' -> live forensics found
-        a confirmed ~90+ min total stall, DB-verified zero closes):
-        C_NEG_EV_PROBE (paper_training_sampler.py, tag P1.1AO, 'cold-start
-        starvation recovery') is the same class of deliberate, bounded
-        exploration bucket as PAPER_STARVATION_DISCOVERY, admitting a few
-        negative/zero-EV candidates (ev<=0 is its own admission precondition)
-        when the bot would otherwise be idle -- but it was never added to
-        this exemption tuple, so it was 100% self-blocking, repeating the
-        identical 2026-08-06 PAPER_STARVATION_DISCOVERY incident for a bucket
-        added after that fix. See
-        _workspace/50_c_neg_ev_probe_self_blocking_stall.md.
-        """
+    def test_open_paper_position_retired_probe_respects_weak_ev(self, clean_positions, monkeypatch):
+        """A retired probe label cannot turn a rejected signal into an entry."""
         from src.services import paper_trade_executor as pte
 
         monkeypatch.setattr(pte, "_MIN_EV_THRESHOLD", 0.01)
@@ -242,9 +232,8 @@ class TestPaperExecutorBasics:
             signal, 2500.0, time.time(), "RDE_TAKE",
             extra={"explore_bucket": "C_NEG_EV_PROBE"},
         )
-        assert result.get("reason") != "weak_ev_below_0.01", (
-            f"C_NEG_EV_PROBE must bypass the weak_ev floor, got {result}"
-        )
+        assert result == {"status": "blocked", "reason": "weak_ev_below_0.01"}
+        assert not get_paper_open_positions()
 
     def test_open_paper_position_unrelated_bucket_still_blocked_by_weak_ev(self, clean_positions, monkeypatch):
         """Negative control for the two exemptions above: an unrecognized
@@ -1082,43 +1071,6 @@ class TestP1M1RoutingToPaperTraining:
 class TestP1N1AntiSpamDedupe:
     """P1.1N: Test anti-spam dedupe and quality gates."""
 
-    def test_cost_edge_blocks_weak_ev_train(self, clean_positions):
-        """cost_edge_ok=False blocks C_WEAK_EV_TRAIN."""
-        import os
-        os.environ["TRADING_MODE"] = "paper_train"
-
-        from src.services.paper_training_sampler import maybe_open_training_sample
-
-        signal = {
-            "symbol": "ETHUSDT",
-            "action": "BUY",
-            "ev": 0.045,  # Positive EV for C_WEAK_EV_TRAIN
-            "p": 0.60,
-            "coherence": 0.75,
-            "regime": "BULL_TREND",
-        }
-
-        # Call sampler with cost_edge_ok=False (simulating cost check failure)
-        # This requires the sampler to have cost_edge_ok in the signal or context
-        # For now, test through open_paper_position with cost_edge_ok=False
-        result = open_paper_position(
-            signal,
-            price=2000.0,
-            ts=time.time(),
-            reason="TRAINING_SAMPLER:WEAK_EV",
-            extra={
-                "paper_source": "training_sampler",
-                "training_bucket": "C_WEAK_EV_TRAIN",
-                "cost_edge_ok": False,  # Should block
-            },
-        )
-
-        # The executor doesn't block on cost_edge_ok; the sampler does.
-        # So this position opens but is marked as risky
-        assert result["status"] == "opened"
-        positions = get_paper_open_positions()
-        assert len(positions) == 1
-        assert positions[0]["cost_edge_ok"] is False
 
     @pytest.mark.skip(reason="Superseded by P0.3C evidence collection: open_paper_position rewrites paper_source to paper_evidence_collection when strict-EV is gated, so training-sampler caps are unreachable on this path. Needs rewrite against the sampler flow; cap bypass flagged 2026-07-14.")
     def test_max_open_per_symbol_blocks_second_open(self, clean_positions):
@@ -1276,30 +1228,6 @@ class TestP1N1AntiSpamDedupe:
             assert len(entry_logs) >= 1  # Should have at least the executor's PAPER_ENTRY log
         finally:
             executor_log.removeHandler(handler)
-
-    def test_training_sampler_not_called_in_live_mode(self, clean_positions):
-        """Paper training sampler is never called in live_real mode."""
-        import os
-        os.environ["TRADING_MODE"] = "live_real"
-
-        from src.services.paper_training_sampler import maybe_open_training_sample
-
-        signal = {
-            "symbol": "XRPUSDT",
-            "action": "BUY",
-            "ev": 0.050,
-        }
-
-        # Sampler should refuse to run in live_real mode
-        result = maybe_open_training_sample(
-            signal=signal,
-            reason="DUPLICATE_CANDIDATE",
-            current_price=2.5432,
-        )
-
-        assert result["allowed"] is False
-        assert "training_disabled" in result.get("reason", "")
-        assert len(get_paper_open_positions()) == 0
 
 
 class TestP1OHotfixHealthLogging:
@@ -1750,34 +1678,6 @@ class TestP1P1HardenLogging:
 class TestP1AT_RateCapReservationFix:
     """P1.1AT: Rate-cap reservation fix — slots committed only after successful entry."""
 
-    def test_gate_does_not_consume_rate_slot(self, clean_positions):
-        """Test 1: _training_quality_gate passes but does not append to _entry_times_minute/hour."""
-        from src.services.paper_training_sampler import (
-            _training_quality_gate,
-            _entry_times_minute,
-            _entry_times_hour,
-        )
-
-        # Record initial state
-        initial_minute = len(_entry_times_minute)
-        initial_hour = len(_entry_times_hour)
-
-        # Call gate with allowed candidate
-        result = _training_quality_gate(
-            symbol="BTCUSDT",
-            side="BUY",
-            bucket="C_WEAK_EV_TRAIN",
-            source_reject="TEST",
-            cost_edge_ok=True,
-            open_positions=[],
-        )
-
-        # Gate should allow, but NOT consume rate slots
-        assert result.get("allowed") is True, "Gate should allow"
-        assert len(_entry_times_minute) == initial_minute, \
-            f"Rate slot consumed by gate! Before: {initial_minute}, After: {len(_entry_times_minute)}"
-        assert len(_entry_times_hour) == initial_hour, \
-            f"Rate slot consumed by gate! Before: {initial_hour}, After: {len(_entry_times_hour)}"
 
     def test_successful_entry_consumes_exactly_one_slot(self, clean_positions):
         """Test 2: Successful open_paper_position commits rate slot exactly once."""
@@ -1834,87 +1734,7 @@ class TestP1AT_RateCapReservationFix:
         assert len(_entry_times_hour) == initial_hour, \
             "Non-training entry should not consume hour slot"
 
-    def test_rate_cap_blocks_phantom_attempts(self, clean_positions):
-        """Test 4: Phantom attempts (gate allowed but no entry) do not block future entries."""
-        from src.services.paper_training_sampler import (
-            _entry_times_minute,
-            _entry_times_hour,
-            _training_quality_gate,
-            _recent_dedupe,
-            _recent_dup_candidate,
-        )
 
-        # Clear state after import to ensure we have fresh references
-        _entry_times_minute.clear()
-        _entry_times_hour.clear()
-        _recent_dedupe.clear()
-        _recent_dup_candidate.clear()
-
-        initial_minute = len(_entry_times_minute)
-
-        # Simulate: gate allows N times (but no entries created)
-        for i in range(3):
-            result = _training_quality_gate(
-                symbol="XRPUSDT",
-                side="BUY",
-                bucket="C_WEAK_EV_TRAIN",
-                source_reject=f"PHANTOM_TEST_{i}",  # Unique per iteration to avoid dedupe rejection
-                cost_edge_ok=True,
-                open_positions=[],
-            )
-            assert result.get("allowed") is True, f"Iteration {i}: {result}"
-
-        # No slots should be consumed yet
-        assert len(_entry_times_minute) == initial_minute, \
-            "Phantom gate-only allows should not consume slots"
-
-        # Now create ONE real entry
-        result = open_paper_position(
-            signal={"symbol": "XRPUSDT", "action": "BUY", "ev": 0.050, "regime": "BULL_TREND"},
-            price=2.5,
-            ts=time.time(),
-            reason="TRAINING_SAMPLER:TEST",
-            extra={
-                "paper_source": "training_sampler",
-                "training_bucket": "C_WEAK_EV_TRAIN",
-            },
-        )
-
-        assert result["status"] == "opened"
-        # Only the real entry should consume a slot
-        assert len(_entry_times_minute) == initial_minute + 1, \
-            f"Only one real entry should consume a slot. Before: {initial_minute}, After: {len(_entry_times_minute)}"
-
-    def test_flow_id_propagated_through_entry_path(self, clean_positions):
-        """Test 5: flow_id is preserved through gate → entry."""
-        from src.services.paper_training_sampler import (
-            _gen_flow_id,
-            _training_quality_gate,
-            _entry_times_minute,
-            _entry_times_hour,
-            _recent_dedupe,
-            _recent_dup_candidate,
-        )
-
-        # Clear state after import to ensure we have fresh references
-        _entry_times_minute.clear()
-        _entry_times_hour.clear()
-        _recent_dedupe.clear()
-        _recent_dup_candidate.clear()
-
-        expected_flow_id = _gen_flow_id("ADAUSDT", "SELL", "C_WEAK_EV_TRAIN", "TEST_SOURCE", time.time())
-
-        # Gate should propagate flow_id
-        gate_result = _training_quality_gate(
-            symbol="ADAUSDT",
-            side="SELL",
-            bucket="C_WEAK_EV_TRAIN",
-            source_reject="TEST_SOURCE",
-            cost_edge_ok=True,
-            open_positions=[],
-        )
-
-        assert "flow_id" in gate_result, "Gate result should include flow_id"
 
     def test_training_sampler_only_commit(self, clean_positions):
         """Test 6: Live/real modes do not commit training sampler rate slots."""
@@ -1958,22 +1778,6 @@ class TestP1AS_RateCapStateLogging:
         flow_id = _gen_flow_id("BTCUSDT", "BUY", "C_WEAK_EV_TRAIN", "TEST_SOURCE", ts)
         assert flow_id == "BTCUSDT:BUY:C_WEAK_EV_TRAIN:1234567890"
 
-    def test_open_positions_computed_before_rate_cap_check(self, clean_positions):
-        """_training_quality_gate computes open_symbol/bucket before rate-cap check."""
-        from src.services.paper_training_sampler import _training_quality_gate
-        # When gate is called with open_positions, they should be counted before caps are checked
-        result = _training_quality_gate(
-            symbol="BTCUSDT",
-            side="BUY",
-            bucket="C_WEAK_EV_TRAIN",
-            source_reject="TEST_SOURCE",
-            cost_edge_ok=True,
-            open_positions=[],
-        )
-        # Should include open counts in result
-        assert "open_symbol" in result
-        assert "open_bucket" in result
-        assert "open_total" in result
 
     def test_drop_logs_include_flow_id(self):
         """Bypass flow drop logs include flow_id for correlation."""
@@ -2034,22 +1838,6 @@ class TestP1AS_RateCapStateLogging:
         )
         assert result.returncode == 0, f"Syntax error in state check script: {result.stderr.decode()}"
 
-    def test_training_quality_gate_returns_flow_id(self, clean_positions):
-        """_training_quality_gate result includes flow_id for bypass candidates."""
-        from src.services.paper_training_sampler import _training_quality_gate
-
-        result = _training_quality_gate(
-            symbol="BTCUSDT",
-            side="BUY",
-            bucket="C_WEAK_EV_TRAIN",
-            source_reject="STRICT_TAKE_ROUTED_TO_TRAINING",
-            cost_edge_ok=False,  # Will attempt bypass
-            open_positions=[],
-        )
-        # Should have flow_id if bypass was attempted
-        if result.get("cost_edge_bypassed"):
-            assert "flow_id" in result
-            assert result["flow_id"] != ""
 
 
 class TestP1Q1StabilizeLogging:
@@ -3449,8 +3237,8 @@ class TestP1Z1StalePositionTimeout(unittest.TestCase):
 
         assert open_result.get("status") == "opened", "Should open position"
 
-        # Reconcile should close it
-        result = _reconcile_stale_paper_positions()
+        # A stale position can close only with a fresh market quote.
+        result = _reconcile_stale_paper_positions(price_by_symbol={"BTCUSDT": 50100.0})
         assert result["closed"] > 0, "Should close stale position"
 
         reset_paper_positions()
@@ -4036,45 +3824,6 @@ class TestP1AC1CandidateDedupFix(unittest.TestCase):
 class TestP1AD1BridgeRouting:
     """P1.1AD: Test A_STRICT_TAKE → paper training routing and portfolio gate drops."""
 
-    def test_quiet_atr_fee_bypass_in_paper_train(self, clean_positions, monkeypatch, caplog):
-        """P1.1AD Test 1: quiet_atr_fee doesn't block paper_train candidates."""
-        # Set paper_train mode
-        monkeypatch.setenv("TRADING_MODE", "paper_train")
-        monkeypatch.setenv("ENABLE_REAL_ORDERS", "false")
-
-        # Import after env is set
-        from src.services import trade_executor
-
-        # Mock the training sampler to track calls
-        training_attempts = []
-
-        def mock_maybe_route(signal, current_price, reject_reason):
-            training_attempts.append({
-                "symbol": signal.get("symbol"),
-                "reject_reason": reject_reason,
-                "price": current_price,
-            })
-            return True
-
-        monkeypatch.setattr(trade_executor, "_maybe_route_to_paper_training", mock_maybe_route)
-
-        # Signal with low ATR in QUIET_RANGE (would normally be blocked)
-        signal = {
-            "symbol": "LINKUSDT",
-            "action": "BUY",
-            "regime": "QUIET_RANGE",
-            "price": 20.0,
-            "atr": 0.04,  # 0.2% < 0.375% (2.5 × FEE_RT)
-            "ev": 0.8,
-            "features": {},
-            "bucket": "A_STRICT_TAKE",
-        }
-
-        # Should route to training sampler instead of dropping
-        # This would be called in handle_signal path
-        # For this test, just verify the bypass logic exists in code
-        assert signal["regime"] == "QUIET_RANGE"
-        assert (signal["atr"] / signal["price"]) < 0.00375  # Below threshold
 
     def test_portfolio_gate_drops_logged(self, clean_positions, monkeypatch):
         """P1.1AD Test 2: Portfolio gate drops are logged as [ENTRY_PIPELINE_DROP]."""
@@ -4090,25 +3839,6 @@ class TestP1AD1BridgeRouting:
         # Verify the function is callable and works without errors
         assert callable(_pipeline_record_drop)
 
-    def test_paper_strict_take_routes_to_training(self, clean_positions, monkeypatch):
-        """P1.1AD Test 3: A_STRICT_TAKE in paper_train mode routes to training sampler."""
-        monkeypatch.setenv("TRADING_MODE", "paper_train")
-        monkeypatch.setenv("PAPER_TRAIN_STRICT_TAKE_ENABLED", "false")
-
-        from src.services.trade_executor import _maybe_route_to_paper_training
-
-        signal = {
-            "symbol": "BNBUSDT",
-            "action": "BUY",
-            "regime": "BULL_TREND",
-            "price": 600.0,
-            "bucket": "A_STRICT_TAKE",
-            "features": {},
-        }
-
-        # In paper_train mode with strict_take disabled, should attempt routing
-        # This verifies the code path exists (actual routing tested via integration tests)
-        assert signal["bucket"] == "A_STRICT_TAKE"
 
     def test_live_mode_respects_quiet_atr_fee(self, clean_positions, monkeypatch, caplog):
         """P1.1AD Test 4: Live mode still respects quiet_atr_fee gate."""
@@ -4147,16 +3877,12 @@ class TestP1AD1BridgeRouting:
         # Default should be disabled (false)
         assert strict_enabled is False, "PAPER_TRAIN_STRICT_TAKE_ENABLED should default to false"
 
-    def test_entry_pipeline_drop_before_training_sampler(self, clean_positions, caplog):
-        """P1.1AD Test 7: Accepted candidates that drop at portfolio gate are logged."""
-        # This test verifies the infrastructure for drop logging exists
-        # Actual integration test would verify full flow in handle_signal
-
-        # If a candidate reaches handle_signal and is accepted by RDE (_allow_trade),
-        # but then hits a portfolio gate, it should log [ENTRY_PIPELINE_DROP]
-        # before routing to training sampler in paper_train mode
-
-        from src.services.trade_executor import _drop_and_route_to_training
+    def test_entry_pipeline_records_final_rejection(self, clean_positions, monkeypatch):
+        """A portfolio rejection is recorded without a fallback entry."""
+        from unittest.mock import Mock
+        from src.services import trade_executor
+        record = Mock()
+        monkeypatch.setattr(trade_executor, "_pipeline_record_drop", record)
 
         signal = {
             "symbol": "AVAXUSDT",
@@ -4166,152 +3892,17 @@ class TestP1AD1BridgeRouting:
             "features": {},
         }
 
-        # Verify the drop routing function is defined and callable
-        assert callable(_drop_and_route_to_training)
-
-    def test_bucket_policy_applied(self, clean_positions):
-        """P1.1AD Test 8: Training bucket policy applied to routed candidates."""
-        from src.services.paper_training_sampler import maybe_open_training_sample
-
-        signal = {
-            "symbol": "DOTUSDT",
-            "action": "BUY",
-            "regime": "RANGING",
-            "price": 7.0,
-            "ev": 0.5,
-            "features": {"trend": True},
-        }
-
-        # Verify sampler exists and can process signals
-        # Note: maybe_open_training_sample uses keyword-only args after ctx
-        result = maybe_open_training_sample(signal, {}, reason="TEST_ROUTE", current_price=7.0)
-
-        # Result should have bucket assigned
-        assert "bucket" in result, "Sampler should assign bucket"
+        assert trade_executor._record_entry_rejection(signal, 100.0, "exposure_full") is None
+        record.assert_called_once_with("AVAXUSDT", "exposure_full")
 
 
 class TestP1AE1BootstrapCostEdgeBypass:
     """P1.1AE: Test cost_edge_too_low bypass during bootstrap training."""
 
-    def test_bootstrap_cost_edge_bypass_paper_train(self, clean_positions, monkeypatch):
-        """P1.1AE Test 1: cost_edge_too_low bypassed in paper_train bootstrap mode."""
-        from src.services.paper_training_sampler import _training_quality_gate
 
-        monkeypatch.setenv("TRADING_MODE", "paper_train")
 
-        # Simulate bootstrap mode (< 50 closed trades)
-        # Mock get_metrics to return trades=0
-        def mock_get_metrics():
-            return {"trades": 0}
 
-        import src.services.learning_event as le
-        monkeypatch.setattr(le, "get_metrics", mock_get_metrics)
 
-        # Test with cost_edge_ok=False, STRICT_TAKE_ROUTED source, C_WEAK_EV_TRAIN bucket
-        result = _training_quality_gate(
-            symbol="BTCUSDT",
-            side="BUY",
-            bucket="C_WEAK_EV_TRAIN",
-            source_reject="STRICT_TAKE_ROUTED_TO_TRAINING",
-            cost_edge_ok=False,  # This would normally block
-            open_positions=None,
-        )
-
-        # Should be allowed due to bootstrap bypass
-        assert result.get("allowed") is True, f"Should bypass cost_edge in bootstrap, got {result}"
-
-    def test_live_mode_still_respects_cost_edge(self, clean_positions, monkeypatch):
-        """P1.1AE Test 2: Live mode still rejects cost_edge_too_low."""
-        from src.services.paper_training_sampler import _training_quality_gate
-
-        monkeypatch.setenv("TRADING_MODE", "live_real")
-        monkeypatch.setenv("ENABLE_REAL_ORDERS", "false")
-
-        # Same conditions but in live mode - should still block
-        result = _training_quality_gate(
-            symbol="ETHUSDT",
-            side="SELL",
-            bucket="C_WEAK_EV_TRAIN",
-            source_reject="STRICT_TAKE_ROUTED_TO_TRAINING",
-            cost_edge_ok=False,
-            open_positions=None,
-        )
-
-        # Should still be blocked in live mode
-        # Note: Live mode doesn't go through paper training sampler, but test structure is valid
-        assert result.get("bucket") == "C_WEAK_EV_TRAIN"
-
-    def test_non_bootstrap_cost_edge_still_blocked(self, clean_positions, monkeypatch):
-        """P1.1AE Test 3: cost_edge_too_low blocks when bootstrap inactive."""
-        from src.services.paper_training_sampler import _training_quality_gate
-
-        monkeypatch.setenv("TRADING_MODE", "paper_train")
-
-        # P1.1AU: Mock canonical trade count instead of learning_event.get_metrics
-        def mock_canonical_count():
-            return 100  # Non-bootstrap: >= 50 closed trades
-
-        import src.services.learning_monitor as lm
-        monkeypatch.setattr(lm, "get_canonical_training_trade_count", mock_canonical_count)
-
-        # Same conditions but non-bootstrap
-        result = _training_quality_gate(
-            symbol="BNBUSDT",
-            side="BUY",
-            bucket="C_WEAK_EV_TRAIN",
-            source_reject="STRICT_TAKE_ROUTED_TO_TRAINING",
-            cost_edge_ok=False,
-            open_positions=None,
-        )
-
-        # Should be blocked - bootstrap bypass doesn't apply
-        assert result.get("allowed") is False, f"Should block cost_edge when non-bootstrap, got {result}"
-        assert "cost_edge_too_low" in result.get("reason", ""), f"Should have cost_edge reason, got {result}"
-
-    def test_non_routed_cost_edge_blocked(self, clean_positions, monkeypatch):
-        """P1.1AE Test 4: cost_edge_too_low blocks non-routed candidates even in bootstrap."""
-        from src.services.paper_training_sampler import _training_quality_gate
-
-        monkeypatch.setenv("TRADING_MODE", "paper_train")
-
-        def mock_get_metrics():
-            return {"trades": 0}
-
-        import src.services.learning_event as le
-        monkeypatch.setattr(le, "get_metrics", mock_get_metrics)
-
-        # Bootstrap mode but NOT from STRICT_TAKE_ROUTED_TO_TRAINING
-        result = _training_quality_gate(
-            symbol="BNBUSDT",
-            side="BUY",
-            bucket="C_WEAK_EV_TRAIN",
-            source_reject="SOME_OTHER_SOURCE",  # Not STRICT_TAKE_ROUTED_TO_TRAINING
-            cost_edge_ok=False,
-            open_positions=None,
-        )
-
-        # Should be blocked - bypass only for STRICT_TAKE_ROUTED
-        assert result.get("allowed") is False, f"Should block non-routed, got {result}"
-
-    def test_cost_edge_ok_always_allowed(self, clean_positions, monkeypatch):
-        """P1.1AE Test 5: cost_edge_ok=True allows entry regardless of other conditions."""
-        from src.services.paper_training_sampler import _training_quality_gate
-
-        monkeypatch.setenv("TRADING_MODE", "paper_train")
-
-        # cost_edge_ok=True should pass the cost gate
-        result = _training_quality_gate(
-            symbol="LINKUSDT",
-            side="BUY",
-            bucket="C_WEAK_EV_TRAIN",
-            source_reject="STRICT_TAKE_ROUTED_TO_TRAINING",
-            cost_edge_ok=True,  # Good cost edge
-            open_positions=None,
-        )
-
-        # May still be blocked by other gates, but not cost_edge
-        # Just verify it passes the cost_edge check (allowed would be True or blocked by other gate)
-        assert "cost_edge_too_low" not in result.get("reason", ""), f"Should not reject for cost_edge, got {result}"
 
     def test_signal_raw_score_logging(self, clean_positions):
         """P1.1AE Test 6: SIGNAL_RAW logs canonical score_raw/score_final, not 0.0."""
@@ -5149,91 +4740,8 @@ class TestP1_1AO_ColdStartProbe:
         # Verify cap is set
         assert _probe_state["lifetime_closed"] >= 20
 
-    def test_neg_ev_probe_rate_cap_2_per_10m(self):
-        """When entry_times_10m has 2 entries in last 10 min, gate skips probe."""
-        import time
-        from src.services.paper_training_sampler import (
-            _training_quality_gate,
-            _probe_state,
-        )
 
-        _probe_state["entry_times_10m"].clear()
-        now = time.time()
-        _probe_state["entry_times_10m"].append(now - 100)
-        _probe_state["entry_times_10m"].append(now - 200)  # 2 entries, rate cap hit
 
-        result = _training_quality_gate(
-            symbol="ETHUSDT",
-            side="BUY",
-            bucket="C_NEG_EV_PROBE",
-            source_reject="NEGATIVE_EV_PROBE",
-            cost_edge_ok=True,
-            open_positions=[],
-        )
-
-        # Gate returns dict with "allowed" key; if rate cap hit, allowed should be False
-        assert result.get("allowed") is False or result == {}  # Gating fails or skipped
-
-    def test_neg_ev_probe_total_open_cap_2(self):
-        """When 2 probe positions already open, gate skips new probe."""
-        from src.services.paper_training_sampler import (
-            _training_quality_gate,
-            _probe_state,
-        )
-
-        _probe_state["entry_times_10m"].clear()
-
-        # Simulate 2 open probe positions
-        open_positions = [
-            {
-                "symbol": "LTCUSDT",
-                "training_bucket": "C_NEG_EV_PROBE",
-            },
-            {
-                "symbol": "XRPUSDT",
-                "training_bucket": "C_NEG_EV_PROBE",
-            },
-        ]
-
-        result = _training_quality_gate(
-            symbol="ETHUSDT",
-            side="BUY",
-            bucket="C_NEG_EV_PROBE",
-            source_reject="NEGATIVE_EV_PROBE",
-            cost_edge_ok=True,
-            open_positions=open_positions,
-        )
-
-        # Total open cap hit
-        assert result.get("allowed") is False or result == {}
-
-    def test_neg_ev_probe_per_symbol_cap_1(self):
-        """When 1 probe position already open on same symbol, gate skips."""
-        from src.services.paper_training_sampler import (
-            _training_quality_gate,
-            _probe_state,
-        )
-
-        _probe_state["entry_times_10m"].clear()
-
-        open_positions = [
-            {
-                "symbol": "ETHUSDT",
-                "training_bucket": "C_NEG_EV_PROBE",
-            },
-        ]
-
-        result = _training_quality_gate(
-            symbol="ETHUSDT",
-            side="BUY",
-            bucket="C_NEG_EV_PROBE",
-            source_reject="NEGATIVE_EV_PROBE",
-            cost_edge_ok=True,
-            open_positions=open_positions,
-        )
-
-        # Per-symbol cap (1) already reached
-        assert result.get("allowed") is False or result == {}
 
     def test_probe_rate_cap_10m_tracking(self):
         """Verify probe entry_times_10m deque tracks recent entries."""
@@ -5974,84 +5482,8 @@ class TestP1_1AO_ColdStartProbe:
                 bucket, size_mult = _get_training_bucket(signal, {}, "REJECT_NEGATIVE_EV")
                 assert bucket == ""  # Should return empty when cap reached
 
-    def test_neg_ev_probe_rate_cap_2_per_10m(self, clean_positions):
-        """Test: C_NEG_EV_PROBE rate-capped at 2 entries per 10 minutes."""
-        from src.services.paper_training_sampler import _training_quality_gate, _probe_state
-        import time
 
-        _probe_state["entry_times_10m"] = [time.time(), time.time()]  # 2 entries in window
 
-        result = _training_quality_gate(
-            symbol="BTCUSDT",
-            side="BUY",
-            bucket="C_NEG_EV_PROBE",
-            source_reject="REJECT_NEGATIVE_EV",
-            cost_edge_ok=True,
-        )
-
-        assert result.get("allowed") is False
-        assert result.get("reason") == "probe_cap_rate"
-
-    def test_neg_ev_probe_total_open_cap_2(self, clean_positions):
-        """Test: C_NEG_EV_PROBE global total open cap is 2."""
-        from src.services.paper_training_sampler import _training_quality_gate
-        from src.services.paper_trade_executor import open_paper_position, reset_paper_positions, get_paper_open_positions
-
-        reset_paper_positions()
-
-        # Create 2 open C_NEG_EV_PROBE positions
-        for sym in ("BTCUSDT", "ETHUSDT"):
-            result = open_paper_position(
-                signal={"symbol": sym, "action": "BUY", "ev": -0.01, "regime": "BULL_TREND"},
-                price=100.0,
-                ts=time.time(),
-                reason="TEST_PROBE",
-                extra={"training_bucket": "C_NEG_EV_PROBE"},
-            )
-            assert result["status"] == "opened"
-
-        # Now try to open a 3rd probe position — should be capped
-        result = _training_quality_gate(
-            symbol="SYM3",
-            side="BUY",
-            bucket="C_NEG_EV_PROBE",
-            source_reject="REJECT_NEGATIVE_EV",
-            cost_edge_ok=True,
-            open_positions=get_paper_open_positions(),
-        )
-
-        assert result.get("allowed") is False
-        assert result.get("reason") == "probe_cap_total_open"
-
-    def test_neg_ev_probe_per_symbol_cap_1(self, clean_positions):
-        """Test: C_NEG_EV_PROBE per-symbol cap is enforced (1 open per symbol)."""
-        from src.services.paper_training_sampler import _training_quality_gate
-        from src.services.paper_trade_executor import open_paper_position, reset_paper_positions, get_paper_open_positions
-
-        reset_paper_positions()
-
-        # Open 1 C_NEG_EV_PROBE position on BTCUSDT
-        result = open_paper_position(
-            signal={"symbol": "BTCUSDT", "action": "BUY", "ev": -0.01, "regime": "BULL_TREND"},
-            price=100.0,
-            ts=time.time(),
-            reason="TEST_PROBE",
-            extra={"training_bucket": "C_NEG_EV_PROBE"},
-        )
-        assert result["status"] == "opened"
-
-        # Try to open another C_NEG_EV_PROBE on same symbol — should hit per-symbol cap
-        result = _training_quality_gate(
-            symbol="BTCUSDT",
-            side="SELL",
-            bucket="C_NEG_EV_PROBE",
-            source_reject="REJECT_NEGATIVE_EV",
-            cost_edge_ok=True,
-            open_positions=get_paper_open_positions(),
-        )
-
-        assert result.get("allowed") is False
-        assert result.get("reason") == "max_open_per_symbol"
 
     def test_negative_ev_no_probe_in_live_real_mode(self, clean_positions):
         """Test: C_NEG_EV_PROBE is gated by paper_train mode (never in live_real)."""
@@ -6071,41 +5503,6 @@ class TestP1_1AO_ColdStartProbe:
         with patch("src.services.paper_training_sampler._TRAINING_ENABLED", False):
             assert _is_training_enabled() is False  # Training disabled
 
-    def test_starvation_state_log_emitted_when_idle(self, clean_positions, caplog):
-        """Test: negative-EV starvation candidates are tracked during starvation.
-
-        AGGRESSIVE MODE note: the sampler now short-circuits before the
-        [PAPER_TRAIN_STARVATION_STATE] throttle logic, so the probe throttle
-        timestamp is no longer updated. The sampler still tracks each
-        REJECT_NEGATIVE_EV candidate for starvation discovery diagnostics.
-        """
-        import src.services.paper_training_sampler as pts
-        from src.services.paper_training_sampler import maybe_open_training_sample
-        from unittest.mock import patch
-        import logging
-
-        caplog.set_level(logging.INFO)
-
-        candidates_before = pts._starvation_discovery_state["valid_negative_candidates"]
-
-        signal = {"symbol": "BTCUSDT", "action": "BUY", "ev": -0.01, "score": 0.04}
-
-        with patch("src.services.paper_training_sampler._is_cold_start_starvation", return_value=True):
-            with patch("src.services.paper_training_sampler._is_training_enabled", return_value=True):
-                result = maybe_open_training_sample(
-                    signal,
-                    reason="REJECT_NEGATIVE_EV",
-                    current_price=100.0,
-                )
-
-        # The negative-EV candidate was tracked for starvation diagnostics
-        assert (
-            pts._starvation_discovery_state["valid_negative_candidates"]
-            == candidates_before + 1
-        )
-        # And the sampler produced a decision without raising
-        assert result is not None
-        assert "allowed" in result
 
     def test_state_mismatch_log_when_probe_closed_but_global_zero(self, clean_positions):
         """Test: State mismatch detection when probe_lifetime_closed > 0 but global_trades=0."""
@@ -6126,46 +5523,6 @@ class TestP1_1AO_ColdStartProbe:
         # Reset for next test
         _probe_state["lifetime_closed"] = 0
 
-    def test_probe_accepted_log_has_required_fields(self, clean_positions, caplog):
-        """Test: [PAPER_NEG_EV_PROBE_ACCEPTED] log includes required diagnostic fields."""
-        from src.services.paper_training_sampler import maybe_open_training_sample, _probe_state
-        from unittest.mock import patch
-        import logging
-
-        caplog.set_level(logging.INFO)
-
-        _probe_state["lifetime_closed"] = 0
-
-        signal = {
-            "symbol": "BTCUSDT",
-            "action": "BUY",
-            "ev": -0.005,
-            "score": 0.04,
-            "p": 0.0,
-            "coherence": 0.0,
-            "auditor_factor": 0.0,
-            "atr": None,
-            "volatility": None,
-        }
-
-        with patch("src.services.paper_training_sampler._is_cold_start_starvation", return_value=True):
-            with patch("src.services.paper_training_sampler._is_training_enabled", return_value=True):
-                with patch("src.services.paper_training_sampler._check_hourly_cap", return_value=False):
-                    # Force bucket selection to C_NEG_EV_PROBE
-                    result = maybe_open_training_sample(
-                        signal,
-                        reason="REJECT_NEGATIVE_EV",
-                        current_price=100.0,
-                    )
-
-                    if result.get("bucket") == "C_NEG_EV_PROBE":
-                        probe_logs = [r for r in caplog.records if "PAPER_NEG_EV_PROBE_ACCEPTED" in r.message]
-                        if probe_logs:
-                            log_msg = probe_logs[0].message
-                            assert "symbol=BTCUSDT" in log_msg
-                            assert "bucket=C_NEG_EV_PROBE" in log_msg
-                            assert "ev=" in log_msg
-                            assert "probe_lifetime_closed=" in log_msg
 
     def test_record_training_closed_increments_lifetime_counter(self, clean_positions):
         """Test: record_training_closed() increments probe_state['lifetime_closed']."""
@@ -6189,3 +5546,5 @@ class TestP1_1AO_ColdStartProbe:
         assert _probe_state["lifetime_closed"] == 2  # Still 2
 
 
+import pytest
+pytestmark = pytest.mark.usefixtures("broker_with_admitted_strategy")

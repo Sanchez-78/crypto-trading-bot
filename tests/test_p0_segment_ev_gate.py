@@ -11,6 +11,7 @@ Tests cover:
 """
 
 import pytest
+from src.core.trade_metrics_contract import PROFIT_FACTOR_CAP
 from src.services.p0_segment_ev_gate import (
     P0SegmentEVGate,
     SegmentKey,
@@ -101,7 +102,7 @@ class TestSegmentStatsComputation:
         assert stats.gross_loss_usd == 0.0
         assert stats.net_pnl_usd == 0.001
         assert stats.avg_pnl_usd == 0.001
-        assert stats.profit_factor > 1000  # Large PF when no losses
+        assert stats.profit_factor == PROFIT_FACTOR_CAP
 
     def test_compute_segment_stats_mixed_wins_losses(self):
         """Test stats computation with both wins and losses."""

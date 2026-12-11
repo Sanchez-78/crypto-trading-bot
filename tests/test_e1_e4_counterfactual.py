@@ -22,7 +22,7 @@ def _write_db(path, obs_list):
                 "regime, signal_ts_ms, entry_ref_price, horizon_ms, feature_schema_version, "
                 "features_json, completed, data_quality, sample_count, created_at_ms) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (o["oid"], "t", o["symbol"], o["side"], o["regime"], o["ts"], 100.0,
+                (o["oid"], "dev_fade_shadow", o["symbol"], o["side"], o["regime"], o["ts"], 100.0,
                  300000, 1, None, 1, o.get("dq", "ok"), 50, o["ts"]))
             conn.execute(
                 "INSERT INTO shadow_path_1s (observation_id, second_offset, open_bps, high_bps, "
@@ -173,3 +173,55 @@ def test_end_to_end_via_recorder(tmp_path):
     assert obs[0].first_cross.get(("fav", 40)) == t0 + 500
     # simulate a TP=40 hit
     assert E.simulate(obs[0], 40, 15, 18.0) == 40 - 18
+
+
+def test_selected_source_paths_are_bounded_despite_large_unrelated_history(tmp_path, monkeypatch):
+    db = tmp_path / "s.sqlite"
+    observations = [
+        {**_fav_first("selected", "BTCUSDT", "RANGE", 1000), "final_close": 3.0},
+        {**_adv_first("sparse-selected", "BTCUSDT", "RANGE", 2000), "dq": "sparse"},
+        _fav_first("historical", "ETHUSDT", "BULL", 0),
+    ]
+    _write_db(db, observations)
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE shadow_excursion_observations SET source='stonkfly_frozen_v1', "
+                           "horizon_ms=600000 WHERE observation_id IN ('selected','sparse-selected')")
+        connection.execute("INSERT INTO shadow_path_1s (observation_id,second_offset,open_bps,high_bps,"
+                           "low_bps,close_bps,sample_count) VALUES ('selected',599,0,0,0,17,1)")
+        connection.executemany("INSERT INTO shadow_path_1s (observation_id,second_offset,open_bps,high_bps,"
+                               "low_bps,close_bps,sample_count) VALUES (?,?,0,0,0,999,1)",
+                               ((oid, second) for oid in ("historical", "sparse-selected")
+                                for second in range(1, 10001)))
+    connection.close()
+    real_connect = sqlite3.connect
+    progress = []
+    def connect_with_read_budget(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        def bound_vm_work():
+            progress.append(1)
+            return int(len(progress) > 200)  # 20,000 VM ops; old full scan exceeds it
+        connection.set_progress_handler(bound_vm_work, 100)
+        return connection
+    monkeypatch.setattr(E.sqlite3, "connect", connect_with_read_budget)
+    loaded = E.load_observations(str(db), source="stonkfly_frozen_v1")
+    assert len(loaded) == 1
+    selected = loaded[0]
+    assert selected.oid == "selected"
+    assert selected.horizon_ms == 600000
+    assert selected.final_close_bps == 17.0  # last actual second, not MAX(price)
+    assert selected.first_cross == observations[0]["crossings"]
+    assert len(progress) <= 200
+
+
+def test_missing_selected_paths_remain_missing_without_borrowing_other_source(tmp_path):
+    db = tmp_path / "s.sqlite"
+    _write_db(db, [_fav_first("selected", "BTCUSDT", "RANGE", 1000),
+                   _adv_first("other", "ETHUSDT", "BEAR", 2000)])
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE shadow_excursion_observations SET source='stonkfly_frozen_v1' "
+                           "WHERE observation_id='selected'")
+        connection.execute("DELETE FROM shadow_path_1s WHERE observation_id='selected'")
+        connection.execute("DELETE FROM shadow_first_crossing WHERE observation_id='selected'")
+    connection.close()
+    selected = E.load_observations(str(db), source="stonkfly_frozen_v1")[0]
+    assert selected.first_cross == {} and selected.final_close_bps == 0.0  # existing missing-path contract

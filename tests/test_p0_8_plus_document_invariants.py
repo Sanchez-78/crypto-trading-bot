@@ -185,3 +185,7 @@ def test_p0_8_plus_live_pipeline_module_has_no_real_order_reference():
     source = inspect.getsource(live)
     for forbidden in ("place_order", "create_order", "binance_client.order", "ENABLE_REAL_ORDERS=true"):
         assert forbidden not in source, f"found forbidden real-order reference: {forbidden!r}"
+
+
+import pytest
+pytestmark = pytest.mark.usefixtures("initialized_paper_executor")

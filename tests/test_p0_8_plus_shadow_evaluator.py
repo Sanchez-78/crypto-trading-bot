@@ -4,7 +4,12 @@ inject a fake candle cache / registry / risk guard -- none touch real
 Binance, Firestore, or the live position store.
 """
 import random
+import json
+import sqlite3
+import sys
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,7 +19,173 @@ from src.services.p0_risk_guard_v1 import RiskGuardResult
 from src.services.strategy_registry import StrategyRegistry
 
 
-def _trending_candles(n=220, *, drift_bps_per_bar=15.0, seed=0, start_price=1000.0,
+@pytest.fixture
+def budget_db(tmp_path, monkeypatch):
+    path = tmp_path / "history.sqlite"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE closed_trades (learning_source TEXT,entry_ts REAL,pnl_pct REAL)")
+    monkeypatch.setitem(sys.modules, "src.services.local_persistent_cache", SimpleNamespace(LOCAL_DB_PATH=str(path)))
+    monkeypatch.setattr(shadow, "_EVIDENCE_BUDGET_CACHE", {})
+    monkeypatch.setattr(shadow, "_EVIDENCE_BUDGET_LOGGED_AT", {})
+    monkeypatch.delenv("PAPER_EVIDENCE_STOP_MIN_N", raising=False)
+    monkeypatch.delenv("PAPER_EVIDENCE_STOP_MAX_N", raising=False)
+    return path
+
+
+def _budget_rows(path, rows):
+    with sqlite3.connect(path) as conn:
+        conn.executemany("INSERT INTO closed_trades VALUES (?,?,?)", rows)
+
+
+def test_budget_reader_source_epoch_and_readonly(budget_db, monkeypatch):
+    _budget_rows(budget_db, [("a", 100, 1)] * 100 + [("a", 200, -.1)] * 40 + [("b", 200, 1)] * 40)
+    before = budget_db.read_bytes()
+    (budget_db.parent / "performance_epoch.json").write_text(json.dumps(
+        dict(schema_version=1, epoch_id="test", started_at=200)), encoding="utf-8")
+    real_connect = sqlite3.connect
+    opened = []
+    def readonly_connect(database, **kwargs):
+        opened.append(database)
+        assert database.endswith("?mode=ro") and kwargs["uri"] is True
+        return real_connect(database, **kwargs)
+    monkeypatch.setattr(shadow.sqlite3, "connect", readonly_connect)
+    stopped = shadow._read_evidence_budget("a")
+    assert stopped.n == 40 and stopped.code == "STOP_NO_EDGE" and stopped.mean_net_bps == -10
+    assert shadow._read_evidence_budget("b").code == "CONTINUE"
+    assert len(opened) == 2 and budget_db.read_bytes() == before
+
+
+def test_budget_reader_all_history_without_epoch(budget_db):
+    _budget_rows(budget_db, [("a", 100, -.1)] * 40)
+    assert shadow._read_evidence_budget("a").code == "STOP_NO_EDGE"
+    assert shadow._read_evidence_budget("absent").n == 0
+
+
+def test_budget_cache_expires_after_60s_and_reject_log_throttles(budget_db, monkeypatch, caplog):
+    now = [100.]
+    monkeypatch.setattr(shadow, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    _budget_rows(budget_db, [("a", 100, -.1)] * 39)
+    assert shadow._read_evidence_budget("a").allowed
+    _budget_rows(budget_db, [("a", 100, -.1)])
+    now[0] = 159.99
+    assert shadow._read_evidence_budget("a").n == 39
+    now[0] = 160
+    assert shadow._read_evidence_budget("a").code == "STOP_NO_EDGE"
+    now[0] = 459.9
+    shadow._read_evidence_budget("a")
+    assert caplog.text.count("[P0_EVIDENCE_BUDGET_STOP]") == 1
+    now[0] = 460
+    shadow._read_evidence_budget("a")
+    assert caplog.text.count("[P0_EVIDENCE_BUDGET_STOP]") == 2
+
+
+def test_budget_cache_invalidates_on_epoch_and_threshold_change(budget_db, monkeypatch):
+    _budget_rows(budget_db, [("a", 100, -.1)] * 40)
+    assert not shadow._read_evidence_budget("a").allowed
+    monkeypatch.setenv("PAPER_EVIDENCE_STOP_MIN_N", "50")
+    assert shadow._read_evidence_budget("a").allowed
+    (budget_db.parent / "performance_epoch.json").write_text(json.dumps(
+        dict(schema_version=1, epoch_id="new", started_at=200)), encoding="utf-8")
+    assert shadow._read_evidence_budget("a").n == 0
+
+
+@pytest.mark.parametrize("failure", ["missing", "schema", "invalid_pnl", "invalid_epoch", "uninitialized"])
+def test_budget_reader_failure_is_closed_without_creation(budget_db, monkeypatch, failure):
+    if failure == "missing":
+        monkeypatch.setitem(sys.modules, "src.services.local_persistent_cache",
+                            SimpleNamespace(LOCAL_DB_PATH=str(budget_db.parent / "missing.sqlite")))
+    elif failure == "schema":
+        with sqlite3.connect(budget_db) as conn:
+            conn.execute("DROP TABLE closed_trades")
+    elif failure == "invalid_pnl":
+        _budget_rows(budget_db, [("a", 100, None)])
+    elif failure == "invalid_epoch":
+        (budget_db.parent / "performance_epoch.json").write_text("{}", encoding="utf-8")
+    else:
+        monkeypatch.delitem(sys.modules, "src.services.local_persistent_cache")
+    result = shadow._read_evidence_budget("a")
+    assert not result.allowed and result.code == "INVALID_HISTORY"
+    assert not (budget_db.parent / "missing.sqlite").exists()
+
+
+@pytest.mark.parametrize("minimum,maximum,expected", [
+    ("invalid", "NaN", (40, 150)), ("1", "0", (40, 150)),
+    ("160", "150", (40, 150)), ("20", "100", (20, 100))])
+def test_budget_config_validation(monkeypatch, minimum, maximum, expected):
+    monkeypatch.setenv("PAPER_EVIDENCE_STOP_MIN_N", minimum)
+    monkeypatch.setenv("PAPER_EVIDENCE_STOP_MAX_N", maximum)
+    assert shadow._evidence_budget_thresholds() == expected
+
+
+@pytest.mark.parametrize("flag", [None, "false", "0", "1", "true", " yes ", "ON"])
+def test_budget_feature_flag_passes_callback_only_when_enabled(monkeypatch, flag):
+    if flag is None:
+        monkeypatch.delenv("PAPER_EVIDENCE_STOP_RULE_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("PAPER_EVIDENCE_STOP_RULE_ENABLED", flag)
+    seen = []
+    def router(signal, **kwargs):
+        seen.append(kwargs)
+        return object()
+    monkeypatch.setattr(shadow.signal_router, "evaluate_signal_for_paper_entry", router)
+    reg = StrategyRegistry()
+    shadow.ensure_registered(["ETHUSDT"], registry=reg)
+    shadow.evaluate_symbol("ETHUSDT", cache=_fake_cache(_trending_candles(seed=1)), registry=reg)
+    assert seen
+    for kwargs in seen:
+        if flag in (None, "false", "0"):
+            assert "evidence_budget_fn" not in kwargs
+        else:
+            assert kwargs["evidence_budget_fn"] is shadow._read_evidence_budget
+
+
+@pytest.fixture(autouse=True)
+def _isolate_default_quote_feed(monkeypatch):
+    # Other event-bus tests may leave a fresh, narrow ETH quote in the singleton.
+    # Positive fixtures must work with the declared 3bps synthetic spread, not
+    # accidentally borrow that quote. Quote-preference tests inject their own.
+    monkeypatch.setattr(shadow.live_quote_cache_v1, "get_last_quote", lambda *args, **kwargs: None)
+
+
+@pytest.fixture
+def _finite_monitor_threads(monkeypatch):
+    """Join every real thread before monkeypatch restores run_shadow_tick.
+
+    Production's monitor is intentionally infinite. Leaving it alive after the
+    test restores the real tick function and starts background market requests.
+    Replace only this module's sleep/Thread bindings, not stdlib globals.
+    """
+    stop = threading.Event()
+    threads = []
+
+    class _StopMonitor(BaseException):
+        pass
+
+    def _sleep(seconds):
+        if stop.wait(seconds):
+            raise _StopMonitor()
+
+    def _thread(*, target, **kwargs):
+        def _run():
+            try:
+                target()
+            except _StopMonitor:
+                pass
+
+        thread = threading.Thread(target=_run, **kwargs)
+        threads.append(thread)
+        return thread
+
+    monkeypatch.setattr(shadow, "time", SimpleNamespace(time=time.time, sleep=_sleep))
+    monkeypatch.setattr(shadow, "threading", SimpleNamespace(Thread=_thread))
+    yield
+    stop.set()
+    for thread in threads:
+        thread.join(timeout=1)
+        assert not thread.is_alive(), "shadow test leaked a monitor thread"
+
+
+def _trending_candles(n=220, *, drift_bps_per_bar=20.0, seed=0, start_price=1000.0,
                        range_mult=1.005, interval_ms=60_000, start_time_ms=1_700_000_000_000,
                        volume=10.0):
     rng = random.Random(seed)
@@ -94,7 +265,7 @@ def test_evaluate_symbol_returns_empty_on_insufficient_candles():
 def test_evaluate_symbol_produces_candidates_for_strong_uptrend():
     reg = StrategyRegistry()
     shadow.ensure_registered(["ETHUSDT"], registry=reg)
-    cache = _fake_cache(_trending_candles(drift_bps_per_bar=15.0, seed=1))
+    cache = _fake_cache(_trending_candles(drift_bps_per_bar=20.0, seed=1))
     results = shadow.evaluate_symbol("ETHUSDT", cache=cache, registry=reg, risk_guard_fn=_allow_risk)
     assert len(results) >= 1
     trend_results = [r for r in results if r.strategy_id == "trend_cost_aware"]
@@ -106,7 +277,7 @@ def test_evaluate_symbol_produces_candidates_for_strong_uptrend():
 def test_evaluate_symbol_never_raises_when_a_strategy_module_errors(monkeypatch):
     reg = StrategyRegistry()
     shadow.ensure_registered(["ETHUSDT"], registry=reg)
-    cache = _fake_cache(_trending_candles(drift_bps_per_bar=15.0, seed=2))
+    cache = _fake_cache(_trending_candles(drift_bps_per_bar=20.0, seed=2))
 
     def _boom(**kwargs):
         raise RuntimeError("strategy exploded")
@@ -122,7 +293,7 @@ def test_evaluate_symbol_never_raises_when_a_strategy_module_errors(monkeypatch)
 def test_evaluate_symbol_never_raises_when_router_errors(monkeypatch):
     reg = StrategyRegistry()
     shadow.ensure_registered(["ETHUSDT"], registry=reg)
-    cache = _fake_cache(_trending_candles(drift_bps_per_bar=15.0, seed=3))
+    cache = _fake_cache(_trending_candles(drift_bps_per_bar=20.0, seed=3))
 
     def _boom(*args, **kwargs):
         raise RuntimeError("router exploded")
@@ -174,7 +345,7 @@ def test_evaluate_symbol_passes_p0_8_plus_overrides_to_the_router(monkeypatch):
     be silent dead code."""
     reg = StrategyRegistry()
     shadow.ensure_registered(["ETHUSDT"], registry=reg)
-    cache = _fake_cache(_trending_candles(drift_bps_per_bar=15.0, seed=4))
+    cache = _fake_cache(_trending_candles(drift_bps_per_bar=20.0, seed=4))
 
     captured_kwargs = {}
     real_fn = shadow.signal_router.evaluate_signal_for_paper_entry
@@ -193,7 +364,7 @@ def test_evaluate_symbol_passes_p0_8_plus_overrides_to_the_router(monkeypatch):
 def test_evaluate_symbol_evaluation_reflects_risk_guard_denial():
     reg = StrategyRegistry()
     shadow.ensure_registered(["ETHUSDT"], registry=reg)
-    cache = _fake_cache(_trending_candles(drift_bps_per_bar=15.0, seed=4))
+    cache = _fake_cache(_trending_candles(drift_bps_per_bar=20.0, seed=4))
 
     def _deny(**_kwargs):
         return RiskGuardResult(allowed=False, reason="test denial")
@@ -208,7 +379,7 @@ def test_evaluate_symbol_evaluation_reflects_risk_guard_denial():
 # ---------------------------------------------------------------------------
 
 def test_run_shadow_tick_covers_default_symbols_when_none_given():
-    cache = _fake_cache(_trending_candles(drift_bps_per_bar=15.0, seed=5))
+    cache = _fake_cache(_trending_candles(drift_bps_per_bar=20.0, seed=5))
     results = shadow.run_shadow_tick(cache=cache)
     symbols_seen = {r.symbol for r in results}
     assert symbols_seen <= set(shadow._DEFAULT_SYMBOLS)
@@ -248,28 +419,22 @@ def test_monitoring_thread_disabled_accepts_common_falsy_spellings(monkeypatch, 
     assert shadow.start_shadow_monitoring_thread(interval_s=0.01) is None
 
 
-def test_monitoring_thread_enabled_by_default_and_is_daemon(monkeypatch):
+def test_monitoring_thread_enabled_by_default_and_is_daemon(monkeypatch, _finite_monitor_threads):
     monkeypatch.delenv("PAPER_P0_8_PLUS_SHADOW_ENABLED", raising=False)
     calls = {"n": 0}
     monkeypatch.setattr(shadow, "run_shadow_tick", lambda symbols=None: calls.__setitem__("n", calls["n"] + 1))
     t = shadow.start_shadow_monitoring_thread(interval_s=0.01)
-    try:
-        assert t is not None
-        assert t.daemon is True
-        # Wait briefly for at least one tick.
-        for _ in range(100):
-            if calls["n"] >= 1:
-                break
-            time.sleep(0.01)
-        assert calls["n"] >= 1
-    finally:
-        pass  # daemon thread; no explicit stop mechanism, same as
-              # emergency_health_monitor.start_monitoring_thread() -- dies
-              # with the process, harmless to leave running for the rest
-              # of this test session.
+    assert t is not None
+    assert t.daemon is True
+    # Wait briefly for at least one tick; fixture stops and joins on teardown.
+    for _ in range(100):
+        if calls["n"] >= 1:
+            break
+        time.sleep(0.01)
+    assert calls["n"] >= 1
 
 
-def test_monitoring_thread_survives_a_failing_tick(monkeypatch):
+def test_monitoring_thread_survives_a_failing_tick(monkeypatch, _finite_monitor_threads):
     """One bad tick must not kill the thread -- the next interval must
     still fire."""
     monkeypatch.delenv("PAPER_P0_8_PLUS_SHADOW_ENABLED", raising=False)
@@ -296,7 +461,8 @@ def test_monitoring_thread_survives_a_failing_tick(monkeypatch):
 def test_evaluate_symbol_uses_synthetic_quote_when_no_live_quote_cached():
     reg = StrategyRegistry()
     shadow.ensure_registered(["ETHUSDT"], registry=reg)
-    cache = _fake_cache(_trending_candles(drift_bps_per_bar=15.0, seed=10))
+    # Clear the conservative synthetic spread so this exercises quote wiring.
+    cache = _fake_cache(_trending_candles(drift_bps_per_bar=20.0, seed=10))
     results = shadow.evaluate_symbol(
         "ETHUSDT", cache=cache, registry=reg, risk_guard_fn=_allow_risk,
         get_quote_fn=lambda symbol, max_age_s=None: None,
@@ -307,7 +473,7 @@ def test_evaluate_symbol_uses_synthetic_quote_when_no_live_quote_cached():
 
 def test_evaluate_symbol_prefers_live_quote_when_fresh():
     from src.services.live_quote_cache_v1 import LastQuote
-    candles = _trending_candles(drift_bps_per_bar=15.0, seed=11)
+    candles = _trending_candles(drift_bps_per_bar=20.0, seed=11)
     close = candles[-1]["close"]
     live_quote = LastQuote(symbol="ETHUSDT", bid=close * 0.99985, ask=close * 1.00015,
                             price=close, received_at_s=123.0)
@@ -330,7 +496,7 @@ def test_evaluate_symbol_falls_back_to_synthetic_when_quote_lookup_raises():
 
     reg = StrategyRegistry()
     shadow.ensure_registered(["ETHUSDT"], registry=reg)
-    cache = _fake_cache(_trending_candles(drift_bps_per_bar=15.0, seed=12))
+    cache = _fake_cache(_trending_candles(drift_bps_per_bar=20.0, seed=12))
     results = shadow.evaluate_symbol(
         "ETHUSDT", cache=cache, registry=reg, risk_guard_fn=_allow_risk, get_quote_fn=_boom,
     )
@@ -348,7 +514,7 @@ def test_run_shadow_tick_subscribes_the_live_quote_cache(monkeypatch):
 def test_candidate_evaluation_never_mutates_signal_or_exposes_execution_hooks():
     reg = StrategyRegistry()
     shadow.ensure_registered(["ETHUSDT"], registry=reg)
-    cache = _fake_cache(_trending_candles(drift_bps_per_bar=15.0, seed=6))
+    cache = _fake_cache(_trending_candles(drift_bps_per_bar=20.0, seed=6))
     results = shadow.evaluate_symbol("ETHUSDT", cache=cache, registry=reg, risk_guard_fn=_allow_risk)
     assert len(results) >= 1
     for r in results:

@@ -192,3 +192,7 @@ def test_metrics_publish_called_periodically():
 
         assert mock_bridge.publish_metrics.called
         assert mock_bridge.flush_outbox.called
+
+
+import pytest
+pytestmark = pytest.mark.usefixtures("broker_with_admitted_strategy")

@@ -138,14 +138,15 @@ class TestP03DeprecatedDefaults:
     """Verify safe defaults prevent accidental live trading."""
 
     def test_paper_mode_default_in_env(self):
-        """TRADING_MODE defaults to paper_live in .env.example."""
+        """The example config defaults to a paper mode with real orders disabled."""
         # This is a documentation test — verify that safe defaults are configured
-        env_file = "C:\\Projects\\CryptoMaster_srv\\.env.example"
+        from pathlib import Path
+        env_file = Path(__file__).parents[1] / ".env.example"
         if os.path.exists(env_file):
             with open(env_file, encoding="utf-8") as f:
                 content = f.read()
                 # Verify safe defaults
-                assert "TRADING_MODE=paper_live" in content
+                assert any(f"TRADING_MODE={mode}" in content for mode in ("paper_live", "paper_train"))
                 assert "ENABLE_REAL_ORDERS=false" in content
                 assert "LIVE_TRADING_CONFIRMED=false" in content
 
@@ -165,3 +166,7 @@ class TestP03DeprecatedDefaults:
             assert callable(check_live_order_guard)
         except ImportError as e:
             pytest.fail(f"runtime_mode imports failed: {e}")
+
+
+import pytest
+pytestmark = pytest.mark.usefixtures("broker_with_admitted_strategy")

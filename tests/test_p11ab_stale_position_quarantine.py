@@ -361,3 +361,7 @@ class TestQuarantineSkipsLearningUpdate:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+import pytest
+pytestmark = pytest.mark.usefixtures("broker_with_admitted_strategy")

@@ -6,6 +6,7 @@ hook wiring is asserted at the source level here; the recorder's own behaviour i
 covered by test_shadow_excursion_recorder.py.
 """
 from pathlib import Path
+import ast
 
 REPO = Path(__file__).resolve().parents[1]
 SIGGEN = REPO / "src/services/signal_generator.py"
@@ -18,26 +19,21 @@ def test_tick_hook_before_blacklist_gate_and_gated():
     t = SIGGEN.read_text(encoding="utf-8")
     assert "shadow_excursion_recorder" in t
     tick = t.index("_shadow.record_tick(")
-    gate = t.index('if _bl and s in _bl.split(",")')
+    gate = t.index('if _bl and s in {x.strip() for x in _bl.split(",")}')
     assert tick < gate, "record_tick must run before the blacklist early-return"
     # gated by enabled() so it is a no-op in normal operation
     assert t.rindex("_shadow.enabled()", 0, tick) > t.index("s, p = data")
 
 
 def test_entry_diversion_records_and_skips_open_when_enabled():
-    """In _on_signal_created, when data-collection is enabled the signal is recorded
-    and the function RETURNS before open_paper_position — no position is opened."""
+    """The observer records signals but contains no execution call at all."""
     t = EXEC.read_text(encoding="utf-8")
-    hook = t.index("shadow_excursion_recorder")
-    record = t.index("_shadow.record_signal(", hook)
-    ret = t.index("return", record)
-    open_call = t.index("open_paper_position(\n", hook)  # the real open call site
-    # record_signal + return must both precede the open call
-    assert record < ret < open_call, "record + return must come before open_paper_position"
-    # the diversion is gated by enabled()
-    assert "_shadow.enabled()" in t[hook:open_call]
-    # observation path marks the signal handled so RDE won't double-process it
-    assert '__paper_handled' in t[record:open_call]
+    observer = next(n for n in ast.parse(t).body if isinstance(n, ast.FunctionDef) and n.name == "_on_signal_created")
+    block = ast.get_source_segment(t, observer)
+    assert "_shadow.record_signal(" in block
+    assert "_shadow.enabled()" in block
+    assert "__paper_handled" in block
+    assert not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "open_paper_position" for n in ast.walk(observer))
 
 
 def test_entry_diversion_fail_closed_on_recorder_error():
@@ -46,9 +42,8 @@ def test_entry_diversion_fail_closed_on_recorder_error():
     and pollute the E1–E4 dataset). The except path re-checks the env flag and
     returns, so the enabled branch is fail-closed on error too."""
     t = EXEC.read_text(encoding="utf-8")
-    hook = t.index("shadow_excursion_recorder")
-    open_call = t.index("open_paper_position(\n", hook)
-    block = t[hook:open_call]
+    observer = next(n for n in ast.parse(t).body if isinstance(n, ast.FunctionDef) and n.name == "_on_signal_created")
+    block = ast.get_source_segment(t, observer)
     assert "except Exception" in block
     # the env flag is re-read in the except (the recorder itself may be what raised)
     assert "PAPER_DATA_COLLECTION_ONLY" in block

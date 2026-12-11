@@ -53,6 +53,43 @@ def reset_learner_singleton():
     shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+class TestCanonicalProfitFactor:
+    def test_flat_pnl_is_included_in_lifetime_and_rolling_metrics_after_restart(self):
+        learner = PaperAdaptiveLearning()
+        for i, (pnl, outcome) in enumerate([(0.20, "WIN"), (-0.10, "LOSS"), (0.04, "FLAT"), (-0.02, "FLAT")]):
+            learner.record_close({"trade_id": f"canonical-{i}", "net_pnl_pct": pnl,
+                                  "outcome": outcome, "symbol": "BTCUSDT", "regime": "TREND", "side": "BUY"})
+        restored = PaperAdaptiveLearning()
+        for instance in (learner, restored):
+            assert instance.lifetime_n == 4
+            assert instance.lifetime_pf == pytest.approx(2.0)
+            assert instance.lifetime_net_pnl == pytest.approx(0.12)
+            assert instance._compute_rolling_pf(instance.rolling100) == pytest.approx(2.0)
+            assert instance.profit_factor_basis == "all_net_pnl"
+
+    @pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -float("inf"), "invalid", None])
+    def test_invalid_pnl_is_not_counted_or_deduplicated(self, invalid):
+        learner = PaperAdaptiveLearning()
+        trade = {"trade_id": "retry-valid", "net_pnl_pct": invalid, "outcome": "WIN"}
+        learner.record_close(trade)
+        assert learner.lifetime_n == 0
+        assert not learner.rolling100
+        assert "retry-valid" not in learner._recorded_trade_ids_set
+        learner.record_close(dict(trade, net_pnl_pct=0.1))
+        assert learner.lifetime_n == 1
+
+    def test_legacy_lifetime_totals_are_explicitly_marked(self):
+        import src.services.paper_adaptive_learning as module
+        with open(module._STATE_FILE, "w", encoding="utf-8") as output:
+            json.dump({"lifetime_n": 500, "lifetime_pf": 1.2,
+                       "lifetime_gross_wins": 12.0, "lifetime_gross_losses": 10.0}, output)
+        learner = PaperAdaptiveLearning()
+        assert learner.profit_factor_basis == "legacy_outcome_totals"
+        assert learner.lifetime_n == 500
+        learner._save_state()
+        assert PaperAdaptiveLearning().profit_factor_basis == "legacy_outcome_totals"
+
+
 class TestRollingMetricsTracking:
     """Tests 1-4: Rolling metrics windows (20/50/100) and lifetime metrics."""
 
@@ -60,7 +97,7 @@ class TestRollingMetricsTracking:
         """Test that new learner has zero metrics."""
         learner = PaperAdaptiveLearning()
         assert learner.lifetime_n == 0
-        assert learner.lifetime_pf == 1.0
+        assert learner.lifetime_pf == 0.0
         assert learner.lifetime_expectancy == 0.0
         assert len(learner.rolling20) == 0
         assert len(learner.rolling50) == 0
@@ -319,6 +356,9 @@ class TestRealReadinessGating:
         for i in range(99):
             trade = {
                 "trade_id": f"t{i}",
+                "entry_ts": time.time(),
+                "readiness_eligible": True,
+                "real_readiness_eligible": True,
                 "net_pnl_pct": 0.5,
                 "outcome": "WIN",
                 "symbol": "BTC",
@@ -343,6 +383,9 @@ class TestRealReadinessGating:
             pnl = 1.0 if outcome == "WIN" else -1.0
             trade = {
                 "trade_id": f"t{i}",
+                "entry_ts": time.time(),
+                "readiness_eligible": True,
+                "real_readiness_eligible": True,
                 "net_pnl_pct": pnl,
                 "outcome": outcome,
                 "symbol": "BTC",
@@ -359,6 +402,9 @@ class TestRealReadinessGating:
         for i in range(100, 150):
             trade = {
                 "trade_id": f"t{i}",
+                "entry_ts": time.time(),
+                "readiness_eligible": True,
+                "real_readiness_eligible": True,
                 "net_pnl_pct": -0.5,
                 "outcome": "LOSS",
                 "symbol": "BTC",
@@ -378,6 +424,9 @@ class TestRealReadinessGating:
             pnl = 1.0 if outcome == "WIN" else -1.0
             trade = {
                 "trade_id": f"t{i}",
+                "entry_ts": time.time(),
+                "readiness_eligible": True,
+                "real_readiness_eligible": True,
                 "net_pnl_pct": pnl,
                 "outcome": outcome,
                 "symbol": "BTC",
@@ -402,6 +451,9 @@ class TestRealReadinessGating:
             pnl = -0.5
             trade = {
                 "trade_id": f"t{i}",
+                "entry_ts": time.time(),
+                "readiness_eligible": True,
+                "real_readiness_eligible": True,
                 "net_pnl_pct": pnl,
                 "outcome": outcome,
                 "symbol": "BTC",
@@ -423,6 +475,9 @@ class TestRealReadinessGating:
         for i in range(100):
             trade = {
                 "trade_id": f"t{i}",
+                "entry_ts": time.time(),
+                "readiness_eligible": True,
+                "real_readiness_eligible": True,
                 "net_pnl_pct": 1.0,
                 "outcome": "WIN",
                 "symbol": "BTC",  # Same symbol always
@@ -454,6 +509,9 @@ class TestRealReadinessGating:
                 pnl = -0.5
             trade = {
                 "trade_id": f"t{i}",
+                "entry_ts": time.time(),
+                "readiness_eligible": True,
+                "real_readiness_eligible": True,
                 "net_pnl_pct": pnl,
                 "outcome": outcome,
                 "symbol": symbol,
@@ -487,6 +545,9 @@ class TestRealReadinessGating:
                 outcome = "WIN"
             trade = {
                 "trade_id": f"t{i}",
+                "entry_ts": time.time(),
+                "readiness_eligible": True,
+                "real_readiness_eligible": True,
                 "net_pnl_pct": pnl,
                 "outcome": outcome,
                 "symbol": symbol,
@@ -519,6 +580,9 @@ class TestRealReadinessGating:
                 pnl = -0.5
             trade = {
                 "trade_id": f"t{i}",
+                "entry_ts": time.time(),
+                "readiness_eligible": True,
+                "real_readiness_eligible": True,
                 "net_pnl_pct": pnl,
                 "outcome": outcome,
                 "symbol": symbol,
@@ -757,10 +821,10 @@ class TestRegressionAndEdgeCases:
             "mfe_pct": None,
             "mae_pct": "not_a_number",
         }
-        # Should convert to 0.0 or handle gracefully
+        # Invalid amounts must not be recorded as zero-PnL wins.
         learner.record_close(trade)
-        # Verify it didn't crash
-        assert learner.lifetime_n >= 1
+        assert learner.lifetime_n == 0
+        assert not learner.rolling100
 
     def test_25_rolling_windows_independent(self):
         """Test that rolling windows maintain independence (no cross-contamination)."""
@@ -807,8 +871,8 @@ class TestRegressionAndEdgeCases:
             }
             learner.record_close(trade)
         pf = learner._compute_pf([(1.0, "WIN") for _ in range(10)])
-        # PF = 10 / 0 = infinity, should be clamped to 1.0
-        assert pf == 1.0
+        from src.core.trade_metrics_contract import PROFIT_FACTOR_CAP
+        assert pf == PROFIT_FACTOR_CAP
 
     def test_27_compute_expectancy_empty_list(self):
         """Test that _compute_expectancy handles empty list."""

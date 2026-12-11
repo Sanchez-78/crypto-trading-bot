@@ -212,22 +212,36 @@ def test_no_trading_side_effects_surface():
     not trip the test)."""
     import ast
     tree = ast.parse(open(R.__file__, encoding="utf-8").read())
-    imported, called = set(), set()
+    imported, called, notifications = set(), set(), []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             imported.update(a.name for a in node.names)
         elif isinstance(node, ast.ImportFrom):
-            imported.add(node.module or "")
+            if node.module == "src.core.event_bus":
+                assert len(node.names) == 1
+                assert node.names[0].name == "publish" and node.names[0].asname is None
+            else:
+                imported.add(node.module or "")
         elif isinstance(node, ast.Call):
             f = node.func
             if isinstance(f, ast.Attribute):
                 called.add(f.attr)
             elif isinstance(f, ast.Name):
                 called.add(f.id)
+                if f.id == "publish":
+                    notifications.append(node)
     forbidden_substr = ("firebase", "firestore", "event_bus", "firebase_client",
                         "paper_trade_executor", "learning")
     for mod in imported:
         assert not any(s in mod.lower() for s in forbidden_substr), \
             f"recorder must not import trading/learning/firebase module {mod}"
-    for name in ("open_paper_position", "market_order", "close_paper_position", "publish"):
+    for name in ("open_paper_position", "market_order", "close_paper_position"):
         assert name not in called, f"recorder must not call {name}"
+    assert len(notifications) == 1
+    notification = notifications[0]
+    assert len(notification.args) == 2 and not notification.keywords
+    assert isinstance(notification.args[0], ast.Constant)
+    assert notification.args[0].value == "research_prediction_committed"
+    assert isinstance(notification.args[1], ast.Name) and notification.args[1].id == "signal"
+    assert not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                   and node.func.attr == "publish" for node in ast.walk(tree))

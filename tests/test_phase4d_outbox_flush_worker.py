@@ -24,29 +24,18 @@ from src.services.v5_legacy_bridge import config
 class TestOutboxFlushWorker:
     """Test outbox flush worker."""
 
-    def setup_method(self):
+    @pytest.fixture(autouse=True)
+    def isolated_outbox(self, tmp_path, monkeypatch):
         """Create fresh outbox and worker for each test."""
-        # Clear outbox DB before test
-        import os
-        db_path = config.V5_OUTBOX_DB_PATH
-        if os.path.exists(db_path):
-            os.remove(db_path)
-
+        monkeypatch.setattr(config, "RUNTIME_DIR", str(tmp_path))
+        monkeypatch.setattr(config, "V5_OUTBOX_DB_PATH", str(tmp_path / "outbox.sqlite"))
         self.outbox = DurableOutbox()
-        self.firebase_writer = Mock(spec=V5LegacyFirebaseWriter)
-        self.firebase_writer.firebase_client = Mock()
-        self.firebase_writer.quota_guard = Mock(spec=V5LegacyQuotaGuard)
-
-    def teardown_method(self):
-        """Clean up worker."""
+        quota_guard = Mock(spec=V5LegacyQuotaGuard)
+        quota_guard.check_can_write.return_value = Mock(allowed=True)
+        self.firebase_writer = V5LegacyFirebaseWriter(Mock(), quota_guard, self.outbox)
+        yield
         if hasattr(self, 'worker') and self.worker:
             self.worker.stop()
-
-        # Clean up DB
-        import os
-        db_path = config.V5_OUTBOX_DB_PATH
-        if os.path.exists(db_path):
-            os.remove(db_path)
 
     def test_worker_starts_and_stops(self):
         """Worker can start and stop cleanly."""
@@ -95,15 +84,16 @@ class TestOutboxFlushWorker:
         }
         self.outbox.enqueue("paper_close", "trade_456", payload)
 
-        # Mock Firebase update
-        self.firebase_writer.firebase_client.update = Mock()
+        # Match the canonical writer: a close can create the missing document.
+        self.firebase_writer.firebase_client.set = Mock()
         self.firebase_writer.quota_guard.record_write = Mock()
 
         self.worker = OutboxFlushWorker(self.outbox, self.firebase_writer)
         sent = self.worker._flush_batch()
 
         assert sent == 1
-        self.firebase_writer.firebase_client.update.assert_called_once()
+        self.firebase_writer.firebase_client.set.assert_called_once_with("v5_trades/trade_456", payload)
+        self.firebase_writer.firebase_client.update.assert_not_called()
 
     def test_flush_multiple_events_different_types(self):
         """Flush worker processes multiple event types in one batch."""

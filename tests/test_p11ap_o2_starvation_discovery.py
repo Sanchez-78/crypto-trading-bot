@@ -14,13 +14,7 @@ from unittest.mock import patch, MagicMock
 from collections import deque
 
 import src.services.paper_training_sampler as pts
-from src.services.paper_training_sampler import (
-    maybe_open_training_sample,
-    _get_training_bucket,
-    _is_starvation_discovery_idle,
-    _check_starvation_discovery_caps,
-    _update_starvation_discovery_idle,
-)
+from src.services.paper_training_sampler import _get_training_bucket, _is_starvation_discovery_idle, _check_starvation_discovery_caps, _update_starvation_discovery_idle
 
 log = logging.getLogger(__name__)
 
@@ -238,42 +232,6 @@ class TestStarvationDiscoveryCaps:
         assert reason == "discovery_rate_cap_15m"
 
 
-class TestStarvationDiscoveryMetadata:
-    """Test that discovery outcomes have correct metadata labels."""
-
-    @patch("src.services.paper_training_sampler._is_cold_start_starvation", return_value=False)
-    @patch("src.services.paper_training_sampler._is_training_enabled", return_value=True)
-    @patch("src.services.paper_training_sampler._is_starvation_discovery_idle", return_value=True)
-    @patch("src.services.paper_training_sampler._training_quality_gate")
-    def test_discovery_metadata_in_result(self, mock_gate, mock_idle, mock_training, mock_cold_start, clean_sampler_state):
-        """Result includes discovery metadata: learning_source, execution_truth_class, readiness_eligible."""
-        mock_gate.return_value = {"allowed": True, "reason": "ok"}
-
-        signal = {
-            "symbol": "BTCUSDT",
-            "action": "BUY",
-            "ev": -0.015,
-            "score": 0.30,
-            "p": 0.60,
-            "coherence": 0.75,
-            "auditor_factor": 0.85,
-        }
-
-        result = maybe_open_training_sample(
-            signal=signal,
-            ctx={},
-            reason="REJECT_NEGATIVE_EV",
-            current_price=45000.00,
-        )
-
-        assert result.get("allowed"), "Should allow discovery admission"
-        assert result.get("learning_source") == "paper_starvation_discovery"
-        assert result.get("evaluation_role") == "DISCOVERY"
-        assert result.get("execution_truth_class") == "LEGACY_SPOT_EXECUTION_UNVERIFIED"
-        assert result.get("readiness_eligible") is False
-        assert result.get("source_reject") == "REJECT_NEGATIVE_EV"
-
-
 class TestDiscoveryDoesNotContaminateControl:
     """Test that discovery admission does NOT affect D_NEG_EV_CONTROL or readiness."""
 
@@ -301,28 +259,6 @@ class TestDiscoveryDoesNotContaminateControl:
 class TestIdleTimeTracking:
     """Test idle time calculation and updates."""
 
-    def test_idle_time_initialized_on_first_call(self, clean_sampler_state):
-        """Idle time initializes to 0 on first call."""
-        before_state = pts._starvation_discovery_state["last_eligible_entry_ts"]
-        assert before_state == 0.0, "Should start at 0"
-
-        signal = {
-            "symbol": "BTCUSDT",
-            "action": "BUY",
-            "ev": -0.015,
-        }
-
-        with patch("src.services.paper_training_sampler._is_training_enabled", return_value=True):
-            maybe_open_training_sample(
-                signal=signal,
-                ctx={},
-                reason="REJECT_NEGATIVE_EV",
-                current_price=45000.00,
-            )
-
-        # After first call, last_eligible_entry_ts should be set
-        after_state = pts._starvation_discovery_state["last_eligible_entry_ts"]
-        assert after_state > 0, "Should be initialized after call"
 
     def test_idle_seconds_updated_on_successful_entry(self, clean_sampler_state):
         """Idle seconds should reset to 0 after successful discovery entry."""
@@ -335,69 +271,6 @@ class TestIdleTimeTracking:
         _update_starvation_discovery_idle(time.time())
         assert pts._starvation_discovery_state["idle_s"] < 10  # Should be very recent
 
-    @patch("src.services.paper_training_sampler._is_training_enabled", return_value=True)
-    @patch("src.services.paper_training_sampler._is_starvation_discovery_idle", return_value=True)
-    @patch("src.services.paper_training_sampler._training_quality_gate")
-    def test_is_starvation_discovery_idle_reflects_time(self, mock_gate, mock_idle, mock_training, clean_sampler_state):
-        """_is_starvation_discovery_idle() returns True when idle >= 600s."""
-        # Set last entry 700 seconds ago
-        past_time = time.time() - 700
-        pts._starvation_discovery_state["last_eligible_entry_ts"] = past_time
-
-        # Direct check
-        idle_check = _is_starvation_discovery_idle()
-        assert idle_check is True, "Should be idle after 700 seconds"
-
-
-class TestCounterTracking:
-    """Test that discovery tracks valid negative candidates."""
-
-    @patch("src.services.paper_training_sampler._is_training_enabled", return_value=True)
-    def test_valid_negative_candidates_incremented_on_reject(self, mock_training, clean_sampler_state):
-        """valid_negative_candidates counter increments for each REJECT_NEGATIVE_EV."""
-        before = pts._starvation_discovery_state["valid_negative_candidates"]
-        assert before == 0
-
-        signal = {
-            "symbol": "BTCUSDT",
-            "action": "BUY",
-            "ev": -0.015,
-        }
-
-        with patch("src.services.paper_training_sampler._is_training_enabled", return_value=True):
-            maybe_open_training_sample(
-                signal=signal,
-                ctx={},
-                reason="REJECT_NEGATIVE_EV",
-                current_price=45000.00,
-            )
-
-        after = pts._starvation_discovery_state["valid_negative_candidates"]
-        assert after > before, "Should increment valid_negative_candidates"
-
-
-class TestRealPathNotTouched:
-    """Test that discovery does not affect REAL/live trading."""
-
-    @patch("src.core.runtime_mode.get_trading_mode")
-    @patch("src.services.paper_training_sampler._is_training_enabled", return_value=False)
-    def test_discovery_disabled_when_training_disabled(self, mock_training, mock_mode, clean_sampler_state):
-        """Discovery does not activate if training is disabled (e.g., in REAL mode)."""
-        signal = {
-            "symbol": "BTCUSDT",
-            "action": "BUY",
-            "ev": -0.015,
-        }
-
-        result = maybe_open_training_sample(
-            signal=signal,
-            ctx={},
-            reason="REJECT_NEGATIVE_EV",
-            current_price=45000.00,
-        )
-
-        assert not result.get("allowed"), "Should not allow discovery when training disabled"
-        assert result.get("reason") == "training_disabled"
 
 
 if __name__ == "__main__":

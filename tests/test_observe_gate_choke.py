@@ -58,3 +58,7 @@ def test_gate_is_the_first_thing_in_open_paper_position():
     sell_pos = body.find("SELL ENFORCEMENT")
     assert gate_pos != -1, "observe gate missing from open_paper_position"
     assert gate_pos < sell_pos, "observe gate must precede all other branches"
+
+
+import pytest
+pytestmark = pytest.mark.usefixtures("initialized_paper_executor")

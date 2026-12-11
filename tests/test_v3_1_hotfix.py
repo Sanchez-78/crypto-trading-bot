@@ -99,7 +99,7 @@ def test_timeout_close_no_price_does_not_learning_update(monkeypatch):
     close_called = []
     monkeypatch.setattr(pte, "close_paper_position",
                         lambda *a, **kw: close_called.append(a) or None)
-    monkeypatch.setattr(pte, "_save_paper_state", lambda: None)
+    monkeypatch.setattr(pte, "_save_paper_state", lambda: True)
 
     result = pte.check_and_close_timeout_positions(now_ts)
 
@@ -126,7 +126,7 @@ def test_timeout_close_no_price_frees_or_quarantines_cap_safely(monkeypatch):
         pte._POSITIONS["t_cap_free"] = pos
 
     monkeypatch.setattr(pte, "close_paper_position", lambda *a, **kw: None)
-    monkeypatch.setattr(pte, "_save_paper_state", lambda: None)
+    monkeypatch.setattr(pte, "_save_paper_state", lambda: True)
 
     pte.check_and_close_timeout_positions(now_ts)
 
@@ -151,7 +151,7 @@ def test_timeout_close_logs_no_price(monkeypatch, caplog):
         pte._POSITIONS["t_log_check"] = pos
 
     monkeypatch.setattr(pte, "close_paper_position", lambda *a, **kw: None)
-    monkeypatch.setattr(pte, "_save_paper_state", lambda: None)
+    monkeypatch.setattr(pte, "_save_paper_state", lambda: True)
 
     with caplog.at_level(logging.WARNING, logger="src.services.paper_trade_executor"):
         pte.check_and_close_timeout_positions(now_ts)
@@ -423,3 +423,7 @@ def test_extract_profit_falls_back_to_net_pnl():
     """When only net_pnl is available, it must be used."""
     trade = {"net_pnl": 0.033}
     assert _extract_profit(trade) == pytest.approx(0.033)
+
+
+import pytest
+pytestmark = pytest.mark.usefixtures("initialized_paper_executor")

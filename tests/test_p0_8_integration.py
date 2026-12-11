@@ -5,6 +5,7 @@ actually compose, not just pass in isolation.
 """
 from src.services import strategy_trend_cost_aware_v1 as trend
 from src.services.signal_router import evaluate_signal_for_paper_entry
+from src.services.p0_risk_guard_v1 import RiskGuardResult
 from src.services.strategy_registry import StrategyRegistry
 
 
@@ -56,18 +57,18 @@ def test_end_to_end_uptrend_signal_reaches_router_and_is_evaluated():
 
     evaluation = evaluate_signal_for_paper_entry(
         sig, registry=registry,
+        risk_guard_fn=lambda **kwargs: RiskGuardResult(False, "test portfolio risk denial"),
         best_bid=candles[-1]["close"] * 0.9999, best_ask=candles[-1]["close"] * 1.0001,
         requested_notional=25.0, visible_top_notional=1000.0,
         realized_volatility_bps=10.0, realized_volatility_bps_per_second=0.5,
         decision_latency_ms=30.0, now_ms=candles[-1]["open_time"] + 60,
     )
 
-    # It must reach a real decision, not error out, and must not be
-    # silently admitted (no risk guard exists yet -- P0.7 gap, honestly
-    # surfaced end-to-end here too, not just at the router-unit-test level).
+    # A cost-qualified candidate must still honor a portfolio risk denial.
     assert evaluation.signal_id == sig.signal_id
     assert evaluation.admitted is False
     assert evaluation.risk_allowed is False
+    assert evaluation.risk_reason == "test portfolio risk denial"
     assert evaluation.p0_segment_key == f"ETHUSDT:BUY:BULL_TREND:{trend.LEARNING_SOURCE}:{trend.EXIT_PROFILE}"
 
 

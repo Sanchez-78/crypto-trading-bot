@@ -77,10 +77,10 @@ def test_signal_router_source_has_no_forbidden_invocation_pattern():
         )
 
 
-def _strong_uptrend_candles(n=220, start_price=1000.0, drift_bps_per_bar=15.0, range_mult=1.005):
+def _strong_uptrend_candles(n=220, start_price=1000.0, drift_bps_per_bar=20.0, range_mult=1.005):
     """Same shape/magnitude fixture strategy_trend_cost_aware_v1's own
     tests use to reliably produce an admitted candidate (§10 tests,
-    drift=15bps/bar, range_mult=0.5% -- "wide enough that the ATR-based
+    drift=20bps/bar, range_mult=0.5% -- "wide enough that the ATR-based
     projection cap in _expected_move_bps() doesn't floor every scenario to
     a few bps", per that test file's own fixture docstring). A tighter
     range (e.g. the previous 0.05% high/low used here before) produces a
@@ -91,7 +91,10 @@ def _strong_uptrend_candles(n=220, start_price=1000.0, drift_bps_per_bar=15.0, r
     executed, so the test passed regardless of what that loop contained.
     Found by an independent audit (trading-safety-agent, 2026-08-10) via
     mutation testing: a planted `if signals: pte.open_paper_position(...)`
-    was NOT caught by this test as it stood."""
+    was NOT caught by this test as it stood. At 15bps/bar the current full
+    cost model also rejects the 3bps synthetic-spread fixture. A fresh narrow
+    quote leaked by another test used to hide that problem; use 20bps/bar and
+    an explicitly absent live quote instead of weakening admission."""
     candles = []
     price = start_price
     for i in range(n):
@@ -119,6 +122,7 @@ def test_module_never_opens_a_position_at_runtime(monkeypatch):
     from src.services import p0_8_plus_shadow_evaluator as shadow
     from src.services.candle_cache_v1 import CandleCache
     from src.services.strategy_registry import StrategyRegistry
+    monkeypatch.setattr(shadow.live_quote_cache_v1, "get_last_quote", lambda *args, **kwargs: None)
 
     # Confirm the router's admission-evaluation loop is actually exercised
     # (not just that generate_candidates() ran) -- a real spy on the

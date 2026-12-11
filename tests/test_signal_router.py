@@ -16,6 +16,7 @@ test_p0_risk_guard_v1.py.
 import pytest
 
 from src.services import strategy_contracts as sc
+from src.services.evidence_budget import EvidenceBudgetDecision, decide_evidence_budget
 from src.services.p0_risk_guard_v1 import RiskGuardResult
 from src.services.signal_router import evaluate_signal_for_paper_entry
 from src.services.strategy_registry import StrategyRegistration, StrategyRegistry
@@ -326,3 +327,84 @@ def test_net_expected_edge_never_exceeds_gross_move():
     reg = _registry()
     ev = evaluate_signal_for_paper_entry(_signal(), registry=reg, **_market_kwargs())
     assert ev.net_expected_edge_bps <= ev.gross_expected_move_bps
+
+
+def test_budget_none_preserves_complete_evaluation():
+    kwargs = dict(registry=_registry(), risk_guard_fn=_allow_risk, **_market_kwargs())
+    assert evaluate_signal_for_paper_entry(_signal(), **kwargs) == evaluate_signal_for_paper_entry(
+        _signal(), evidence_budget_fn=None, **kwargs)
+
+
+def test_budget_stop_precedes_risk_and_explains_statistics():
+    calls = []
+    def budget(source):
+        calls.append(source)
+        return decide_evidence_budget([-1.] * 40)
+    def risk(**kwargs):
+        calls.append("risk")
+        return _allow_risk()
+    ev = evaluate_signal_for_paper_entry(_signal(), registry=_registry(), risk_guard_fn=risk,
+                                        evidence_budget_fn=budget, **_market_kwargs())
+    assert calls == ["trend_cost_aware_v1"]
+    assert not ev.admitted and ev.decision_code == sc.P0_REJECT_EVIDENCE_BUDGET
+    for part in ("STOP_NO_EDGE", "n=40", "mean_bps=-1.0", "upper_bps=-1.0", "lower_bps=-1.0"):
+        assert part in ev.decision_reasons[0]
+
+
+def test_budget_exception_fails_closed_before_risk():
+    calls = []
+    def broken(source):
+        raise RuntimeError("secret diagnostic should not be copied")
+    def risk(**kwargs):
+        calls.append("risk")
+        return _allow_risk()
+    ev = evaluate_signal_for_paper_entry(_signal(), registry=_registry(), risk_guard_fn=risk,
+                                        evidence_budget_fn=broken, **_market_kwargs())
+    assert not ev.admitted and ev.decision_code == sc.P0_REJECT_EVIDENCE_BUDGET
+    assert calls == [] and "INVALID_HISTORY" in ev.decision_reasons[0]
+    assert "secret" not in str(ev.decision_reasons)
+
+
+@pytest.mark.parametrize("decision", [None, True, {},
+    EvidenceBudgetDecision(True, "STOP_NO_EDGE", 40, -1, -1, -1),
+    EvidenceBudgetDecision(True, "CONTINUE", 40, float("nan"), 1, 1)])
+def test_invalid_budget_return_fails_closed(decision):
+    ev = evaluate_signal_for_paper_entry(_signal(), registry=_registry(), risk_guard_fn=_allow_risk,
+                                        evidence_budget_fn=lambda source: decision, **_market_kwargs())
+    assert not ev.admitted and ev.decision_code == sc.P0_REJECT_EVIDENCE_BUDGET
+
+
+def test_budget_continue_still_requires_risk():
+    ev = evaluate_signal_for_paper_entry(_signal(), registry=_registry(), risk_guard_fn=_deny_risk,
+                                        evidence_budget_fn=lambda source: decide_evidence_budget([]), **_market_kwargs())
+    assert not ev.admitted and ev.decision_code == sc.REJECT_RISK_DENIED
+
+
+@pytest.mark.parametrize("cause", ["cost", "quarantine", "scope", "shadow"])
+def test_prior_rejection_never_calls_budget(cause):
+    calls = []
+    signal = _signal(gross_expected_move_bps=0.01) if cause == "cost" else _signal()
+    kwargs = {}
+    if cause == "quarantine":
+        kwargs["quarantine_fn"] = lambda *args: (True, "quarantined")
+    if cause == "scope":
+        kwargs["evidence_eligibility_fn"] = lambda *args: (False, "out of scope")
+    ev = evaluate_signal_for_paper_entry(signal, registry=_registry(shadow_only=cause == "shadow"),
+                                        evidence_budget_fn=lambda source: calls.append(source),
+                                        risk_guard_fn=_allow_risk, **kwargs, **_market_kwargs())
+    assert not ev.admitted and ev.decision_code != sc.P0_REJECT_EVIDENCE_BUDGET
+    assert calls == []
+
+
+def test_strict_ev_never_calls_budget(monkeypatch):
+    from types import SimpleNamespace
+    from src.services.signal_router import P0SegmentEVGate
+    monkeypatch.setattr(P0SegmentEVGate, "compute_segment_stats", lambda *args: object())
+    monkeypatch.setattr(P0SegmentEVGate, "evaluate_segment_for_strict_ev", lambda stats:
+                        SimpleNamespace(strict_ev_allowed=True, readiness_eligible=True, reason="strict"))
+    calls = []
+    ev = evaluate_signal_for_paper_entry(_signal(evidence_only=False), registry=_registry(evidence_only=False),
+                                        evidence_budget_fn=lambda source: calls.append(source),
+                                        risk_guard_fn=_allow_risk, **_market_kwargs())
+    assert ev.admitted and ev.decision_code == sc.P0_ADMIT_STRICT_EV
+    assert calls == []

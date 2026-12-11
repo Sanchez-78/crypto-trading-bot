@@ -299,11 +299,13 @@ def test_all_generated_signals_pass_their_own_schema_validation():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("scenario,drift,regime,expected_side", [
-    ("clean_bullish_trend", 15.0, "BULL_TREND", "BUY"),
-    ("clean_bearish_trend", -15.0, "BEAR_TREND", "SELL"),
+    ("clean_bullish_trend", 20.0, "BULL_TREND", "BUY"),
+    ("clean_bearish_trend", -20.0, "BEAR_TREND", "SELL"),
 ])
 def test_replay_scenario_clean_trend(scenario, drift, regime, expected_side):
-    candles = _make_candles(220, drift_bps_per_bar=drift, seed=hash(scenario) % 1000)
+    # Both directions must exceed modeled round-trip costs and the edge buffer.
+    # At -15 bps/bar the short projection is below costs, so rejection is correct.
+    candles = _make_candles(220, drift_bps_per_bar=drift, seed=42)
     signals = trend.generate_candidates(
         candles=candles, symbol="ETHUSDT", regime=regime, regime_confidence=0.9,
         best_bid=candles[-1]["close"] * 0.9999, best_ask=candles[-1]["close"] * 1.0001,

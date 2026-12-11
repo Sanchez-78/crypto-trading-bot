@@ -96,3 +96,7 @@ def test_unrelated_source_does_not_trigger_learning_update(clean_positions):
     documented latent gap, revisit at strict-EV graduation (review follow-up)."""
     mock_update = _close_with_source("normal_rde_take")
     assert mock_update.call_count == 0
+
+
+import pytest
+pytestmark = pytest.mark.usefixtures("initialized_paper_executor")

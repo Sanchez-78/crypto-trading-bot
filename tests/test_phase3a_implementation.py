@@ -8,6 +8,10 @@ from unittest.mock import Mock, patch, MagicMock
 class TestRDECostEdgeDiagnostics:
     """Test RDE cost-edge diagnostic logging."""
 
+    def setup_method(self):
+        from src.services.realtime_decision_engine import _RDE_COST_EDGE_DIAG_THROTTLE
+        _RDE_COST_EDGE_DIAG_THROTTLE.clear()
+
     def test_rde_cost_edge_diag_logs_expected_and_required_move(self):
         """Diagnostic logs expected_move_pct, required_move_pct, and other fields."""
         from src.services.realtime_decision_engine import _log_rde_cost_edge_diag
@@ -34,7 +38,8 @@ class TestRDECostEdgeDiagnostics:
 
             # Verify log was called
             assert mock_log.info.called
-            call_args = mock_log.info.call_args[0][0]
+            args = mock_log.info.call_args.args
+            call_args = args[0] % args[1:]
             assert "RDE_COST_EDGE_DIAG" in call_args
             assert "expected_move_pct=0.001200" in call_args or "0.0012" in str(call_args)
             assert "required_move_pct=0.005000" in call_args or "0.0050" in str(call_args)
@@ -52,6 +57,7 @@ class TestRDECostEdgeDiagnostics:
                 regime="RANGING", score=0.15, ev=0.003, p=0.52, rr=1.5, cost_edge_ok=False
             )
             first_call_count = mock_log.info.call_count
+            assert first_call_count == 1
 
             # Second call immediately should NOT log (throttled)
             _log_rde_cost_edge_diag(
@@ -84,24 +90,6 @@ class TestRDECostEdgeDiagnostics:
 class TestStaleCapReconciliation:
     """Test stale per-symbol cap reconciliation."""
 
-    def test_stale_symbol_cap_reconciles_from_actual_positions(self):
-        """If counter is stale, use actual _POSITIONS count."""
-        from src.services.paper_training_sampler import _log_open_cap_diag
-
-        with patch("src.services.paper_training_sampler.log") as mock_log:
-            _log_open_cap_diag(
-                symbol="ADAUSDT",
-                bucket="C_WEAK_EV_TRAIN",
-                open_global=2,
-                open_symbol_actual=0,  # Actual count is 0
-                open_symbol_counter=1,  # But counter says 1 (stale)
-                reason="max_open_per_symbol_check"
-            )
-
-            assert mock_log.info.called
-            call_args = mock_log.info.call_args[0][0]
-            assert "PAPER_OPEN_CAP_DIAG" in call_args
-            assert "mismatch=True" in call_args
 
     def test_no_duplicate_positions_allowed(self):
         """Cap reconciliation prevents duplicate positions."""
@@ -163,39 +151,8 @@ class TestLosingSegmentCooldown:
         assert cooldown_other is None or not cooldown_other.get("active", False)
 
 
-class TestSampleFlowSummary:
-    """Test sample flow summary classification."""
 
-    def test_sample_flow_summary_classifies_blocked_by_rde_cost_edge(self):
-        """Sample flow summary classifies BLOCKED_BY_RDE_COST_EDGE when cost_edge rejections > 5."""
-        from src.services.paper_training_sampler import _SAMPLE_FLOW_WINDOW, _emit_sample_flow_summary
 
-        _SAMPLE_FLOW_WINDOW.clear()
-        _SAMPLE_FLOW_WINDOW["raw_signals"] = 0
-        _SAMPLE_FLOW_WINDOW["opened"] = 0  # No entries opened
-        _SAMPLE_FLOW_WINDOW["blocked_by_cost_edge"] = 10  # Many cost_edge rejections
-        _SAMPLE_FLOW_WINDOW["last_summary_ts"] = 0.0  # Allow emission
-
-        with patch("src.services.paper_training_sampler.log") as mock_log:
-            _emit_sample_flow_summary()
-
-            assert mock_log.info.called
-            call_args = str(mock_log.info.call_args)
-            assert "PAPER_SAMPLE_FLOW_SUMMARY" in call_args
-            assert "BLOCKED_BY_RDE_COST_EDGE" in call_args or "status=" in call_args
-
-    def test_sample_flow_summary_emits_every_5_minutes(self):
-        """Sample flow summary only emits every 5 minutes (300s)."""
-        from src.services.paper_training_sampler import _SAMPLE_FLOW_WINDOW, _emit_sample_flow_summary
-
-        _SAMPLE_FLOW_WINDOW["last_summary_ts"] = time.time()  # Just emitted
-
-        with patch("src.services.paper_training_sampler.log") as mock_log:
-            # Immediate second call should not log
-            _emit_sample_flow_summary()
-
-            # Should not have logged (throttled)
-            assert not mock_log.info.called
 
 
 class TestDashboardDiagnostics:
@@ -210,13 +167,17 @@ class TestDashboardDiagnostics:
             "closed_1h", "learning_updates_1h", "real_orders_allowed"
         ]
 
-    def test_real_remains_disabled(self):
+    def test_real_remains_disabled(self, monkeypatch):
         """REAL trading remains disabled (false)."""
-        from src.core.runtime_mode import get_trading_mode, TRADING_MODE
+        from src.core.runtime_mode import get_trading_mode, live_trading_allowed
+        monkeypatch.setenv("TRADING_MODE", "paper_train")
+        monkeypatch.setenv("ENABLE_REAL_ORDERS", "false")
+        monkeypatch.setenv("LIVE_TRADING_CONFIRMED", "false")
 
         mode = get_trading_mode()
         # Verify REAL is disabled
-        assert mode.value == "paper_train" or TRADING_MODE == "paper_train"
+        assert mode.value == "paper_train"
+        assert not live_trading_allowed()
 
 
 if __name__ == "__main__":

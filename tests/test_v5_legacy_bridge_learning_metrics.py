@@ -22,6 +22,7 @@ def create_close_event(
     net_pnl_pct=0.02,
     exit_reason="tp_hit",
     learning_eligible=True,
+    readiness_eligible=False,
     real_orders_allowed=False,
     entry_price=50000,
     exit_price=50100,
@@ -34,7 +35,7 @@ def create_close_event(
         trade_id=trade_id,
         symbol=symbol,
         side=side,
-        exit_ts=datetime.utcnow().isoformat(),
+        exit_ts=datetime.now().timestamp(),
         exit_price=exit_price,
         exit_reason=exit_reason,
         gross_pnl=gross_pnl,
@@ -44,9 +45,11 @@ def create_close_event(
         net_pnl_pct=net_pnl_pct,
         duration_seconds=3600,
         learning_eligible=learning_eligible,
-        readiness_eligible=False,
+        readiness_eligible=readiness_eligible,
         real_orders_allowed=real_orders_allowed,
-        metadata={},
+        metadata={"entry_ts": datetime.now().timestamp() - 3600,
+                  "entry_price": entry_price, "readiness_eligible": readiness_eligible,
+                  "real_readiness_eligible": readiness_eligible},
     )
 
 
@@ -106,23 +109,26 @@ def test_learning_determines_readiness_eligible():
     """Test that readiness eligibility is determined correctly."""
     bridge = V5LearningBridge()
 
-    # Profitable, learning eligible
+    # Predeclared readiness cohort includes both winning and losing closes.
     close_event = create_close_event(
         net_pnl_pct=0.02,
         exit_reason="tp_hit",
         learning_eligible=True,
+        readiness_eligible=True,
     )
     update = bridge.build_learning_update(close_event)
     assert update["readiness_eligible"] is True
 
-    # Not profitable
+    # A loss must not disappear from readiness evidence.
     close_event = create_close_event(
         net_pnl_pct=-0.01,
+        net_pnl=-1,
         exit_reason="sl_hit",
         learning_eligible=True,
+        readiness_eligible=True,
     )
     update = bridge.build_learning_update(close_event)
-    assert update["readiness_eligible"] is False
+    assert update["readiness_eligible"] is True
 
     # Not learning eligible
     close_event = create_close_event(
@@ -133,7 +139,7 @@ def test_learning_determines_readiness_eligible():
     update = bridge.build_learning_update(close_event)
     assert update["readiness_eligible"] is False
 
-    # Excluded exit reason
+    # Undeclared readiness cohort stays ineligible even after a valid close.
     close_event = create_close_event(
         net_pnl_pct=0.02,
         exit_reason="timeout",
@@ -190,7 +196,7 @@ def test_readiness_metrics_determines_status():
         "learning_updates": 10,
         "eligible_closes": 5,
     })
-    assert readiness["status"] == "NOT_READY"
+    assert readiness["status"] == "LEARNING"
 
     # Enough trades, good performance
     readiness = publisher.build_readiness_metrics({
@@ -198,17 +204,21 @@ def test_readiness_metrics_determines_status():
         "eligible_closes": 30,
         "win_rate": 0.60,
         "cost_edge_pct": 0.8,
+        "profit_factor": 1.4,
+        "net_pnl": 2.5,
     })
     assert readiness["status"] == "READY"
 
-    # Enough trades, mediocre performance
+    # High win rate alone cannot qualify a losing strategy.
     readiness = publisher.build_readiness_metrics({
         "learning_updates": 50,
         "eligible_closes": 20,
-        "win_rate": 0.50,
+        "win_rate": 0.80,
         "cost_edge_pct": 0.3,
+        "profit_factor": 0.8,
+        "net_pnl": -1.0,
     })
-    assert readiness["status"] == "TESTING"
+    assert readiness["status"] == "LEARNING"
 
 
 def test_quota_metrics_includes_utilization():
