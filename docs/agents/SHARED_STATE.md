@@ -29,7 +29,7 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
 - **Úklid git stromu (hotovo 2026-12-11):** 5 commitů podle Codexu (17e0f23…24d839b); runtime DB a `.claude/settings.local.json` odsledovány + `.gitignore`; 92 vyřazených souborů (`src/clean_core`, `src/v5_bot`, testy) + 2 spouštěče smazány; 7 souborů = přesné bajty serveru (`-text`); smazán `audit_pytest/` a 16 fixture adresářů `decision-rollback-*`. Unikátní `_workspace/*-before*` snímky zůstávají lokálně (nejsou v historii). Otevřené: 7 testů selhává už před úklidem (`test_p11ap_o1a_completion` ×6, `test_paper_mode::test_strict_take_disabled_for_training`); plný běh testů stále zapisuje lokální `src/runtime/v5_trade_outbox.sqlite` (chybí izolace v jiném testu).
 
 ## Otevřené úkoly (pořadí)
-0. Codex: ošetření datových mezer momenta (před výsledky); ověření výzkumu algoritmů Gemini webem (`codex --search`).
+0. Codex: ošetření datových mezer momenta (před výsledky), po doběhnutí rozšířeného stahování. Pak momentum test (dodatek 2) a funding test (`scripts/research/funding_extreme_btc.py --manifest-sha <sha>`, preregistrace `_workspace/2026-12-11_funding_extreme_prereg.md`).
 1. Izolace testů (zápis do lokálního outboxu) + 7 dříve selhávajících testů – posoudí Codex.
 2. 24h ověření cooldownu a tagu Stonkfly → další stupeň objemu + preregistrace spárovaného testu bez/frozen/plastic.
 3. Momentum test → verdikt `INSUFFICIENT`/`STOP`/`GO_FILL_MODEL`.
@@ -50,3 +50,4 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
 - 2026-12-11 · Uživatel · Gemini má dělat webový výzkum algoritmů krypto botů + rovnou doporučení k implementaci (`-Search`, čeká na kvótu) · `docs/codex_prompts/GEMINI_RESEARCH_CRYPTO_BOT_ALGORITHMS_2026-12-11.md`
 - 2026-12-11 · Codex · Dodatek 2 momenta uzamčen; odhad učení `STOP` (OOS IC +0,037 < +0,08, 17 dnů) → `CONTROL=1` zůstává; Stonkfly spojité výstupy párovaně po ≥500 tagovaných BTC obchodech, ≥100 párech, ≥20 dnech · `_workspace/2026-12-11_codex_decision_gemini_review.md`
 - 2026-12-11 · Claude · Google Search grounding nedostupný ani s novým klíčem (429 všechny modely); webové ověřování dělá `codex --search` · —
+- 2026-12-11 · Codex (`--search`) · Ověření výzkumu Gemini: 5 potvrzeno, 3 nepotvrzeno, 1 vyvráceno (funding není pevně 00/08/16 UTC); momentum v kryptu po nákladech 2020–2026 nevýznamné (Arefev 2026). Schválen 1 offline test: kontrariánský BTC funding Z≥2,5 + 4h obrat, držení 24 h, 2022–23 a 2024–25, GO jen při ≥+15 bps čistě v obou. Zamítnuto: hold-until-flip, OFI-L5/depth20 plnění (recorder ukládá jen sekundové agregáty), PAPER integrace po jediném backtestu · `_workspace/2026-12-11_codex_verify_algo_research.md`
