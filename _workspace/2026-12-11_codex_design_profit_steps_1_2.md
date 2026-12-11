@@ -1,0 +1,29 @@
+## KROK1_ROZHODNUTÍ
+
+**Do zprovoznění žurnálu potřebujeme 0 dalších obchodů trend/sideways.** Export obsahuje 4 166 obchodů trend a 892 sideways. Dalších přibližně 300 obchodů denně nedoplní chybějící vazbu mezi znaky známými při vstupu, rozhodnutím filtru B a výsledkem. Po zprovoznění potřebuje B pro FIT alespoň 300 použitelných obchodů, z toho ≥60 každé třídy. Následující 28denní TEST vyžaduje ≥1 000 doložených výsledků, ≥200 ponechaných, ≥100 vyřazených a ≥20 obchodních dnů. Jde o společná minima, nikoli kvótu pro každou strategii. [FIT](/C:/Projects/CryptoMaster_srv/scripts/research/pdj_evaluate.py:633) · [TEST](/C:/Projects/CryptoMaster_srv/scripts/research/pdj_evaluate.py:918)
+
+**Nastavit `PAPER_DATA_COLLECTION_ONLY=1`, ponechat `PAPER_LEARNING_CONTROL_FRACTION=1`.** První volba blokuje všechny nové PAPER vstupy ve společné funkci otevření. Druhá určuje přiřazení do CONTROL. Hodinový i denní rozpočet `PAPER_PROBE_*` má minimum 1 a platí společně pro tři zdroje. Po aktivaci ověřit účinnou konfiguraci, pokračující `tick complete`, při pokusu `[OBSERVE_BLOCK]` a za 24 hodin přes otevřené pozice i uzavírací žurnál přesně nulu nových `trade_id` podle **času vstupu**. Případný E2 s obnovenými vstupy potřebuje novou základnu v dané konfiguraci. [Blokace vstupu](/C:/Projects/CryptoMaster_srv/src/services/paper_trade_executor.py:1753) · [Rozpočty](/C:/Projects/CryptoMaster_srv/src/services/paper_learning_budget.py:20) · [CONTROL](/C:/Projects/CryptoMaster_srv/src/services/paper_source_learning.py:91)
+
+## KROK2_PROTOKOL
+
+### Preregistrace offline testu momenta Binance USDⓈ-M, 11. 12. 2026
+
+**Hypotéza.** Minulý směrový výnos předpovídá další pohyb dostatečný k překonání 18 bps na obchod. Jednotkou je dokončená long nebo short pozice se stejným vstupním nominálem.
+
+**Vesmír a data.** Každý měsíc v 00:00 UTC prvního dne vybrat 30 tehdy obchodovatelných USDT perpetualů s nejvyšším součtem USDT obratu za předchozích 30 úplných dnů. Vyžadovat 30 dnů historie, shody řadit podle symbolu. Kandidáty rekonstruovat z celého historického archivu včetně později vyřazených kontraktů. Status doložit dobovým `exchangeInfo` nebo oznámeními o zalistování, pozastavení a ukončení. Dnešní `/fapi/v1/exchangeInfo` slouží ke kontrole metadat. Při delistingu během držení použít oficiální vypořádání. Nedoložené členství ovlivňující výběr, chybějící vypořádání či nevyřešená mezera v potřebných datech znamená `INSUFFICIENT`.
+
+Použít Binance Vision `futures/um`, denní klines pro pořadí, hodinové pro výpočet, agregované na 4h a 1d od půlnoci UTC. Doplnění přes `/fapi/v1/klines`, funding přes `/fapi/v1/fundingRate`. Ověřit kontrolní součty, duplicity, návaznost a úplnost fundingových událostí. Odhad za tři roky při 30 symbolech je 0,79 milionu hodinových řádků, řádově 100 MB CSV plus denní data celého vesmíru, funding a historie před zařazením. [Archiv Binance](https://github.com/binance/binance-public-data/blob/master/README.md) · [Veřejné API Binance](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data)
+
+**Varianty a účetnictví.** Přesně 12 variant: interval 1h/4h/1d × lookback 4/12 dokončených svíček × časové/průřezové momentum. Skóre `C[t]/C[t−L]−1`. Časová varianta kupuje kladné a prodává záporné skóre, nulu vynechá. Průřezová kupuje nejvyšší a prodává nejnižší pětinu, počet na stranu zaokrouhlí dolů, shody řadí abecedně. Při každém uzavření svíčky rozhodnout, vstoupit za následující open, vystoupit o jednu svíčku později za open. Každé obnovení pozice účtovat jako celý obchod. Hrubé bps jsou `10000 × směr × (výstup/vstup−1)`. Odečíst samostatně 9 a 15 bps round-trip a `10000 × směr × Σ(sazba × markPrice/vstup)` za skutečná vypořádání v intervalu `(vstup, výstup]`.
+
+**Výběr a test.** Čtyři vnější půlroční testy od ledna 2022 do prosince 2023. Každému předchází 12 měsíců tréninku. Uvnitř začít šesti měsíci historie a chronologicky validovat dvě následující čtvrtletí. Vybrat nejvyšší sdružený validační průměr při 15 bps, při shodě první variantu ve výše uvedeném pořadí. Na každé hranici odstranit překrývající se pozice a vynechat vstupy 24 hodin na obou stranách. Starší svíčky smějí sloužit k výpočtu signálu. Hodnotit jedinou posloupnost předem vybraných politik.
+
+**Verdikt.** Vykázat hrubý a oba čisté průměry, PF, počet obchodů, výsledky po půlrocích, symbolech a podle znaménka předchozího 30denního výnosu BTC. Bootstrapovat společně všechny symboly po sedmidenních blocích uvnitř půlroků, 20 000 replikací, seed 20261211. Uvést počet bloků a efektivní velikost vzorku jako rozptyl obchodů dělený bootstrapovým rozptylem průměru. Pro 12 jednotlivých variant použít Bonferroniho korekci `α=0,05/12`. Dodatečný výběr podle testu je zakázán.
+
+`GO_FILL_MODEL` vyžaduje u vybrané posloupnosti dolní 95% mez hrubého průměru >18 bps, při obou nákladech čistý průměr ≥+3 bps, dolní 95% mez >0, PF ≥1,20, ≥200 obchodů, kladný čistý průměr v obou režimech a alespoň třech půlrocích. Žádný symbol nesmí dodat >50 % celkového čistého zisku. Jinak `STOP`. PAPER pilot vyžaduje samostatné potvrzení charteru na ≥200 proveditelných OOS plněních po vstupních branách v základním i konzervativním modelu. Po zobrazení výsledků jsou vesmír, okna, signály, držení, náklady, výběr, statistika i prahy uzamčené. [Charter](/C:/Projects/CryptoMaster_srv/RESEARCH_PIVOT_CHARTER.md:28)
+
+## CLAUDE_UDELA
+
+1. Připravit provozní změnu kroku 1 k nasazení a doložit 24hodinové ověření.
+2. Uložit celý `KROK2_PROTOKOL` do `_workspace/2026-12-11_momentum_prereg.md` a uzamknout jej samostatným commitem před stažením dat.
+3. Doložit historický vesmír a integritu dat, provést jediný registrovaný test a vydat `INSUFFICIENT`, `STOP` nebo `GO_FILL_MODEL`.
