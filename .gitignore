@@ -23,3 +23,20 @@ logs_extracted_tmp/
 local_learning_storage/cache.sqlite
 local_learning_storage/quota_attribution_snapshot.json
 runtime/firebase_cache.sqlite
+
+# Dirty-tree cleanup 2026-12-11 (Codex decision _workspace/2026-12-11_codex_decision_dirty_tree.md)
+.env*
+!.env.example
+/.claude/settings.local.json*
+/runtime/
+/src/runtime/
+/local_learning_storage/
+*.sqlite-wal
+*.sqlite-shm
+/_workspace/**/*.sqlite*
+/_workspace/*.tar.gz
+/_workspace/decision-rollback-*/
+/audit_pytest/
+/audit_tmp/
+/audit_k10_cache_20260901/
+.pytest_cache/
