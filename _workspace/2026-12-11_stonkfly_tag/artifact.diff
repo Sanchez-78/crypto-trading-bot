@@ -1,0 +1,92 @@
+--- _workspace/2026-12-11_stonkfly_tag/server_copy/paper_neural_context.py	2026-12-11 08:58:12.091967400 +0100
++++ src/services/paper_neural_context.py	2026-12-11 08:59:55.637312400 +0100
+@@ -162,7 +162,7 @@
+     return signal, features
+ 
+ 
+-def on_prediction(signal) -> None:
++def _accept_prediction(signal) -> None:
+     """Only a bounded copy/event notification, after the recorder's commit.
+ 
+     Do not propagate a callback failure into the already committed evidence.
+@@ -225,6 +225,23 @@
+         _log.warning("[STONKFLY_CONTEXT] rejected type=%s", type(exc).__name__)
+ 
+ 
++def on_prediction(signal) -> None:
++    global _research_receipt
++    _accept_prediction(signal)
++    try:
++        if getattr(signal, "strategy_id", None) != PLASTIC:
++            return
++        signal_id = getattr(signal, "signal_id", None)
++        with _lock:
++            if (signal_id is not None and _latest is not None
++                    and _latest["neural_pair_id"] == signal_id
++                    and (_research_receipt is None or _research_receipt[0] is not _latest)):
++                # Use the first full millisecond strictly after local acceptance.
++                _research_receipt = (_latest, int(time.time() * 1000) + 1)
++    except Exception as exc:  # research tag must never break the committed-prediction callback
++        _log.warning("[STONKFLY_RESEARCH_TAG] receipt failed type=%s", type(exc).__name__)
++
++
+ def wait(timeout: float) -> bool:
+     signalled = _wake.wait(timeout)
+     if signalled:
+@@ -283,3 +300,25 @@
+ def metrics() -> dict:
+     with _lock:
+         return {"enabled": enabled(), **_metrics}
++
++
++_research_receipt = None
++
++
++def research_tag(signal) -> str | None:
++    if (signal.symbol != "BTCUSDT" or not enabled()
++            or os.environ.get("PAPER_STONKFLY_RESEARCH_TAG") != "1"):
++        return None
++    with _lock:
++        if _research_receipt is None or _research_receipt[0] is not _latest:
++            return None
++        meta, available = _research_receipt
++    decision = signal.generated_processing_time_ms
++    observed = meta["neural_observation_ms"]
++    if (type(decision) is not int
++            or not meta["neural_decision_ms"] <= available <= decision <= int(time.time() * 1000)
++            or not 0 <= decision - observed <= 1_800_000
++            or not health_valid()):
++        return None
++    return (f"stonkfly_research_v1:{meta['neural_decision_id']}:{meta['neural_pair_id']}:"
++            f"{observed}:{available}:{decision}")
+--- _workspace/2026-12-11_stonkfly_tag/server_copy/p0_8_plus_live_pipeline.py	2026-12-11 08:58:12.108135300 +0100
++++ src/services/p0_8_plus_live_pipeline.py	2026-12-11 08:57:25.509017800 +0100
+@@ -110,7 +110,7 @@
+     return s
+ 
+ 
+-def _map_to_legacy_signal(candidate: CandidateEvaluation, booked_price: float) -> Tuple[dict, dict]:
++def _map_entry_fields(candidate: CandidateEvaluation, booked_price: float) -> Tuple[dict, dict]:
+     """Map a CandidateEvaluation (StrategySignal + SignalEvaluation) into
+     the (signal, extra) dict pair open_paper_position() expects. Explicit
+     field-by-field mapping, not a **kwargs passthrough, so any future
+@@ -223,6 +223,19 @@
+     return signal_dict, extra
+ 
+ 
++def _map_to_legacy_signal(candidate: CandidateEvaluation, booked_price: float) -> Tuple[dict, dict]:
++    signal, extra = _map_entry_fields(candidate, booked_price)
++    if candidate.symbol == "BTCUSDT":
++        try:
++            from src.services.paper_neural_context import research_tag
++            tag = research_tag(candidate.signal)
++            if tag:
++                extra.setdefault("tags", []).append(tag)
++        except Exception as exc:
++            log.warning("[STONKFLY_RESEARCH_TAG] failed type=%s", type(exc).__name__)
++    return signal, extra
++
++
+ def _revalidate_paper_probe(candidate, quote, *, now_ms: int):
+     """Final budget/cost check in the sole entry owner, immediately before open."""
+     from dataclasses import replace
