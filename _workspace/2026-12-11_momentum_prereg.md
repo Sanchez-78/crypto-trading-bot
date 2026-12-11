@@ -17,3 +17,14 @@ Použít Binance Vision `futures/um`, denní klines pro pořadí, hodinové pro 
 **Verdikt.** Vykázat hrubý a oba čisté průměry, PF, počet obchodů, výsledky po půlrocích, symbolech a podle znaménka předchozího 30denního výnosu BTC. Bootstrapovat společně všechny symboly po sedmidenních blocích uvnitř půlroků, 20 000 replikací, seed 20261211. Uvést počet bloků a efektivní velikost vzorku jako rozptyl obchodů dělený bootstrapovým rozptylem průměru. Pro 12 jednotlivých variant použít Bonferroniho korekci `α=0,05/12`. Dodatečný výběr podle testu je zakázán.
 
 `GO_FILL_MODEL` vyžaduje u vybrané posloupnosti dolní 95% mez hrubého průměru >18 bps, při obou nákladech čistý průměr ≥+3 bps, dolní 95% mez >0, PF ≥1,20, ≥200 obchodů, kladný čistý průměr v obou režimech a alespoň třech půlrocích. Žádný symbol nesmí dodat >50 % celkového čistého zisku. Jinak `STOP`. PAPER pilot vyžaduje samostatné potvrzení charteru na ≥200 proveditelných OOS plněních po vstupních branách v základním i konzervativním modelu. Po zobrazení výsledků jsou vesmír, okna, signály, držení, náklady, výběr, statistika i prahy uzamčené. [Charter](/C:/Projects/CryptoMaster_srv/RESEARCH_PIVOT_CHARTER.md:28)
+
+
+## Dodatek 1 (2026-12-11, před stažením dat; Codex `_workspace/2026-12-11_codex_decision_momentum_universe.md`)
+
+K 00:00 UTC prvního dne měsíce vezmeme sjednocení úplných denních a měsíčních indexů `futures/um/klines` Binance Vision včetně později vyřazených symbolů. Kandidátem je symbol končící `USDT`, bez `_`, s ověřenou denní svíčkou a kladným USDT obratem v každém z 30 předchozích dokončených UTC dnů. Kontrakt s doloženým vypořádáním nejpozději v okamžiku výběru vyřadíme. Vybereme prvních 30 podle součtu obratů sestupně, při shodě podle symbolu vzestupně. Méně než 30 kandidátů znamená `INSUFFICIENT`.
+
+Členství měří aktivitu pozorovanou v archivu. Přesný burzovní status o půlnoci zůstává neověřený. Svíčka začínající v den výběru se k členství nepoužije, protože první obchod může přijít až po půlnoci. Chybějící vstup vybraného symbolu po povoleném doplnění přes REST znamená `INSUFFICIENT`. Náhradní symbol se nedosazuje.
+
+Při delistingu během držení použijeme doloženou oficiální cenu a čas vypořádání. Samotná mezera může znamenat také výpadek dat. Chybějící vypořádání nebo nevyřešená mezera v potřebných hodinách znamená `INSUFFICIENT`.
+
+Pro funding má přednost `markPrice` události, potom mark open z Vision a REST. Pokud mark chybí, použijeme trade close bezprostředně předchozí dokončené UTC hodiny. Zdroj a čas náhrady zapíšeme do `deviations`. Chybějící cena znamená `INSUFFICIENT`. Ostatní ustanovení preregistrace platí.
