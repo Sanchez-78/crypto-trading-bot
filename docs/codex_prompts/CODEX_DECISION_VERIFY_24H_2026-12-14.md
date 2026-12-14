@@ -1,0 +1,11 @@
+# Codex (a Gemini jako druhý názor): rozhodni po ověření nasazení z 11. 12. (2026-12-14)
+
+Česky, max. ~900 slov. Nic neměň (Codex: read-only příkazy/čtení kódu smíš). Nejdřív `docs/agents/SHARED_STATE.md`. Data: `_workspace/2026-12-11_stonkfly_tag/verify_24h.md`. Pravidla: PAPER, neomezovat objem, Stonkfly nevypínat, `src/services/stonkfly/` needitovat, každá změna env samostatně s ověřením.
+
+1. `STONKFLY_OBNOVA`: Stonkfly je od 2026-12-11 17:47:56 UTC vypnutý pojistkou (`worker_error:TimeoutError`, `circuit=open`). Jak ho obnovit? (a) Restart `cryptomaster` (dopad na otevřené PAPER pozice a sběr dat), nebo jiný způsob. (b) Co nejdřív zjistit o příčině timeoutu (které read-only kroky; souvisí to s velikostí `shadow_excursion.sqlite` 12,5 GB?). (c) Má se pojistka po timeoutu sama znovu zkusit zapnout? Návrh mimo hashovaný adresář. Codex: najdi v kódu, kde se nastavuje `STONKFLY_DISABLED` a `circuit=open`, a cituj řádky.
+2. `OBJEM`: cooldown 180 s objem nezvýšil (304/den). Limity nebrzdí, objem určuje přísun kandidátů. Jaký další krok k vyššímu objemu PAPER obchodů s čistým učebním signálem? Zvažte cooldown 180→60, hodinový/denní limit 45/600, `PAPER_MAX_OPEN_POSITIONS`, nebo jinou páku, např. práh `PAPER_PROBE_MIN_NET_BPS`. U nižšího prahu odliš, co mění složení vzorku. Jeden krok, přesná hodnota env a kritérium ověření.
+3. `FIRESTORE_TYPEERROR`: `TRADES_PAPER_WRITE_FAILED` ~180×/den, `TrendFeatures` (dataclass s `np.float64`) nelze převést na hodnotu Firestore. Codex: najdi místo zápisu a navrhni minimální opravu (převod dataclass/numpy na prosté typy). Celou funkci napiš jako ```python``` blok s prvním řádkem `### FUNC: <soubor>::<funkce>`. Uveď test a riziko pro kvótu Firebase: zápisy se tím o ~180/den zvýší, limit je 20k/den.
+4. `STONKFLY_TEST`: potvrď prahy pro spárovaný test spojitých výstupů (≥500 tagovaných BTC obchodů, ≥100 párů, ≥20 dnů). Při ~2–3 tagovaných BTC obchodech za hodinu to je ~8–10 dnů provozu Stonkfly. Má se preregistrace uzamknout už teď? Pokud ano, napiš text.
+5. `LOGY`: syslog ~3 GB/den nekomprimovaně, na disku je volných 14 GB. Je potřeba zasáhnout teď? Pokud ano, co nejmenšího (bez změny obchodní logiky)?
+
+Na konci `ZÁPIS_DO_SDÍLENÉ_PAMĚTI` (max 3 řádky).
