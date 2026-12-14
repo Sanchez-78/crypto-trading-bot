@@ -22,14 +22,23 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
 
 ## Aktuální stav (aktualizovat při každé změně)
 - **Ekonomika:** epocha od 2026-11-23: n=5 359, WR 30 %, −7,4 bps/obchod, gross +1,5 vs náklad ~9 bps; žádný kladný den. Výstupy nejsou příčina (`NO_EXIT_FIX`, 84 variant). Učení: všechny obchody CONTROL (`PAPER_LEARNING_CONTROL_FRACTION=1`), odhad výsledky neřadí (ρ −0,01).
-- **Nasazeno 2026-12-11:** `PAPER_PROBE_SYMBOL_COOLDOWN_S=180` (07:50 UTC); výzkumný tag Stonkfly `PAPER_STONKFLY_RESEARCH_TAG=1` (08:05 UTC, BTC, okno 1 800 s) – čeká 24h ověření 2026-12-12 ~08:13 UTC.
+- **Nasazeno 2026-12-14:**
+  - 10:23:59 UTC řízený restart: Stonkfly byl od 12-11 17:47:56 vypnutý pojistkou (`TimeoutError` během `research-eval` v 17:47). Teď běží znovu.
+  - `research-eval` dostal `CPUWeight=20` (drop-in). Ověřit při běhu 17:47 UTC.
+  - 11:20:21 UTC oprava Firestore TypeError (`trade_executor._firestore_value`, post 8551ffac…, PID 3787769); `TRADES_PAPER_WRITE_FAILED` 0. `_workspace/2026-12-14_firestore_fix/`.
+- **Ověření z 2026-12-14** (`_workspace/2026-12-11_stonkfly_tag/verify_24h.md`):
+  - Tag Stonkfly za provozu pokryl 21/24 BTC obchodů (87,5 %).
+  - Cooldown 180 s objem nezvýšil: 304/den. Limity nebrzdí, objem určuje přísun kandidátů.
+  - Po nasazení −10,5 bps/obchod, WR 28 %.
+- **Další krok objemu (Codex+Gemini):** `PAPER_PROBE_SYMBOL_COOLDOWN_S=60`. Nasadit po 24 h stabilního běhu na 180 s, tedy ~2026-12-15 11:30 UTC. Úspěch = ≥ +10 % otevření P0.8+ na 100 ticků, p99 ticku nejvýš +10 %, `interrupted` 0. Jinak vrátit 180.
+- **Spárovaný test Stonkfly** je preregistrovaný: `_workspace/2026-12-14_stonkfly_paired_test_prereg.md` (≥500 obchodů, ≥100 párů, ≥20 UTC dnů).
 - **Nasazeno 2026-12-10:** Firebase/učení opravy A–C (`LEARNING_STALL` 0×); D/E (export P0.8+ do Firebase) odloženo do přestavby žurnálu.
 - **Žurnál rozhodnutí (filtr B):** E2 běh 6 FAIL; projekce 6,45 GB/60 d > 3 GiB → běh 7 neschválen; nejdřív kompaktní replay + offline měření růstu, jinak redesign `path_parts`. Nové předobrazy: `p0_8_plus_live_pipeline.py` 7839958e…, `paper_neural_context.py` 6bce4313….
 - **Momentum test (offline):** preregistrace uzamčena (`_workspace/2026-12-11_momentum_prereg.md` + dodatek 1); stahování dat běží (`C:/Projects/_data/binance_um/`). Dodatek 2 uzamčen (potvrzení 2024-01→2026-11 stejným vnořeným výběrem, nutný průchod oběma obdobími; hold-until-flip ne). První stahování `INSUFFICIENT` (10/36 měsíců: chybí funding ICP/TLM, vynechaný funding SOL 2022-11, mezera BNX 1h 2023-01) → **test NESPOUŠTĚT, dokud Codex nerozhodne ošetření mezer**; rozšířené stahování do 2026-11 běží.
 - **Úklid git stromu (hotovo 2026-12-11):** 5 commitů podle Codexu (17e0f23…24d839b); runtime DB a `.claude/settings.local.json` odsledovány + `.gitignore`; 92 vyřazených souborů (`src/clean_core`, `src/v5_bot`, testy) + 2 spouštěče smazány; 7 souborů = přesné bajty serveru (`-text`); smazán `audit_pytest/` a 16 fixture adresářů `decision-rollback-*`. Unikátní `_workspace/*-before*` snímky zůstávají lokálně (nejsou v historii). Otevřené: 7 testů selhává už před úklidem (`test_p11ap_o1a_completion` ×6, `test_paper_mode::test_strict_take_disabled_for_training`); plný běh testů stále zapisuje lokální `src/runtime/v5_trade_outbox.sqlite` (chybí izolace v jiném testu).
 
 ## Otevřené úkoly (pořadí)
-0. Codex: ošetření datových mezer momenta (před výsledky), po doběhnutí rozšířeného stahování. Pak momentum test (dodatek 2) a funding test (`scripts/research/funding_extreme_btc.py --manifest-sha <sha>`, preregistrace `_workspace/2026-12-11_funding_extreme_prereg.md`).
+0. Momentum: rozšířené stahování do 2026-11 zastavil Claude Code kvůli nedostatku paměti (2026-12-11). Znovu spustit jen na pokyn uživatele. Pak Codex rozhodne o mezerách v datech (před výsledky). Pak momentum test (dodatek 2) a funding test (`scripts/research/funding_extreme_btc.py --manifest-sha <sha>`, preregistrace `_workspace/2026-12-11_funding_extreme_prereg.md`).
 1. Izolace testů (zápis do lokálního outboxu) + 7 dříve selhávajících testů – posoudí Codex.
 2. 24h ověření cooldownu a tagu Stonkfly → další stupeň objemu + preregistrace spárovaného testu bez/frozen/plastic.
 3. Momentum test → verdikt `INSUFFICIENT`/`STOP`/`GO_FILL_MODEL`.
@@ -51,3 +60,6 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
 - 2026-12-11 · Codex · Dodatek 2 momenta uzamčen; odhad učení `STOP` (OOS IC +0,037 < +0,08, 17 dnů) → `CONTROL=1` zůstává; Stonkfly spojité výstupy párovaně po ≥500 tagovaných BTC obchodech, ≥100 párech, ≥20 dnech · `_workspace/2026-12-11_codex_decision_gemini_review.md`
 - 2026-12-11 · Claude · Google Search grounding nedostupný ani s novým klíčem (429 všechny modely); webové ověřování dělá `codex --search` · —
 - 2026-12-11 · Codex (`--search`) · Ověření výzkumu Gemini: 5 potvrzeno, 3 nepotvrzeno, 1 vyvráceno (funding není pevně 00/08/16 UTC); momentum v kryptu po nákladech 2020–2026 nevýznamné (Arefev 2026). Schválen 1 offline test: kontrariánský BTC funding Z≥2,5 + 4h obrat, držení 24 h, 2022–23 a 2024–25, GO jen při ≥+15 bps čistě v obou. Zamítnuto: hold-until-flip, OFI-L5/depth20 plnění (recorder ukládá jen sekundové agregáty), PAPER integrace po jediném backtestu · `_workspace/2026-12-11_codex_verify_algo_research.md`
+- 2026-12-14 · Codex+Gemini · Řízený restart kvůli obnově Stonkfly (proveden). Další krok objemu: cooldown 60 s, porovnat 24 h vs 24 h. Preregistrace spárovaného testu Stonkfly uzamčena. Do logování nezasahovat (rotace funguje) · `_workspace/2026-12-14_codex_decision_verify_24h.md`, `_workspace/2026-12-14_gemini_decision_verify_24h.md`
+- 2026-12-14 · Codex · `CPUWeight=20` pro research-eval (nainstalováno). Příčina timeoutu zůstává neověřená · `_workspace/2026-12-14_codex_decision_stonkfly_timeout.md`
+- 2026-12-14 · Codex · Oprava Firestore `APPROVE_TO_DEPLOY`. Nasazena 11:20 UTC, 0 chyb · `_workspace/2026-12-14_firestore_fix/`
