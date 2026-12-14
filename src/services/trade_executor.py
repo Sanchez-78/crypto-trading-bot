@@ -1619,6 +1619,29 @@ def _closed_trade_is_d_neg_shadow(closed_trade: dict) -> bool:
     )
 
 
+def _firestore_value(value):
+    """Convert dataclasses/numpy scalars to plain types at the Firestore write boundary only."""
+    from dataclasses import fields, is_dataclass
+    import numpy as np
+
+    if is_dataclass(value) and not isinstance(value, type):
+        return {
+            field.name: _firestore_value(getattr(value, field.name))
+            for field in fields(value)
+        }
+    if isinstance(value, dict):
+        return {key: _firestore_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_firestore_value(item) for item in value]
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    return value
+
+
 def _save_paper_trade_closed(closed_trade: dict) -> None:
     """V10.13u+20: Save closed paper trade to Firebase for learning.
 
@@ -1690,7 +1713,7 @@ def _save_paper_trade_closed(closed_trade: dict) -> None:
             from src.services.firebase_client import db, col
             if db:
                 # Write to trades_paper collection (separate from live trades)
-                db.collection(col("trades_paper")).add(paper_record)
+                db.collection(col("trades_paper")).add(_firestore_value(paper_record))
 
                 # P1.1AP-I2: Skip legacy LEARNING_UPDATE log for D_NEG shadow trades
                 # P1.1AP-J: Rename non-shadow log to [PAPER_TRADE_SAVED] to avoid confusion with canonical learning
