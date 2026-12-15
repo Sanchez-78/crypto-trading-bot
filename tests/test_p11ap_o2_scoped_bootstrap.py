@@ -25,18 +25,11 @@ from src.services import paper_adaptive_learning
 
 
 @pytest.fixture
-def clean_learner_state():
-    """Fresh learner with empty state for isolation."""
-    state_file = "/tmp/test_scoped_bootstrap_learner_state.json"
-    if os.path.exists(state_file):
-        os.remove(state_file)
-
-    learner = paper_adaptive_learning.PaperAdaptiveLearning(state_file=state_file)
-    yield learner
-
-    # Cleanup
-    if os.path.exists(state_file):
-        os.remove(state_file)
+def clean_learner_state(tmp_path):
+    """Fresh learner with empty, disposable state."""
+    return paper_adaptive_learning.PaperAdaptiveLearning(
+        state_file=str(tmp_path / "scoped_bootstrap.json")
+    )
 
 
 @pytest.fixture

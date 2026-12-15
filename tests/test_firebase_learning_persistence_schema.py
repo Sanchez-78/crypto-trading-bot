@@ -113,7 +113,6 @@ class TestFirebaseLearningPersistenceSchemaRoundTrip(unittest.TestCase):
 
             local_state_file = os.path.join(self.temp_dir, "local_adaptive_state.json")
             learner = pal.PaperAdaptiveLearning(state_file=local_state_file)
-            learner.qualification_started_at = 0.0  # accept any entry_ts as post-epoch
             for i in range(20):
                 learner.record_close({
                     "trade_id": f"t{i}",
@@ -122,13 +121,17 @@ class TestFirebaseLearningPersistenceSchemaRoundTrip(unittest.TestCase):
                     "side": "BUY",
                     "outcome": "WIN",
                     "net_pnl_pct": 0.2,
-                    "entry_ts": 1.0,
+                    "entry_ts": learner.qualification_started_at,
+                    "readiness_eligible": True,
+                    "real_readiness_eligible": True,
                     "training_bucket": "A_STRICT_TAKE",
                 })
             assert learner.qualification_n == 20
 
             # Simulate a restart: fresh instance, same (now-populated) persistence backend.
-            restarted = pal.PaperAdaptiveLearning(state_file=local_state_file)
+            restarted = pal.PaperAdaptiveLearning(
+                state_file=os.path.join(self.temp_dir, "unused_fallback.json")
+            )
             assert restarted.qualification_n == 20, (
                 "qualification_n must survive a simulated process restart via the "
                 "Firebase-first load path, not silently reset to 0"

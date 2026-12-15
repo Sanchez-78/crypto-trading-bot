@@ -39,7 +39,10 @@ _RUNTIME_DIRS = [project_root / "runtime", project_root / "src" / "runtime"]
 
 
 def _sha256(path: Path):
-    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+    # Content hash plus mtime: a same-bytes rewrite is still a write (Codex r2 2026-12-15).
+    if not path.exists():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns
 
 
 def _protected_snapshot() -> dict:
@@ -48,6 +51,12 @@ def _protected_snapshot() -> dict:
     # the two snapshots is missed); a concurrent process changing these files, or a SQLite
     # -wal/-shm/-journal left behind by one, also fails the run and is reported as "during tests".
     snap = {str(p.relative_to(project_root)): _sha256(p) for p in _PROTECTED_FILES}
+    data_dir = project_root / "data"
+    if data_dir.is_dir():  # every direct file in data/, incl. *.closes.sqlite and SQLite sidecars
+        for p in data_dir.glob("*"):
+            rel = str(p.relative_to(project_root))
+            if p.is_file() and rel not in snap:
+                snap[rel] = _sha256(p)
     for d in _RUNTIME_DIRS:
         if d.is_dir():
             for p in d.rglob("*"):
@@ -77,6 +86,50 @@ def _isolate_local_cache_module() -> None:
 
 
 _isolate_local_cache_module()
+
+
+def _redirect_paper_paths(patch, root):
+    """Point outbox/quota DBs, open-position state and learning state at a disposable dir."""
+    from src.services import firebase_learning_persistence as persistence
+    from src.services import paper_adaptive_learning as learning
+    from src.services import paper_trade_executor as executor
+    from src.services.v5_legacy_bridge import config
+
+    runtime = root / "runtime"
+    runtime.mkdir(exist_ok=True)
+    patch.setattr(config, "RUNTIME_DIR", str(runtime))
+    patch.setattr(config, "V5_OUTBOX_DB_PATH", str(runtime / "v5_trade_outbox.sqlite"))
+    patch.setattr(config, "V5_QUOTA_DB_PATH", str(runtime / "v5_quota_usage.sqlite"))
+    patch.setattr(executor, "_STATE_FILE", str(root / "paper_open_positions.json"))
+    patch.setattr(learning, "_STATE_FILE", str(root / "paper_adaptive_learning_state.json"))
+    patch.setattr(persistence._persistence, "state_file", str(root / "learning_state_phase1.json"))
+
+
+# Collection-time isolation (module-level code in test files), then per-test isolation below.
+_collection_dir = tempfile.TemporaryDirectory(prefix="cm_pytest_collection_")
+_collection_patch = pytest.MonkeyPatch()
+_redirect_paper_paths(_collection_patch, Path(_collection_dir.name))
+
+
+@pytest.fixture(autouse=True)
+def isolated_paper_state(monkeypatch, tmp_path_factory):
+    from src.services import paper_adaptive_learning as learning
+    from src.services import paper_trade_executor as executor
+    from src.services import v5_legacy_bridge as bridge
+
+    # Own dir, not the test's tmp_path: some tests assert their tmp_path contents.
+    _redirect_paper_paths(monkeypatch, tmp_path_factory.mktemp("cm_isolation"))
+    monkeypatch.setattr(learning, "_learner", None)
+    monkeypatch.setattr(learning, "_global_learning_instance", None)
+    monkeypatch.setattr(executor, "_V5_BRIDGE", None)
+    monkeypatch.setattr(bridge, "_v5_bridge", None)
+    try:
+        yield
+    finally:
+        for instance in (executor._V5_BRIDGE, bridge._v5_bridge):
+            worker = getattr(instance, "flush_worker", None)
+            if worker is not None:
+                worker.stop()
 
 
 def pytest_sessionfinish(session, exitstatus):

@@ -614,12 +614,12 @@ def test_economic_bad_tightens_ev_threshold():
     with patch("src.services.learning_monitor.lm_economic_health") as mock_health:
         # Normal economic status
         mock_health.return_value = {"status": "GOOD", "pf": 1.5}
-        normal_threshold = current_ev_threshold()
+        normal_threshold = current_ev_threshold(no_trades_sec=0.0, no_signals=0)
         assert normal_threshold == 0.025, "Should return normal 0.025"
 
         # BAD economic status
         mock_health.return_value = {"status": "BAD", "pf": 0.75}
-        bad_threshold = current_ev_threshold()
+        bad_threshold = current_ev_threshold(no_trades_sec=0.0, no_signals=0)
         assert bad_threshold == 0.04, "Should tighten to 0.04 when BAD"
 
 
@@ -630,12 +630,12 @@ def test_economic_bad_tightens_score_threshold():
     with patch("src.services.learning_monitor.lm_economic_health") as mock_health:
         # Normal economic status
         mock_health.return_value = {"status": "GOOD", "pf": 1.5}
-        normal_threshold = current_score_threshold()
+        normal_threshold = current_score_threshold(no_trades_sec=0.0, no_signals=0)
         assert normal_threshold == 0.18, "Should return normal 0.18"
 
         # BAD economic status
         mock_health.return_value = {"status": "BAD", "pf": 0.75}
-        bad_threshold = current_score_threshold()
+        bad_threshold = current_score_threshold(no_trades_sec=0.0, no_signals=0)
         assert bad_threshold == 0.20, "Should tighten to 0.20 when BAD"
 
 

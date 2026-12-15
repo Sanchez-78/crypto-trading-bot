@@ -283,7 +283,7 @@ def test_blacklist_validator_rejects_injection_on_every_action():
     rejected too — not just under apply."""
     import subprocess, sys, tempfile, os
     src = _blacklist_validator_src()
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".py", delete=False) as f:
         f.write(src); path = f.name
     try:
         run = lambda *a: subprocess.run([sys.executable, path, *a], capture_output=True, text=True).returncode
@@ -294,6 +294,8 @@ def test_blacklist_validator_rejects_injection_on_every_action():
         assert run("apply", "BTC USDT") != 0           # space breaks allowlist
         # legitimate inputs still pass
         assert run("revert", "") == 0
+        assert run("revert", " ") != 0
+        assert run("status", "\t") != 0
         assert run("status", "") == 0
         assert run("apply", "BTCUSDT,ETHUSDT") == 0
         assert run("apply", "") != 0                    # apply requires a list

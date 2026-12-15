@@ -281,6 +281,9 @@ class TestO1PolicyIntegration:
             "regime": "TREND",
             "side": "BUY",
             "learning_source": "paper_adaptive_recovery",
+            "entry_ts": learner.qualification_started_at,
+            "readiness_eligible": True,
+            "real_readiness_eligible": True,
             "mfe_pct": 1.0,
             "mae_pct": -0.1,
         }
@@ -443,11 +446,15 @@ class TestQualificationProvenanceAndReadiness:
                 "regime": "TREND",
                 "side": "BUY",
                 "learning_source": "paper_adaptive_recovery",
+                "entry_ts": learner.qualification_started_at,
+                "readiness_eligible": True,
+                "real_readiness_eligible": True,
                 "mfe_pct": 1.0,
                 "mae_pct": -0.1,
             }
 
             learner.record_close(trade)
+            learner.record_close(trade)  # duplicate close must not count twice
 
             assert learner.qualification_n == initial_qual_n + 1
             assert len(learner.qualification_window) == initial_qual_n + 1
@@ -527,6 +534,9 @@ class TestQualificationProvenanceAndReadiness:
                     "regime": "TREND",
                     "side": "BUY",
                     "learning_source": "paper_adaptive_recovery",
+                    "entry_ts": learner.qualification_started_at,
+                    "readiness_eligible": True,
+                    "real_readiness_eligible": True,
                     "mfe_pct": 1.0,
                     "mae_pct": -0.1,
                 }
@@ -567,6 +577,9 @@ class TestQualificationProvenanceAndReadiness:
                     "regime": "TREND",
                     "side": "BUY",
                     "learning_source": "paper_adaptive_recovery",
+                    "entry_ts": learner.qualification_started_at,
+                    "readiness_eligible": True,
+                    "real_readiness_eligible": True,
                     "mfe_pct": 2.0,
                     "mae_pct": -0.1,
                 }
@@ -583,6 +596,9 @@ class TestQualificationProvenanceAndReadiness:
                     "regime": "TREND",
                     "side": "BUY",
                     "learning_source": "paper_adaptive_recovery",
+                    "entry_ts": learner.qualification_started_at,
+                    "readiness_eligible": True,
+                    "real_readiness_eligible": True,
                     "mfe_pct": 1.5,
                     "mae_pct": -0.1,
                 }
@@ -599,6 +615,9 @@ class TestQualificationProvenanceAndReadiness:
                     "regime": "TREND",
                     "side": "BUY",
                     "learning_source": "paper_adaptive_recovery",
+                    "entry_ts": learner.qualification_started_at,
+                    "readiness_eligible": True,
+                    "real_readiness_eligible": True,
                     "mfe_pct": -0.2,
                     "mae_pct": -2.0,
                 }
@@ -615,6 +634,9 @@ class TestQualificationProvenanceAndReadiness:
                     "regime": "TREND",
                     "side": "BUY",
                     "learning_source": "paper_adaptive_recovery",
+                    "entry_ts": learner.qualification_started_at,
+                    "readiness_eligible": True,
+                    "real_readiness_eligible": True,
                     "mfe_pct": 2.0,
                     "mae_pct": -0.1,
                 }
@@ -630,6 +652,9 @@ class TestQualificationProvenanceAndReadiness:
                     "regime": "TREND",
                     "side": "BUY",
                     "learning_source": "paper_adaptive_recovery",
+                    "entry_ts": learner.qualification_started_at,
+                    "readiness_eligible": True,
+                    "real_readiness_eligible": True,
                     "mfe_pct": -0.2,
                     "mae_pct": -2.0,
                 }
@@ -668,6 +693,9 @@ class TestQualificationProvenanceAndReadiness:
                     "regime": "TREND",
                     "side": "BUY",
                     "learning_source": "paper_adaptive_recovery",
+                    "entry_ts": learner1.qualification_started_at,
+                    "readiness_eligible": True,
+                    "real_readiness_eligible": True,
                     "mfe_pct": 1.0,
                     "mae_pct": -0.1,
                 }
@@ -712,6 +740,9 @@ class TestQualificationProvenanceAndReadiness:
                     "regime": "TREND",
                     "side": "BUY",
                     "learning_source": "paper_adaptive_recovery",
+                    "entry_ts": learner.qualification_started_at,
+                    "readiness_eligible": True,
+                    "real_readiness_eligible": True,
                     "mfe_pct": 2.0,
                     "mae_pct": -0.1,
                 }
@@ -729,6 +760,9 @@ class TestQualificationProvenanceAndReadiness:
                     "regime": "TREND",
                     "side": "BUY",
                     "learning_source": "paper_adaptive_recovery",
+                    "entry_ts": learner.qualification_started_at,
+                    "readiness_eligible": True,
+                    "real_readiness_eligible": True,
                     "mfe_pct": 1.0,
                     "mae_pct": -0.1,
                 }
@@ -744,6 +778,9 @@ class TestQualificationProvenanceAndReadiness:
                     "regime": "TREND",
                     "side": "BUY",
                     "learning_source": "paper_adaptive_recovery",
+                    "entry_ts": learner.qualification_started_at,
+                    "readiness_eligible": True,
+                    "real_readiness_eligible": True,
                     "mfe_pct": -0.2,
                     "mae_pct": -2.0,
                 }
@@ -760,6 +797,9 @@ class TestQualificationProvenanceAndReadiness:
                     "regime": "TREND",
                     "side": "BUY",
                     "learning_source": "paper_adaptive_recovery",
+                    "entry_ts": learner.qualification_started_at,
+                    "readiness_eligible": True,
+                    "real_readiness_eligible": True,
                     "mfe_pct": 2.0,
                     "mae_pct": -0.1,
                 }
@@ -775,6 +815,9 @@ class TestQualificationProvenanceAndReadiness:
                     "regime": "TREND",
                     "side": "BUY",
                     "learning_source": "paper_adaptive_recovery",
+                    "entry_ts": learner.qualification_started_at,
+                    "readiness_eligible": True,
+                    "real_readiness_eligible": True,
                     "mfe_pct": -2.0,
                     "mae_pct": -2.0,
                 }

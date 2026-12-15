@@ -77,7 +77,7 @@ jobs:
           # action=revert/status is otherwise a remote-shell-injection sink.
           # Empty is allowed for revert/status; if non-empty it must be a clean
           # allowlisted comma-list. apply additionally REQUIRES a non-empty list.
-          toks = symbols.split(",") if symbols.strip() else []
+          toks = symbols.split(",") if symbols else []
           if toks and any(t not in ALLOWED for t in toks):
               print(f"::error::symbols must be a comma list (no spaces) from {sorted(ALLOWED)}, got '{symbols}'")
               sys.exit(1)

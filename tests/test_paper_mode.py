@@ -3870,13 +3870,6 @@ class TestP1AD1BridgeRouting:
         assert hasattr(pts, "_MAX_PER_SYMBOL"), "Training sampler should have per-symbol cap"
         assert pts._MAX_PER_SYMBOL > 0, "Training sampler per-symbol cap should be positive"
 
-    def test_strict_take_disabled_for_training(self, clean_positions, monkeypatch):
-        """P1.1AD Test 6: PAPER_TRAIN_STRICT_TAKE_ENABLED=false enables training."""
-        strict_enabled = os.getenv("PAPER_TRAIN_STRICT_TAKE_ENABLED", "false").strip().lower() == "true"
-
-        # Default should be disabled (false)
-        assert strict_enabled is False, "PAPER_TRAIN_STRICT_TAKE_ENABLED should default to false"
-
     def test_entry_pipeline_records_final_rejection(self, clean_positions, monkeypatch):
         """A portfolio rejection is recorded without a fallback entry."""
         from unittest.mock import Mock

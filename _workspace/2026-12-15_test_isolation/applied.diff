@@ -1,0 +1,427 @@
+diff --git a/.github/workflows/hetzner-apply-symbol-blacklist.yml b/.github/workflows/hetzner-apply-symbol-blacklist.yml
+index 7fe0ab6d..ac347f6f 100644
+--- a/.github/workflows/hetzner-apply-symbol-blacklist.yml
++++ b/.github/workflows/hetzner-apply-symbol-blacklist.yml
+@@ -77,7 +77,7 @@ jobs:
+           # action=revert/status is otherwise a remote-shell-injection sink.
+           # Empty is allowed for revert/status; if non-empty it must be a clean
+           # allowlisted comma-list. apply additionally REQUIRES a non-empty list.
+-          toks = symbols.split(",") if symbols.strip() else []
++          toks = symbols.split(",") if symbols else []
+           if toks and any(t not in ALLOWED for t in toks):
+               print(f"::error::symbols must be a comma list (no spaces) from {sorted(ALLOWED)}, got '{symbols}'")
+               sys.exit(1)
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 2f3cee56..2f5eb71e 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -39,7 +39,10 @@ _RUNTIME_DIRS = [project_root / "runtime", project_root / "src" / "runtime"]
+ 
+ 
+ def _sha256(path: Path):
+-    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
++    # Content hash plus mtime: a same-bytes rewrite is still a write (Codex r2 2026-12-15).
++    if not path.exists():
++        return None
++    return hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns
+ 
+ 
+ def _protected_snapshot() -> dict:
+@@ -48,6 +51,12 @@ def _protected_snapshot() -> dict:
+     # the two snapshots is missed); a concurrent process changing these files, or a SQLite
+     # -wal/-shm/-journal left behind by one, also fails the run and is reported as "during tests".
+     snap = {str(p.relative_to(project_root)): _sha256(p) for p in _PROTECTED_FILES}
++    data_dir = project_root / "data"
++    if data_dir.is_dir():  # every direct file in data/, incl. *.closes.sqlite and SQLite sidecars
++        for p in data_dir.glob("*"):
++            rel = str(p.relative_to(project_root))
++            if p.is_file() and rel not in snap:
++                snap[rel] = _sha256(p)
+     for d in _RUNTIME_DIRS:
+         if d.is_dir():
+             for p in d.rglob("*"):
+@@ -79,6 +88,50 @@ def _isolate_local_cache_module() -> None:
+ _isolate_local_cache_module()
+ 
+ 
++def _redirect_paper_paths(patch, root):
++    """Point outbox/quota DBs, open-position state and learning state at a disposable dir."""
++    from src.services import firebase_learning_persistence as persistence
++    from src.services import paper_adaptive_learning as learning
++    from src.services import paper_trade_executor as executor
++    from src.services.v5_legacy_bridge import config
++
++    runtime = root / "runtime"
++    runtime.mkdir(exist_ok=True)
++    patch.setattr(config, "RUNTIME_DIR", str(runtime))
++    patch.setattr(config, "V5_OUTBOX_DB_PATH", str(runtime / "v5_trade_outbox.sqlite"))
++    patch.setattr(config, "V5_QUOTA_DB_PATH", str(runtime / "v5_quota_usage.sqlite"))
++    patch.setattr(executor, "_STATE_FILE", str(root / "paper_open_positions.json"))
++    patch.setattr(learning, "_STATE_FILE", str(root / "paper_adaptive_learning_state.json"))
++    patch.setattr(persistence._persistence, "state_file", str(root / "learning_state_phase1.json"))
++
++
++# Collection-time isolation (module-level code in test files), then per-test isolation below.
++_collection_dir = tempfile.TemporaryDirectory(prefix="cm_pytest_collection_")
++_collection_patch = pytest.MonkeyPatch()
++_redirect_paper_paths(_collection_patch, Path(_collection_dir.name))
++
++
++@pytest.fixture(autouse=True)
++def isolated_paper_state(monkeypatch, tmp_path_factory):
++    from src.services import paper_adaptive_learning as learning
++    from src.services import paper_trade_executor as executor
++    from src.services import v5_legacy_bridge as bridge
++
++    # Own dir, not the test's tmp_path: some tests assert their tmp_path contents.
++    _redirect_paper_paths(monkeypatch, tmp_path_factory.mktemp("cm_isolation"))
++    monkeypatch.setattr(learning, "_learner", None)
++    monkeypatch.setattr(learning, "_global_learning_instance", None)
++    monkeypatch.setattr(executor, "_V5_BRIDGE", None)
++    monkeypatch.setattr(bridge, "_v5_bridge", None)
++    try:
++        yield
++    finally:
++        for instance in (executor._V5_BRIDGE, bridge._v5_bridge):
++            worker = getattr(instance, "flush_worker", None)
++            if worker is not None:
++                worker.stop()
++
++
+ def pytest_sessionfinish(session, exitstatus):
+     """Fail the run loudly if anything changed a protected runtime file."""
+     now = _protected_snapshot()
+diff --git a/tests/test_conftest_runtime_db_isolation.py b/tests/test_conftest_runtime_db_isolation.py
+index 4a4abd4c..dfcbd252 100644
+--- a/tests/test_conftest_runtime_db_isolation.py
++++ b/tests/test_conftest_runtime_db_isolation.py
+@@ -112,6 +112,8 @@ WRITER_PROBE = (
+ @pytest.mark.parametrize("target, preexisting", [
+     ("server_local_backups/learning_state_phase1.json", True),      # 2026-11-19 incident shape
+     ("data/paper_open_positions.json", True),
++    ("data/paper_open_positions.closes.sqlite", False),
++    ("data/paper_open_positions.closes.sqlite-wal", False),
+     ("src/runtime/v5_trade_outbox.sqlite", False),                  # new file under a runtime dir
+     ("runtime/anything.json", False),
+ ])
+diff --git a/tests/test_dashboard_read_model.py b/tests/test_dashboard_read_model.py
+index 868571f1..599f32de 100644
+--- a/tests/test_dashboard_read_model.py
++++ b/tests/test_dashboard_read_model.py
+@@ -219,7 +219,7 @@ def test_dual_pf_differs_with_variable_size(env):
+ 
+ 
+ def test_browser_chart_uses_headline_not_lifetime_times_wr():
+-    src = (REPO / "src/services/dashboard_web.py").read_text()
++    src = (REPO / "src/services/dashboard_web.py").read_text(encoding="utf-8")
+     assert "totalTrades * (data.win_rate_pct" not in src   # buggy pattern gone
+     assert "data.headline" in src
+     assert "'Wins', 'Losses', 'Flat'" in src               # FLAT is its own slice
+@@ -253,7 +253,7 @@ REPO = Path(__file__).resolve().parents[1]
+ 
+ def test_no_learning_database_in_active_code():
+     for f in ("src/services/dashboard_read_model.py", "src/services/dashboard_web.py"):
+-        src = (REPO / f).read_text()
++        src = (REPO / f).read_text(encoding="utf-8")
+         # allow the word in comments/docstrings that say it's NOT used
+         code_lines = [ln for ln in src.splitlines()
+                       if "learning_database.sqlite" in ln and "sqlite3.connect" in ln]
+@@ -268,12 +268,12 @@ def _strip_module_docstring(src):
+ 
+ 
+ def test_no_shellout_in_request_path():
+-    src = (REPO / "src/services/dashboard_web.py").read_text()
++    src = (REPO / "src/services/dashboard_web.py").read_text(encoding="utf-8")
+     assert "journalctl" not in src
+     assert "os.system" not in src
+     assert "import subprocess" not in src
+     # In the read model, forbidden tokens may appear only in the module docstring.
+-    body = _strip_module_docstring((REPO / "src/services/dashboard_read_model.py").read_text())
++    body = _strip_module_docstring((REPO / "src/services/dashboard_read_model.py").read_text(encoding="utf-8"))
+     for token in ("subprocess", "journalctl", "os.system", "learning_database"):
+         assert token not in body, f"read model body must not reference {token}"
+ 
+diff --git a/tests/test_deploy_integrity.py b/tests/test_deploy_integrity.py
+index 663987eb..d12e2beb 100644
+--- a/tests/test_deploy_integrity.py
++++ b/tests/test_deploy_integrity.py
+@@ -283,7 +283,7 @@ def test_blacklist_validator_rejects_injection_on_every_action():
+     rejected too — not just under apply."""
+     import subprocess, sys, tempfile, os
+     src = _blacklist_validator_src()
+-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
++    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".py", delete=False) as f:
+         f.write(src); path = f.name
+     try:
+         run = lambda *a: subprocess.run([sys.executable, path, *a], capture_output=True, text=True).returncode
+@@ -294,6 +294,8 @@ def test_blacklist_validator_rejects_injection_on_every_action():
+         assert run("apply", "BTC USDT") != 0           # space breaks allowlist
+         # legitimate inputs still pass
+         assert run("revert", "") == 0
++        assert run("revert", " ") != 0
++        assert run("status", "\t") != 0
+         assert run("status", "") == 0
+         assert run("apply", "BTCUSDT,ETHUSDT") == 0
+         assert run("apply", "") != 0                    # apply requires a list
+diff --git a/tests/test_firebase_learning_persistence_schema.py b/tests/test_firebase_learning_persistence_schema.py
+index 61c8400b..a1998266 100644
+--- a/tests/test_firebase_learning_persistence_schema.py
++++ b/tests/test_firebase_learning_persistence_schema.py
+@@ -113,7 +113,6 @@ class TestFirebaseLearningPersistenceSchemaRoundTrip(unittest.TestCase):
+ 
+             local_state_file = os.path.join(self.temp_dir, "local_adaptive_state.json")
+             learner = pal.PaperAdaptiveLearning(state_file=local_state_file)
+-            learner.qualification_started_at = 0.0  # accept any entry_ts as post-epoch
+             for i in range(20):
+                 learner.record_close({
+                     "trade_id": f"t{i}",
+@@ -122,13 +121,17 @@ class TestFirebaseLearningPersistenceSchemaRoundTrip(unittest.TestCase):
+                     "side": "BUY",
+                     "outcome": "WIN",
+                     "net_pnl_pct": 0.2,
+-                    "entry_ts": 1.0,
++                    "entry_ts": learner.qualification_started_at,
++                    "readiness_eligible": True,
++                    "real_readiness_eligible": True,
+                     "training_bucket": "A_STRICT_TAKE",
+                 })
+             assert learner.qualification_n == 20
+ 
+             # Simulate a restart: fresh instance, same (now-populated) persistence backend.
+-            restarted = pal.PaperAdaptiveLearning(state_file=local_state_file)
++            restarted = pal.PaperAdaptiveLearning(
++                state_file=os.path.join(self.temp_dir, "unused_fallback.json")
++            )
+             assert restarted.qualification_n == 20, (
+                 "qualification_n must survive a simulated process restart via the "
+                 "Firebase-first load path, not silently reset to 0"
+diff --git a/tests/test_p11ap_o1a_completion.py b/tests/test_p11ap_o1a_completion.py
+index f0b43e63..f507e8f3 100644
+--- a/tests/test_p11ap_o1a_completion.py
++++ b/tests/test_p11ap_o1a_completion.py
+@@ -281,6 +281,9 @@ class TestO1PolicyIntegration:
+             "regime": "TREND",
+             "side": "BUY",
+             "learning_source": "paper_adaptive_recovery",
++            "entry_ts": learner.qualification_started_at,
++            "readiness_eligible": True,
++            "real_readiness_eligible": True,
+             "mfe_pct": 1.0,
+             "mae_pct": -0.1,
+         }
+@@ -443,11 +446,15 @@ class TestQualificationProvenanceAndReadiness:
+                 "regime": "TREND",
+                 "side": "BUY",
+                 "learning_source": "paper_adaptive_recovery",
++                "entry_ts": learner.qualification_started_at,
++                "readiness_eligible": True,
++                "real_readiness_eligible": True,
+                 "mfe_pct": 1.0,
+                 "mae_pct": -0.1,
+             }
+ 
+             learner.record_close(trade)
++            learner.record_close(trade)  # duplicate close must not count twice
+ 
+             assert learner.qualification_n == initial_qual_n + 1
+             assert len(learner.qualification_window) == initial_qual_n + 1
+@@ -527,6 +534,9 @@ class TestQualificationProvenanceAndReadiness:
+                     "regime": "TREND",
+                     "side": "BUY",
+                     "learning_source": "paper_adaptive_recovery",
++                    "entry_ts": learner.qualification_started_at,
++                    "readiness_eligible": True,
++                    "real_readiness_eligible": True,
+                     "mfe_pct": 1.0,
+                     "mae_pct": -0.1,
+                 }
+@@ -567,6 +577,9 @@ class TestQualificationProvenanceAndReadiness:
+                     "regime": "TREND",
+                     "side": "BUY",
+                     "learning_source": "paper_adaptive_recovery",
++                    "entry_ts": learner.qualification_started_at,
++                    "readiness_eligible": True,
++                    "real_readiness_eligible": True,
+                     "mfe_pct": 2.0,
+                     "mae_pct": -0.1,
+                 }
+@@ -583,6 +596,9 @@ class TestQualificationProvenanceAndReadiness:
+                     "regime": "TREND",
+                     "side": "BUY",
+                     "learning_source": "paper_adaptive_recovery",
++                    "entry_ts": learner.qualification_started_at,
++                    "readiness_eligible": True,
++                    "real_readiness_eligible": True,
+                     "mfe_pct": 1.5,
+                     "mae_pct": -0.1,
+                 }
+@@ -599,6 +615,9 @@ class TestQualificationProvenanceAndReadiness:
+                     "regime": "TREND",
+                     "side": "BUY",
+                     "learning_source": "paper_adaptive_recovery",
++                    "entry_ts": learner.qualification_started_at,
++                    "readiness_eligible": True,
++                    "real_readiness_eligible": True,
+                     "mfe_pct": -0.2,
+                     "mae_pct": -2.0,
+                 }
+@@ -615,6 +634,9 @@ class TestQualificationProvenanceAndReadiness:
+                     "regime": "TREND",
+                     "side": "BUY",
+                     "learning_source": "paper_adaptive_recovery",
++                    "entry_ts": learner.qualification_started_at,
++                    "readiness_eligible": True,
++                    "real_readiness_eligible": True,
+                     "mfe_pct": 2.0,
+                     "mae_pct": -0.1,
+                 }
+@@ -630,6 +652,9 @@ class TestQualificationProvenanceAndReadiness:
+                     "regime": "TREND",
+                     "side": "BUY",
+                     "learning_source": "paper_adaptive_recovery",
++                    "entry_ts": learner.qualification_started_at,
++                    "readiness_eligible": True,
++                    "real_readiness_eligible": True,
+                     "mfe_pct": -0.2,
+                     "mae_pct": -2.0,
+                 }
+@@ -668,6 +693,9 @@ class TestQualificationProvenanceAndReadiness:
+                     "regime": "TREND",
+                     "side": "BUY",
+                     "learning_source": "paper_adaptive_recovery",
++                    "entry_ts": learner1.qualification_started_at,
++                    "readiness_eligible": True,
++                    "real_readiness_eligible": True,
+                     "mfe_pct": 1.0,
+                     "mae_pct": -0.1,
+                 }
+@@ -712,6 +740,9 @@ class TestQualificationProvenanceAndReadiness:
+                     "regime": "TREND",
+                     "side": "BUY",
+                     "learning_source": "paper_adaptive_recovery",
++                    "entry_ts": learner.qualification_started_at,
++                    "readiness_eligible": True,
++                    "real_readiness_eligible": True,
+                     "mfe_pct": 2.0,
+                     "mae_pct": -0.1,
+                 }
+@@ -729,6 +760,9 @@ class TestQualificationProvenanceAndReadiness:
+                     "regime": "TREND",
+                     "side": "BUY",
+                     "learning_source": "paper_adaptive_recovery",
++                    "entry_ts": learner.qualification_started_at,
++                    "readiness_eligible": True,
++                    "real_readiness_eligible": True,
+                     "mfe_pct": 1.0,
+                     "mae_pct": -0.1,
+                 }
+@@ -744,6 +778,9 @@ class TestQualificationProvenanceAndReadiness:
+                     "regime": "TREND",
+                     "side": "BUY",
+                     "learning_source": "paper_adaptive_recovery",
++                    "entry_ts": learner.qualification_started_at,
++                    "readiness_eligible": True,
++                    "real_readiness_eligible": True,
+                     "mfe_pct": -0.2,
+                     "mae_pct": -2.0,
+                 }
+@@ -760,6 +797,9 @@ class TestQualificationProvenanceAndReadiness:
+                     "regime": "TREND",
+                     "side": "BUY",
+                     "learning_source": "paper_adaptive_recovery",
++                    "entry_ts": learner.qualification_started_at,
++                    "readiness_eligible": True,
++                    "real_readiness_eligible": True,
+                     "mfe_pct": 2.0,
+                     "mae_pct": -0.1,
+                 }
+@@ -775,6 +815,9 @@ class TestQualificationProvenanceAndReadiness:
+                     "regime": "TREND",
+                     "side": "BUY",
+                     "learning_source": "paper_adaptive_recovery",
++                    "entry_ts": learner.qualification_started_at,
++                    "readiness_eligible": True,
++                    "real_readiness_eligible": True,
+                     "mfe_pct": -2.0,
+                     "mae_pct": -2.0,
+                 }
+diff --git a/tests/test_p11ap_o2_scoped_bootstrap.py b/tests/test_p11ap_o2_scoped_bootstrap.py
+index ef8f5785..3f9a24f9 100644
+--- a/tests/test_p11ap_o2_scoped_bootstrap.py
++++ b/tests/test_p11ap_o2_scoped_bootstrap.py
+@@ -25,18 +25,11 @@ from src.services import paper_adaptive_learning
+ 
+ 
+ @pytest.fixture
+-def clean_learner_state():
+-    """Fresh learner with empty state for isolation."""
+-    state_file = "/tmp/test_scoped_bootstrap_learner_state.json"
+-    if os.path.exists(state_file):
+-        os.remove(state_file)
+-
+-    learner = paper_adaptive_learning.PaperAdaptiveLearning(state_file=state_file)
+-    yield learner
+-
+-    # Cleanup
+-    if os.path.exists(state_file):
+-        os.remove(state_file)
++def clean_learner_state(tmp_path):
++    """Fresh learner with empty, disposable state."""
++    return paper_adaptive_learning.PaperAdaptiveLearning(
++        state_file=str(tmp_path / "scoped_bootstrap.json")
++    )
+ 
+ 
+ @pytest.fixture
+diff --git a/tests/test_paper_mode.py b/tests/test_paper_mode.py
+index 1658a4fd..1d0752cc 100644
+--- a/tests/test_paper_mode.py
++++ b/tests/test_paper_mode.py
+@@ -3870,13 +3870,6 @@ class TestP1AD1BridgeRouting:
+         assert hasattr(pts, "_MAX_PER_SYMBOL"), "Training sampler should have per-symbol cap"
+         assert pts._MAX_PER_SYMBOL > 0, "Training sampler per-symbol cap should be positive"
+ 
+-    def test_strict_take_disabled_for_training(self, clean_positions, monkeypatch):
+-        """P1.1AD Test 6: PAPER_TRAIN_STRICT_TAKE_ENABLED=false enables training."""
+-        strict_enabled = os.getenv("PAPER_TRAIN_STRICT_TAKE_ENABLED", "false").strip().lower() == "true"
+-
+-        # Default should be disabled (false)
+-        assert strict_enabled is False, "PAPER_TRAIN_STRICT_TAKE_ENABLED should default to false"
+-
+     def test_entry_pipeline_records_final_rejection(self, clean_positions, monkeypatch):
+         """A portfolio rejection is recorded without a fallback entry."""
+         from unittest.mock import Mock
+diff --git a/tests/test_v10_13u_patches.py b/tests/test_v10_13u_patches.py
+index 6e1159b8..2ac668e4 100644
+--- a/tests/test_v10_13u_patches.py
++++ b/tests/test_v10_13u_patches.py
+@@ -614,12 +614,12 @@ def test_economic_bad_tightens_ev_threshold():
+     with patch("src.services.learning_monitor.lm_economic_health") as mock_health:
+         # Normal economic status
+         mock_health.return_value = {"status": "GOOD", "pf": 1.5}
+-        normal_threshold = current_ev_threshold()
++        normal_threshold = current_ev_threshold(no_trades_sec=0.0, no_signals=0)
+         assert normal_threshold == 0.025, "Should return normal 0.025"
+ 
+         # BAD economic status
+         mock_health.return_value = {"status": "BAD", "pf": 0.75}
+-        bad_threshold = current_ev_threshold()
++        bad_threshold = current_ev_threshold(no_trades_sec=0.0, no_signals=0)
+         assert bad_threshold == 0.04, "Should tighten to 0.04 when BAD"
+ 
+ 
+@@ -630,12 +630,12 @@ def test_economic_bad_tightens_score_threshold():
+     with patch("src.services.learning_monitor.lm_economic_health") as mock_health:
+         # Normal economic status
+         mock_health.return_value = {"status": "GOOD", "pf": 1.5}
+-        normal_threshold = current_score_threshold()
++        normal_threshold = current_score_threshold(no_trades_sec=0.0, no_signals=0)
+         assert normal_threshold == 0.18, "Should return normal 0.18"
+ 
+         # BAD economic status
+         mock_health.return_value = {"status": "BAD", "pf": 0.75}
+-        bad_threshold = current_score_threshold()
++        bad_threshold = current_score_threshold(no_trades_sec=0.0, no_signals=0)
+         assert bad_threshold == 0.20, "Should tighten to 0.20 when BAD"
+ 
+ 

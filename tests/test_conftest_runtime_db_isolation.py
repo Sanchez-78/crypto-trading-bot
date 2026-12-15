@@ -112,6 +112,8 @@ WRITER_PROBE = (
 @pytest.mark.parametrize("target, preexisting", [
     ("server_local_backups/learning_state_phase1.json", True),      # 2026-11-19 incident shape
     ("data/paper_open_positions.json", True),
+    ("data/paper_open_positions.closes.sqlite", False),
+    ("data/paper_open_positions.closes.sqlite-wal", False),
     ("src/runtime/v5_trade_outbox.sqlite", False),                  # new file under a runtime dir
     ("runtime/anything.json", False),
 ])

@@ -38,8 +38,8 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
 - **Úklid git stromu (hotovo 2026-12-11):** 5 commitů podle Codexu (17e0f23…24d839b); runtime DB a `.claude/settings.local.json` odsledovány + `.gitignore`; 92 vyřazených souborů (`src/clean_core`, `src/v5_bot`, testy) + 2 spouštěče smazány; 7 souborů = přesné bajty serveru (`-text`); smazán `audit_pytest/` a 16 fixture adresářů `decision-rollback-*`. Unikátní `_workspace/*-before*` snímky zůstávají lokálně (nejsou v historii). Otevřené: 7 testů selhává už před úklidem (`test_p11ap_o1a_completion` ×6, `test_paper_mode::test_strict_take_disabled_for_training`); plný běh testů stále zapisuje lokální `src/runtime/v5_trade_outbox.sqlite` (chybí izolace v jiném testu).
 
 ## Otevřené úkoly (pořadí)
-0. Momentum: rozšířené stahování do 2026-11 zastavil Claude Code kvůli nedostatku paměti (2026-12-11). Znovu spustit jen na pokyn uživatele. Pak Codex rozhodne o mezerách v datech (před výsledky). Pak momentum test (dodatek 2) a funding test (`scripts/research/funding_extreme_btc.py --manifest-sha <sha>`, preregistrace `_workspace/2026-12-11_funding_extreme_prereg.md`).
-1. Izolace testů (zápis do lokálního outboxu) + 7 dříve selhávajících testů – posoudí Codex.
+0. Momentum: rozšířené stahování do 2026-11 znovu spuštěno 2026-12-15 07:31 UTC na pokyn uživatele (běží lokálně, PID 30572). Po doběhnutí: Codex rozhodne o mezerách v datech (před výsledky), pak momentum test (dodatek 2) a funding test (jednou, s `--manifest-sha`).
+1. ~~Izolace testů~~ HOTOVO 2026-12-15: celá sada na Windows rc 0, 4715 passed, 0 failed, 0 zápisů do runtime souborů (`_workspace/2026-12-15_test_isolation/`).
 2. 24h ověření cooldownu a tagu Stonkfly → další stupeň objemu + preregistrace spárovaného testu bez/frozen/plastic.
 3. Momentum test → verdikt `INSUFFICIENT`/`STOP`/`GO_FILL_MODEL`.
 4. Žurnál: kompaktní replay + měření růstu SQLite.
@@ -64,3 +64,4 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
 - 2026-12-14 · Codex · `CPUWeight=20` pro research-eval (nainstalováno). Příčina timeoutu zůstává neověřená · `_workspace/2026-12-14_codex_decision_stonkfly_timeout.md`
 - 2026-12-14 · Codex · Oprava Firestore `APPROVE_TO_DEPLOY`. Nasazena 11:20 UTC, 0 chyb · `_workspace/2026-12-14_firestore_fix/`
 - 2026-12-15 · Claude · Kontrola po research-eval: Stonkfly přežil 2 běhy s CPUWeight=20, Traceback 0, TRADES_PAPER_WRITE_FAILED 0, interrupted 0; žádné rozhodnutí potřeba · `_workspace/2026-12-14_firestore_fix/research_eval_check.md`
+- 2026-12-15 · Codex (r1 `CHANGES_REQUIRED`, r2 doplněk, finál `APPROVE`) + Gemini (souhlas 4/4) · Izolace testů: conftest přesměruje outbox/kvóty/pozice/stav učení před kolekcí i pro každý test, snapshot SHA+mtime včetně `data/*`; opraveny testy (UTF-8, kvalifikační vstupy, časová závislost prahů), zastaralý env test smazán; workflow blacklist odmítá vstup z bílých znaků. 4715 passed, 0 zápisů · `_workspace/2026-12-15_test_isolation/`
