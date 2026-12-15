@@ -4,7 +4,14 @@ Měřeno 2026-12-15 07:01 UTC, jen read-only (systemctl, syslog/gz, SQLite `mode
 
 ## Verdikt: Stonkfly přežil oba běhy research-eval
 
-Běhy: 2026-12-14 ~17:47 UTC a 2026-12-15 05:47:03–05:48:26 UTC (Result=success, status 0).
+Běhy podle syslogu:
+
+| Běh | Začátek–konec (UTC) | Výsledek | CPU |
+|---|---|---|---|
+| 2026-12-14 | 17:47:20–17:48:40 | Finished, Deactivated successfully | 43,65 s |
+| 2026-12-15 | 05:47:03–05:48:26 | Result=success, status 0 | 44,65 s |
+
+Signály `STONKFLY_SIGNAL` přímo v oknech běhu: 18 (12-14 17:40–18:30) a 18 (12-15 05:40–06:30).
 
 | Kontrola | 12-14 17:40–24:00 (syslog.1.gz) | 12-15 00:00–07:01 (syslog) |
 |---|---|---|
