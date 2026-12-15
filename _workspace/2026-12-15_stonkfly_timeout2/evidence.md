@@ -39,3 +39,8 @@ It happened during research-eval, which ran then without CPUWeight (Nice=19 only
 - Stonkfly has been disabled since 07:05:55. Paired evidence is lost, about 11 pairs per hour.
 - An approved restart is already planned for about 11:37 UTC: the cooldown-60 drop-in deploy (Codex+Gemini 2026-12-14).
 - Nothing has been changed.
+
+## Poznámka k autorství zátěže
+- SSH session 87016 (07:02:37–07:06:24) je úloha `bcflj12fe`: opakovaný `zcat syslog.1.gz` a `grep` přes `/var/log/syslog`.
+- Spustilo ji původní sezení ještě před rozvětvením na dvě sezení Claude, takže ji „pamatují“ obě.
+- Šlo o jediný běh, ne o dvě souběžné kontroly. V auth/systemd logu je v tom okně jen tato jedna root session.
