@@ -24,7 +24,7 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
 - **Ekonomika:** epocha od 2026-11-23: n=5 359, WR 30 %, −7,4 bps/obchod, gross +1,5 vs náklad ~9 bps; žádný kladný den. Výstupy nejsou příčina (`NO_EXIT_FIX`, 84 variant). Učení: všechny obchody CONTROL (`PAPER_LEARNING_CONTROL_FRACTION=1`), odhad výsledky neřadí (ρ −0,01).
 - **Nasazeno 2026-12-14:**
   - 10:23:59 UTC řízený restart: Stonkfly byl od 12-11 17:47:56 vypnutý pojistkou (`TimeoutError` během `research-eval` v 17:47). Teď běží znovu.
-  - `research-eval` dostal `CPUWeight=20` (drop-in). Ověřit při běhu 17:47 UTC.
+  - `research-eval` dostal `CPUWeight=20` (drop-in). Ověřeno: Stonkfly přežil běhy 12-14 17:47 a 12-15 05:47 (DISABLED/ERROR/Timeout 0, predikce běžely dál). Dál kontrolovat `STONKFLY_DISABLED` po každém běhu (pojistka se sama neobnoví).
   - 11:20:21 UTC oprava Firestore TypeError (`trade_executor._firestore_value`, post 8551ffac…, PID 3787769); `TRADES_PAPER_WRITE_FAILED` 0. `_workspace/2026-12-14_firestore_fix/`.
 - **Ověření z 2026-12-14** (`_workspace/2026-12-11_stonkfly_tag/verify_24h.md`):
   - Tag Stonkfly za provozu pokryl 21/24 BTC obchodů (87,5 %).
@@ -63,3 +63,4 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
 - 2026-12-14 · Codex+Gemini · Řízený restart kvůli obnově Stonkfly (proveden). Další krok objemu: cooldown 60 s, porovnat 24 h vs 24 h. Preregistrace spárovaného testu Stonkfly uzamčena. Do logování nezasahovat (rotace funguje) · `_workspace/2026-12-14_codex_decision_verify_24h.md`, `_workspace/2026-12-14_gemini_decision_verify_24h.md`
 - 2026-12-14 · Codex · `CPUWeight=20` pro research-eval (nainstalováno). Příčina timeoutu zůstává neověřená · `_workspace/2026-12-14_codex_decision_stonkfly_timeout.md`
 - 2026-12-14 · Codex · Oprava Firestore `APPROVE_TO_DEPLOY`. Nasazena 11:20 UTC, 0 chyb · `_workspace/2026-12-14_firestore_fix/`
+- 2026-12-15 · Claude · Kontrola po research-eval: Stonkfly přežil 2 běhy s CPUWeight=20, Traceback 0, TRADES_PAPER_WRITE_FAILED 0, interrupted 0; žádné rozhodnutí potřeba · `_workspace/2026-12-14_firestore_fix/research_eval_check.md`
