@@ -30,7 +30,13 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
   - Tag Stonkfly za provozu pokryl 21/24 BTC obchodů (87,5 %).
   - Cooldown 180 s objem nezvýšil: 304/den. Limity nebrzdí, objem určuje přísun kandidátů.
   - Po nasazení −10,5 bps/obchod, WR 28 %.
-- **Další krok objemu (Codex+Gemini):** `PAPER_PROBE_SYMBOL_COOLDOWN_S=60`. Nasadit po 24 h stabilního běhu na 180 s, tedy ~2026-12-15 11:30 UTC. Úspěch = ≥ +10 % otevření P0.8+ na 100 ticků, p99 ticku nejvýš +10 %, `interrupted` 0. Jinak vrátit 180.
+- **Nasazeno 2026-12-15 09:34:26 UTC (PID 118735):** `PAPER_PROBE_SYMBOL_COOLDOWN_S=60` (drop-in `zzzzzzzzzzzzzzzzz-probe-cooldown-60.conf`). Stejný restart obnovil Stonkfly, který spadl v 07:05:55 UTC na `TimeoutError`.
+  - Příčinou pádu byla pravděpodobně těžká read-only SSH kontrola Clauda. **Pravidlo: těžké kontroly na serveru jen přes `systemd-run --scope --slice=system.slice -p CPUWeight=10 -p IOWeight=10 nice -n 19 ionice -c3`.**
+  - Timeout Stonkfly zůstává 30 s.
+  - Baseline při 180 s (21,7 h): 19,34 vstupu/100 ticků, p99 ticku 63 s.
+  - Odhad z logů: +39 % vstupů (horní mez).
+  - 24h vyhodnocení 2026-12-16 ~10:17 UTC na shodných UTC hodinách (11:20→09:05), kritéria v `_workspace/2026-12-15_cooldown60/deploy.md`. Při nesplnění vrátit 180.
+  - Firestore oprava funkčně přijata (21,5 h bez chyby). Denní kvóta se ještě ověří.
 - **Spárovaný test Stonkfly** je preregistrovaný: `_workspace/2026-12-14_stonkfly_paired_test_prereg.md` (≥500 obchodů, ≥100 párů, ≥20 UTC dnů).
 - **Nasazeno 2026-12-10:** Firebase/učení opravy A–C (`LEARNING_STALL` 0×); D/E (export P0.8+ do Firebase) odloženo do přestavby žurnálu.
 - **Žurnál rozhodnutí (filtr B):** E2 běh 6 FAIL; projekce 6,45 GB/60 d > 3 GiB → běh 7 neschválen; nejdřív kompaktní replay + offline měření růstu, jinak redesign `path_parts`. Nové předobrazy: `p0_8_plus_live_pipeline.py` 7839958e…, `paper_neural_context.py` 6bce4313….
@@ -40,7 +46,7 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
 ## Otevřené úkoly (pořadí)
 0. Momentum: rozšířené stahování do 2026-11 znovu spuštěno 2026-12-15 07:31 UTC na pokyn uživatele (běží lokálně, PID 30572). Po doběhnutí: Codex rozhodne o mezerách v datech (před výsledky), pak momentum test (dodatek 2) a funding test (jednou, s `--manifest-sha`).
 1. ~~Izolace testů~~ HOTOVO 2026-12-15: celá sada na Windows rc 0, 4715 passed, 0 failed, 0 zápisů do runtime souborů (`_workspace/2026-12-15_test_isolation/`).
-2. 24h ověření cooldownu a tagu Stonkfly → další stupeň objemu + preregistrace spárovaného testu bez/frozen/plastic.
+2. 24h vyhodnocení cooldownu 60 s (2026-12-16 ~10:17 UTC) + BTC tag Stonkfly po restartu + denní kvóta Firestore.
 3. Momentum test → verdikt `INSUFFICIENT`/`STOP`/`GO_FILL_MODEL`.
 4. Žurnál: kompaktní replay + měření růstu SQLite.
 5. Recorder order book/likvidace: preregistrovaný test ~2027-01-11.
@@ -65,3 +71,6 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
 - 2026-12-14 · Codex · Oprava Firestore `APPROVE_TO_DEPLOY`. Nasazena 11:20 UTC, 0 chyb · `_workspace/2026-12-14_firestore_fix/`
 - 2026-12-15 · Claude · Kontrola po research-eval: Stonkfly přežil 2 běhy s CPUWeight=20, Traceback 0, TRADES_PAPER_WRITE_FAILED 0, interrupted 0; žádné rozhodnutí potřeba · `_workspace/2026-12-14_firestore_fix/research_eval_check.md`
 - 2026-12-15 · Codex (r1 `CHANGES_REQUIRED`, r2 doplněk, finál `APPROVE`) + Gemini (souhlas 4/4) · Izolace testů: conftest přesměruje outbox/kvóty/pozice/stav učení před kolekcí i pro každý test, snapshot SHA+mtime včetně `data/*`; opraveny testy (UTF-8, kvalifikační vstupy, časová závislost prahů), zastaralý env test smazán; workflow blacklist odmítá vstup z bílých znaků. 4715 passed, 0 zápisů · `_workspace/2026-12-15_test_isolation/`
+- 2026-12-15 · Codex · Timeout Stonkfly č. 2 (07:05:55) pravděpodobně způsobila zátěž SSH. Obnova jedním restartem, těžké kontroly jen v omezeném scope, timeout zůstává 30 s · `_workspace/2026-12-15_stonkfly_timeout2/`
+- 2026-12-15 · Codex (Gemini 503) · Cooldown 60 nasadit hned kvůli dřívější obnově Stonkfly. Vyhodnotit po 24 h, ne po 12 h (malá síla testu). Firestore funkčně přijato · `_workspace/2026-12-15_cooldown60/codex_decision_shorten.md`
+- 2026-12-15 · Claude · Nasazeno 09:34:26 UTC (PID 118735). Ověřeno: hodnota 60 v procesu, PAPER, Traceback 0, interrupted 0, pár Stonkfly v 09:35:45 · `_workspace/2026-12-15_cooldown60/deploy.md`

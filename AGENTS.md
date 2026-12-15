@@ -9,11 +9,13 @@ Komunikace s uživatelem a reporty: **česky**. Identifikátory a kód: anglicky
 
 **Otevřené zadání:**
 
-00. **Učení + Stonkfly (stav 2026-12-14; detaily a deník v `docs/agents/SHARED_STATE.md`):**
+00. **Učení + Stonkfly (stav 2026-12-15; detaily a deník v `docs/agents/SHARED_STATE.md`):**
     - Uživatel: PAPER ztráta je imaginární, chce maximum obchodů pro učení a zapojení Stonkfly.
     - Nasazeno 2026-12-11: `PAPER_PROBE_SYMBOL_COOLDOWN_S=180` a výzkumný tag Stonkfly (`PAPER_STONKFLY_RESEARCH_TAG=1`).
     - Ověření (`_workspace/2026-12-11_stonkfly_tag/verify_24h.md`): tag za provozu 21/24 BTC obchodů. Stonkfly byl od 12-11 17:47 vypnutý pojistkou (`TimeoutError` během `research-eval`).
     - 2026-12-14 10:24 UTC: řízený restart obnovil Stonkfly; `research-eval` dostal `CPUWeight=20`.
+    - 2026-12-15 07:05:55 UTC Stonkfly znovu spadl (`TimeoutError`), pravděpodobně kvůli těžké SSH kontrole. Těžké kontroly na serveru proto spouštět jen přes `systemd-run --scope --slice=system.slice -p CPUWeight=10 -p IOWeight=10 nice -n 19 ionice -c3`.
+    - 2026-12-15 09:34:26 UTC nasazen `PAPER_PROBE_SYMBOL_COOLDOWN_S=60` (PID 118735); restart zároveň obnovil Stonkfly. 24h vyhodnocení 2026-12-16 ~10:17 UTC podle `_workspace/2026-12-15_cooldown60/deploy.md`, jinak vrátit 180.
     - 2026-12-14 11:20 UTC: oprava Firestore TypeError (`_workspace/2026-12-14_firestore_fix/`).
     - Objem: cooldown 180 s nepomohl (304/den, rozhoduje přísun kandidátů). Další krok podle Codex+Gemini: cooldown 60 s od ~2026-12-15 11:30 UTC, porovnat 24 h vs 24 h.
     - Spárovaný test Stonkfly je preregistrovaný (`_workspace/2026-12-14_stonkfly_paired_test_prereg.md`). Odhad učení: `STOP`, `CONTROL=1` zůstává.

@@ -1,0 +1,16 @@
+DECISION: Schvaluji přechod na cooldown 60 s při nejbližší příležitosti s nulou otevřených PAPER pozic. Pro rozhodnutí o objemu ponechávám 24 h. Funkčnost opravy Firestore lze přijmout nyní, denní spotřebu kvóty je ještě potřeba ověřit.
+
+**1. Restart a obnova Stonkfly.** Dosavadních 21,5 h při 180 s zahrnuje 1 399 dokončených ticků a 287 vstupů P0.8+, tedy 20,5 vstupu na 100 ticků. Čekání do 11:37 UTC by stálo přibližně 2,5 h dalšího sběru párů. Schvaluji jediný řízený restart se samostatnou změnou `PAPER_PROBE_SYMBOL_COOLDOWN_S=60` a `CONTROL=1`. Po startu ověřit účinnou hodnotu, režim PAPER, blokaci REAL, `tick complete`, absenci nového tracebacku, načtení checkpointu, nový úplný pár frozen/plastic a následný BTC tag. [Rozhodnutí k obnově](/C:/Projects/CryptoMaster_srv/_workspace/2026-12-15_stonkfly_timeout2/codex_decision.md)
+
+**2. Dvanáct hodin stačí na provozní kontrolu.** Při průměru 13 vstupů/h odpovídá cílových +10 % pouhým 1,3 vstupu/h. Pro dvě 12h okna a hodinovou směrodatnou odchylku 6,5 vychází při nezávislých hodinách orientační standardní chyba rozdílu `6,5 × √(2/12) = 2,65` vstupu/h. I předpokládaných +39 % představuje jen asi 1,9 standardní chyby. Srovnání stejných UTC hodin omezí vliv denní doby, skutečnou sílu párového testu však bez rozptylu hodinových rozdílů neznáme. Replay při 180 s napočítal 298 vstupů proti skutečným 287. Otevřená pozice či další kontrola může opakovaný vstup zablokovat a předchozí zkrácení 300→180 s měřitelný růst nepřineslo.
+
+Po 24 h porovnat **shodný UTC úsek pokrytý 21,5h základnou**. Ponechat 60 s pouze při ≥10 % více unikátních otevření P0.8+ na 100 dokončených ticků, doložených otevřeních 60 až <180 s od předchozího vstupu na stejném symbolu, úplném spárování uzávěrek po doběhu pozic, `interrupted=0`, bez růstu backlogu a při p99 intervalu ticků nejvýše +10 %. Jinak vrátit 180 s. Vykázat přísun kandidátů, koncentraci podle symbolu a dobu SSH zátěže. [Kritéria experimentu](/C:/Projects/CryptoMaster_srv/_workspace/2026-12-14_codex_decision_verify_24h.md)
+
+**3. Firestore.** Nula `TRADES_PAPER_WRITE_FAILED` za 21,5 h a doložené úspěšné zápisy stačí k přijetí opravy `TypeError`. Po 11:20 UTC doplnit počet chyb za celých 24 h a skutečnou spotřebu všech zápisových cest včetně přímých `.add()` mimo čítač V5. [Záznam nasazení](/C:/Projects/CryptoMaster_srv/_workspace/2026-12-14_firestore_fix/deploy.md)
+
+**4. Ostatní čekání.** Obnovu workeru lze potvrdit prvním úplným párem a BTC tagem. Párovaný test Stonkfly vyhodnotit jednou při prvním konci UTC dne s ≥500 uzavřenými tagovanými BTC obchody CONTROL, ≥100 různými páry a ≥20 zastoupenými UTC dny. U momenta a fundingu rozhoduje úplnost předepsaných dat. U momenta je navíc nutné rozhodnout o mezerách před výpočtem výsledku. [Preregistrace Stonkfly](/C:/Projects/CryptoMaster_srv/_workspace/2026-12-14_stonkfly_paired_test_prereg.md) · [Stav výzkumu](/C:/Projects/CryptoMaster_srv/docs/agents/SHARED_STATE.md)
+
+## ZÁPIS_DO_SDÍLENÉ_PAMĚTI
+
+2026-12-15 · Codex · Schválen dřívější společný PAPER restart při nule pozic. Cooldown 60 s vyhodnotit po 24 h na shodných UTC hodinách 21,5h základny.  
+Firestore funkčně přijato po 21,5 h bez hlášeného selhání. Denní kvóta čeká na ověření. Minimum 20 UTC dnů pro Stonkfly trvá.

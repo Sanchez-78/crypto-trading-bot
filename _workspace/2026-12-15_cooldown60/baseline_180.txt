@@ -1,0 +1,7 @@
+window 2026-12-14T11:20:21 .. 2026-12-15T09:05:00 pid 3787769
+ticks 1489  opened(sum of tick lines) 288  P0.8+ entries 288  entries/100 ticks 19.34
+tick gap s p50 60 p99 63 max 66
+counts {'STONKFLY_SIGNAL': 422, 'PAPER_TRADE_SAVED': 289, 'PAPER_ENTRY_P0_8_PLUS': 288, 'STONKFLY_DISABLED': 1}
+symbol_cooldown rejections 340
+entry concentration top5 [('BTCUSDT', 66, 22.9), ('ETHUSDT', 58, 20.1), ('BNBUSDT', 53, 18.4), ('XRPUSDT', 47, 16.3), ('SOLUSDT', 35, 12.2)] symbols 6
+closed P0.8+ by entry_ts: n 286  mean bps -6.38  WR % 39.2
