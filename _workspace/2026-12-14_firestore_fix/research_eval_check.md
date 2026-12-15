@@ -49,3 +49,10 @@ V obou oknech běhu research-eval tedy predikce běžely dál.
 - Opakování výpadku z 2026-12-11 se zatím neobjevilo: 2 běhy, 0 výpadků. Příčina timeoutu ale zůstává neověřená, CPUWeight=20 může být jen jedno z možných vysvětlení.
 - Restart není potřeba a Codex nemusí nic rozhodovat.
 - Dál sledovat `STONKFLY_DISABLED` po každém běhu. Pojistka (circuit breaker) se sama neobnoví.
+
+## DODATEK (2026-12-15 08:35 UTC): Stonkfly přece spadl, ale ne kvůli research-eval
+
+- V 07:05:55 UTC zalogoval `STONKFLY_DISABLED reason=worker_error:TimeoutError`, tedy 4 minuty po této kontrole.
+- Nejpravděpodobnějším spouštěčem je moje vlastní read-only SSH kontrola. Session 07:02:37–07:06:24 spotřebovala 128 s CPU na `zcat`/`grep` přes celý syslog.
+- Závěr „přežil“ platí jen pro oba běhy research-eval.
+- Důkazy a rozhodnutí: `_workspace/2026-12-15_stonkfly_timeout2/`.
