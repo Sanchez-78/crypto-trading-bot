@@ -1,0 +1,8 @@
+**SOUHLASÍM** s rozhodnutím `PAPER_LINK_24H`.
+
+1. **Ponechání DOT a stropu 15 bps:** Souhlasím. Limit 15 bps chrání nákladovou hranici. DOTUSDT při ceně ~0,54 USD vyřazuje samotný 1-tick spread (18,54 bps). Ponechání DOT v sadě izoluje změnu jediného symbolu a umožní jeho návrat při růstu ceny nad ~0,67 USD.
+2. **LINKUSDT jako 8. symbol za flagem:** Souhlasím. LINK má z kandidátů nejnižší spread (1,44 bps) a podle Codexu existující podporu v PAPER exekutoru i cenovém fallbacku. Přidání výhradně za flagem pro `paper_train`/`paper_live` je bezpečné pro REAL. Přeskočení offline replaye je opodstatněné: PAPER ztráta je imaginární a syntetický replay reálný spread `bookTicker` nezachytil. Z příloh je `NEJISTE`, jaká je skutečná hloubka knihy, korelace LINK se šesticí a zda jiná místa mimo `market_stream` a evaluátor nečtou `get_active_symbols()` – to musí pokrýt povinné review kódu a metriky pilotu.
+3. **24h KEEP pravidlo:** Souhlasím. Podmínka ≥1 vstupu LINK, udržení celkového i normovaného objemu (na 100 ticků), p99 ticku ≤ 110 %, Firestore pod 20k zápisy/den a nulových chyb (včetně Stonkfly) spolehlivě brání degradaci. Odlišná denní volatilita sice omezuje kauzalitu, ale pro provozní PAPER test je 24 h dostatečných a řízený rollback přes `PAPER_P0_8_PLUS_SYMBOLS` čistý.
+
+ZÁPIS_DO_SDÍLENÉ_PAMĚTI
+2026-12-16 · Gemini · Souhlas s PAPER_LINK_24H (LINK za flagem v PAPER, ponechat DOT i 15 bps, 24h KEEP pravidlo). Hloubka/korelace LINK a další volání get_active_symbols() z příloh NEJISTE – ověřit v review a pilotu.

@@ -685,6 +685,12 @@ def on_price(data):
                 bid=data.get("bid"), ask=data.get("ask"))  # M1.2: executable spread
     except Exception:
         pass
+    # 2026-12-16 LINK pilot (Codex review r1): LINK is P0.8+-only. Its ticks still
+    # price open positions and feed observers above, but never legacy signals --
+    # also during a rollback that removes LINK from the P0.8+ evaluator set.
+    from src.services.portfolio_discovery import paper_link_symbols
+    if s in paper_link_symbols():
+        return
     # 2026-07-09: env-gated symbol blacklist (forward test). Symbol-filter analysis
     # of the inverted (mean-reversion) strategy showed BNB/XRP have anti-edge while
     # ETH/ADA/SOL/BTC show DA~62% (95% CI lower bound 54% > 50%). Skip blacklisted

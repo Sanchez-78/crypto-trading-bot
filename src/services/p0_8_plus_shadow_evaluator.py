@@ -55,6 +55,7 @@ from threading import Lock
 from typing import Callable, List, Mapping, Optional, Sequence, Tuple
 
 from src.services import candle_cache_v1
+from src.services.portfolio_discovery import paper_link_symbols
 from src.services import live_quote_cache_v1
 from src.services import regime_classifier_v1
 from src.services import signal_router
@@ -192,7 +193,7 @@ _DEFAULT_SYMBOLS: Tuple[str, ...] = ("BTCUSDT", "ETHUSDT", "ADAUSDT", "BNBUSDT",
 def _env_symbols() -> Tuple[str, ...]:
     raw = os.getenv("PAPER_P0_8_PLUS_SYMBOLS", "")
     symbols = tuple(s.strip().upper() for s in raw.split(",") if s.strip())
-    return symbols if symbols else _DEFAULT_SYMBOLS
+    return symbols or (_DEFAULT_SYMBOLS + paper_link_symbols())
 
 
 # 2026-08-18 (_workspace/35_p0_8_plus_evidence_scope_widening.md): the full

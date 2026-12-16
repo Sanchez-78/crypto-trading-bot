@@ -227,6 +227,7 @@ def test_run_live_tick_logs_stale_age_at_evaluation_without_opening(age_ms, capl
     assert "[P0_8_PLUS_LIVE] ETHUSDT trend_cost_aware BUY" in line
     assert "admitted=False" in line
     assert f"data_age_ms={age_ms}" in line
+    assert f"signal_id={candidate.signal.signal_id} reason={candidate.evaluation.decision_reasons[0]!r}" in line
 
 
 def test_run_live_tick_skips_synthetic_quote_even_if_admitted():

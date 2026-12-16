@@ -366,6 +366,12 @@ def evaluate_signal_for_paper_entry(
             admitted_by_p0 = False
             p0_code = sc.P0_REJECT_PAPER_LEARNING
             p0_reason = f"paper_learning invalid_history_or_config error={type(exc).__name__}"
+            tb = exc.__traceback__
+            if tb is not None:
+                while tb.tb_next is not None:
+                    tb = tb.tb_next
+                frame = tb.tb_frame
+                p0_reason += f" site={frame.f_globals.get('__name__', '?')}.{frame.f_code.co_name}:{tb.tb_lineno}"
 
     # 9. Risk guard (§16 step 9). Only actually evaluated if P0 would
     # otherwise admit -- an already-rejected signal has no need to touch

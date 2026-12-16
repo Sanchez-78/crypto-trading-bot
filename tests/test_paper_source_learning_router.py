@@ -64,6 +64,15 @@ def test_invalid_learner_result_is_rejected(value):
     assert not result.admitted and result.decision_code == sc.P0_REJECT_PAPER_LEARNING
 
 
+def test_learner_exception_reason_names_failure_site():
+    def read_outcomes(_):
+        raise OSError("unavailable")
+    result = run(policy_fn=read_outcomes)
+    assert not result.admitted and result.decision_code == sc.P0_REJECT_PAPER_LEARNING
+    reason = result.decision_reasons[0]
+    assert "error=OSError" in reason and "site=" in reason and ".read_outcomes:" in reason
+
+
 def test_learner_io_error_fails_closed():
     result = run(policy_fn=Mock(side_effect=OSError("unavailable")))
     assert not result.admitted and result.decision_code == sc.P0_REJECT_PAPER_LEARNING

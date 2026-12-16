@@ -311,10 +311,12 @@ def run_live_tick(
             continue
         for r in results:
             log.info(
-                "[P0_8_PLUS_LIVE] %s %s %s regime=%s quote=%s admitted=%s code=%s net_edge=%.2fbps data_age_ms=%d",
+                "[P0_8_PLUS_LIVE] %s %s %s regime=%s quote=%s admitted=%s code=%s net_edge=%.2fbps data_age_ms=%d"
+                " signal_id=%s reason=%r",
                 r.symbol, r.strategy_id, r.side, r.regime, r.quote_source,
                 r.evaluation.admitted, r.evaluation.decision_code, r.evaluation.net_expected_edge_bps,
                 r.evaluation.evaluated_at_ms - r.signal.market_data_event_time_ms,
+                r.signal.signal_id, (r.evaluation.decision_reasons or ("",))[0],
             )
             if not r.evaluation.admitted:
                 continue

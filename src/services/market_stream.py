@@ -28,7 +28,7 @@ except ImportError:
 
 from src.core.event_bus import publish
 from src.services.learning_event import track_price
-from src.services.portfolio_discovery import get_active_symbols
+from src.services.portfolio_discovery import get_market_symbols, paper_link_symbols
 
 # V10.13u: Safe logging for exception messages (prevent secret leakage)
 try:
@@ -77,7 +77,8 @@ def _maybe_tick_debug(sym: str, bid: float, ask: float, p: float, obi: float) ->
 
 # ── Shared tick dispatcher ────────────────────────────────────────────────────
 
-def _dispatch(sym: str, bid: float, ask: float, bid_qty: float = 0.0, ask_qty: float = 0.0) -> None:
+def _dispatch(sym: str, bid: float, ask: float, bid_qty: float = 0.0, ask_qty: float = 0.0,
+              executable_quote: bool = True) -> None:
     """Compute OBI, publish price_tick, push into SignalEngine."""
     if not sym or bid <= 0 or ask <= 0:
         return
@@ -139,14 +140,18 @@ def _dispatch(sym: str, bid: float, ask: float, bid_qty: float = 0.0, ask_qty: f
         log.warning(f"[PAPER_UPDATE_ERROR] {e}")
 
     track_price(sym, p)
+    # 2026-12-16 LINK pilot (Codex review r1): a non-executable quote (CoinGecko
+    # midprice proxy) still prices open positions but must not refresh the live
+    # bid/ask cache that gates P0.8+ entries -- so it is published without bid/ask.
+    _quote = {"bid": bid, "ask": ask} if executable_quote else {}
     publish("price_tick", {"symbol": sym, "price": p, "obi": obi,
-                           "bid": bid, "ask": ask})  # M1.2: executable quote for shadow recorder
+                           **_quote})  # M1.2: executable quote for shadow recorder
 
     try:
         from src.services.signal_engine import SIGNAL_ENGINE_ENABLED, push_tick
         if SIGNAL_ENGINE_ENABLED:
             push_tick({"symbol": sym, "price": p, "obi": obi,
-                       "bid": bid, "ask": ask,
+                       **_quote,
                        "bid_qty": bid_qty, "ask_qty": ask_qty})
     except Exception as e:
         log.warning(f"signal_engine push failed: {e}")
@@ -193,7 +198,7 @@ def _stream_url(symbols: list[str]) -> str:
 
 
 def _on_open(ws):
-    short = "/".join(s.replace("USDT", "") for s in get_active_symbols())
+    short = "/".join(s.replace("USDT", "") for s in get_market_symbols())
     print(f"📡 MARKET LIVE (WebSocket bookTicker) — {short}")
 
 
@@ -350,7 +355,8 @@ def _coingecko_poll(symbols: list[str]) -> bool:
                     p = float(vals.get("usd", 0))
                     if p > 0:
                         # No bid/ask from CoinGecko — use midprice with zero spread proxy
-                        _dispatch(sym=sym, bid=p * 0.9999, ask=p * 1.0001)
+                        _dispatch(sym=sym, bid=p * 0.9999, ask=p * 1.0001,
+                                  executable_quote=sym not in paper_link_symbols())
                         dispatched += 1
             if dispatched == 0:
                 print(f"⚠️  CoinGecko: {len(data)} prices received but 0 dispatched", file=sys.stderr, flush=True)
@@ -371,7 +377,7 @@ def _rest_poll_loop() -> None:
     Prints source on first successful poll; retries silently on error.
     """
     import sys
-    symbols = get_active_symbols()
+    symbols = get_market_symbols()
     short   = "/".join(s.replace("USDT", "") for s in symbols)
 
     print(f"📡 Testing Binance REST polling... (symbols={len(symbols)})", file=sys.stderr, flush=True)
@@ -455,7 +461,7 @@ def start():
         try:
             print(f"📡 WebSocket attempt #{connection_attempts}...", file=sys.stderr, flush=True)
             ws = websocket.WebSocketApp(
-                _stream_url(get_active_symbols()),
+                _stream_url(get_market_symbols()),
                 on_open    = _on_open,
                 on_message = _on_message,
                 on_error   = _on_error,

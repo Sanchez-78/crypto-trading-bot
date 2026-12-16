@@ -1,0 +1,23 @@
+**1. U 90 odmítnutí je doložen souběh s otevřenou pozicí. Konkrétní důvod zamítnutí z výpisu určit nelze.** Při `CONTROL=1` politika po úspěšném načtení historie volí `CONTROL`. Rozpočet pak zkontroluje počty vstupů a čas od vstupu na stejném symbolu. Stranu ani to, zda pozice ještě běží, netestuje. V celém okně zaznamenal jen 15 odmítnutí kvůli cooldownu, žádné kvůli hodinovému či dennímu limitu. Router stejným kódem hlásí i výjimku při čtení historie nebo validaci. Teprve po průchodu učením kontroluje risk guard otevřenou pozici. Ponechat validaci historie, cooldown 60 s i zákaz souběhu. [Extrakce](C:/Projects/CryptoMaster_srv/_workspace/2026-12-16_candidate_funnel/extraction.txt) · [Volba CONTROL](C:/Projects/CryptoMaster_srv/src/services/paper_source_learning.py:327) · [Rozpočet](C:/Projects/CryptoMaster_srv/src/services/paper_learning_budget.py:86) · [Výjimka a pořadí kontrol](C:/Projects/CryptoMaster_srv/src/services/signal_router.py:365) · [Konflikt pozic](C:/Projects/CryptoMaster_srv/src/services/p0_risk_guard_v1.py:115)
+
+**2. Volím A, nejdřív jeden pár `LTCUSDT` v offline replayi.** DOT už evaluátor sleduje. LTC má podporu v PAPER exekutoru i mapování záložního zdroje cen. Při četnosti průměrného ze šesti obchodovaných symbolů by přidal asi 50 otevření denně (+17 % při základně 303). Je to scénář pro srovnání, skutečný přírůstek může být nulový. Varianta B by opakovaně vzorkovala stejný cenový pohyb a u BTC také stejný `pair_id`. LTC přidá vzorek pro obecné učení. Do preregistrovaného testu Stonkfly vstupují pouze BTC obchody. [Konfigurace symbolů](C:/Projects/CryptoMaster_srv/src/services/p0_8_plus_shadow_evaluator.py:189) · [PAPER exekutor](C:/Projects/CryptoMaster_srv/src/services/paper_trade_executor.py:581) · [Zdroj cen LTC](C:/Projects/CryptoMaster_srv/src/services/market_stream.py:318) · [Preregistrace](C:/Projects/CryptoMaster_srv/_workspace/2026-12-14_stonkfly_paired_test_prereg.md)
+
+**3. Implementace a převzetí.** Porovnat původních sedm symbolů proti sedmi plus LTC na totožných časech, s cooldownem 60 s, současnými náklady, exity a limity. Měřit unikátní otevření celkem i na 100 ticků. Recorder LTC nepokrývá. Pro replay opatřit časově sladěné spotové svíčky a bid/ask včetně průběhu do uzavření. Bez kotací lze vyhodnotit pouze kandidáty. [Symboly recorderu](C:/Projects/CryptoMaster_srv/scripts/research/micro_recorder.py:37) · [Kotace před otevřením](C:/Projects/CryptoMaster_srv/src/services/p0_8_plus_live_pipeline.py:343)
+
+Při kladném přírůstku připravit malou změnu `market_stream.py`. Pro WebSocket i REST přidat k `get_active_symbols()` jednou LTC, pouze při `is_paper_mode()` a novém příznaku `PAPER_LTC_FEED_ENABLED=1`. Testovat výchozích sedm symbolů, osm pro oba PAPER zdroje, ignorování příznaku mimo PAPER a odmítnutí vstupu se zastaralou kotací. Samotný env evaluátoru odběr cen nerozšíří. [REST](C:/Projects/CryptoMaster_srv/src/services/market_stream.py:374) · [WebSocket](C:/Projects/CryptoMaster_srv/src/services/market_stream.py:458)
+
+```ini
+[Service]
+Environment="PAPER_LTC_FEED_ENABLED=1"
+Environment="PAPER_P0_8_PLUS_SYMBOLS=BTCUSDT,ETHUSDT,ADAUSDT,BNBUSDT,DOTUSDT,SOLUSDT,XRPUSDT,LTCUSDT"
+```
+
+Po review, záloze, kontrole hashů a syntaxe provést řízený restart. Ověřit PAPER, čerstvý LTC bid/ask, `tick complete`, predikce Stonkfly a nulový počet tracebacků. Porovnat prvních 24 h s předchozími 24 h. Ponechat jen pokud neklesnou **ani otevření celkem, ani otevření na 100 ticků**, p99 nepřekročí 110 % základny (při 63 s nejvýše 69,3 s), outbox neroste, Firestore včetně přímých `.add()` zůstane pod 20 000 zápisy/den a nepřibude chyba zápisu, `interrupted`, neočekávaný restart či výpadek Stonkfly. Při porušení vrátit původní seznam a zachovat kotace pro doběhnutí otevřené LTC pozice. [Výchozí měření](C:/Projects/CryptoMaster_srv/_workspace/2026-12-15_cooldown60/eval_24h.md)
+
+**4. Neurčená odmítnutí.** Ze 40 případů bez pozice zbývá **nejméně 25**. Spárovat cooldowny podle času a symbolu. Pro další okno doplnit do existujícího rozhodovacího řádku `signal_id` a `decision_reasons[0]`. U výjimky zaznamenat také místo selhání a typ, aby šlo odlišit `read_outcomes`, validaci a čtení rozpočtu. Stejný rozpad použít na všech 90 překryvů. [Důvod v routeru](C:/Projects/CryptoMaster_srv/src/services/signal_router.py:368) · [Provozní log](C:/Projects/CryptoMaster_srv/src/services/p0_8_plus_live_pipeline.py:314)
+
+DECISION: A — `LTCUSDT` nejdřív v offline replayi, nasazení až po měření a review.
+
+**ZÁPIS_DO_SDÍLENÉ_PAMĚTI**
+
+2026-12-16 · Codex · První páka je LTCUSDT v replayi při 60 s. U 90 odmítnutí učení je znám překryv, příčina čeká na rozpad důvodů.

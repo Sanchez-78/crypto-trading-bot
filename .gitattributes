@@ -20,3 +20,4 @@ _workspace/econ_bad_journal_*/realtime_decision_engine.before.py -text
 /src/services/dashboard_web.py -text
 /src/services/paper_trade_executor.py -text
 _workspace/2026-12-14_firestore_fix/*/* -text
+_workspace/2026-12-16_link_pilot/*/* -text

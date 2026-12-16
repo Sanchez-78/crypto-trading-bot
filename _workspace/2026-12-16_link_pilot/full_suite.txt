@@ -1,0 +1,12 @@
+tests/test_v5_legacy_bridge_quota.py::test_quota_helpers
+tests/test_v5_legacy_bridge_quota.py::test_quota_helpers
+  C:\Projects\CryptoMaster_srv\src\services\v5_legacy_bridge\quota.py:286: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    "timestamp": datetime.utcnow().isoformat(),
+
+tests/test_v5_legacy_bridge_learning_metrics.py::test_quota_metrics_includes_utilization
+tests/test_v5_legacy_bridge_learning_metrics.py::test_metrics_payload_includes_all_sections
+  C:\Projects\CryptoMaster_srv\src\services\v5_legacy_bridge\metrics_publisher.py:312: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    "timestamp": datetime.utcnow().isoformat(),
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+4723 passed, 30 skipped, 2582 warnings in 1106.27s (0:18:26)

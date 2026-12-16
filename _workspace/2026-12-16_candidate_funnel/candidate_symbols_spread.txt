@@ -1,0 +1,6 @@
+LTCUSDT 41.06 41.07 spread_bps=2.44
+LINKUSDT 6.929 6.93 spread_bps=1.44
+AVAXUSDT 5.582 5.584 spread_bps=3.58
+DOGEUSDT 0.04363 0.04364 spread_bps=2.29
+TRXUSDT 0.2818 0.2819 spread_bps=3.55
+BCHUSDT 177.8 177.9 spread_bps=5.62

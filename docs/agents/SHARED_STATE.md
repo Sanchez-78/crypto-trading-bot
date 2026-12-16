@@ -39,6 +39,13 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
     - Rozhodnutí **KEEP_60** (Codex r2 + Gemini): pokyn uživatele nesnižovat PAPER objem má přednost. Drop-in je trvalý. `_workspace/2026-12-15_cooldown60/eval_24h.md`.
     - Firestore ~9,3k zápisů/den (V5 ~9k + přímé `.add()` ~300) < 20k.
   - Firestore oprava funkčně přijata (21,5 h bez chyby). Denní kvóta se ještě ověří.
+- **Nasazeno 2026-12-16 13:46:54 UTC (PID 783922): pilot PAPER LINK + diagnostické logování.**
+  - DOT nikdy neobchodoval: spread 1 ticku (18,5 bps) je nad stropem strategií 15 bps. Strop i DOT zůstávají.
+  - Objem P0.8+ omezuje 1 pozice na symbol: 80 % odmítnutí připadá na symbol s otevřenou pozicí. Hodinový a denní limit nikdy nevázal.
+  - Přidán `LINKUSDT` za příznakem `PAPER_LINK_FEED_ENABLED=1` (jen PAPER; drop-in `zzzzzzzzzzzzzzzzzz-paper-link-pilot.conf`).
+  - Šest souborů (`portfolio_discovery`, `market_stream`, `p0_8_plus_shadow_evaluator`, `signal_generator`, `signal_router`, `p0_8_plus_live_pipeline`), záloha `/root/backup_link_pilot_20261216/`.
+  - Rozhodovací řádek má nová pole `signal_id=`/`reason=`, výjimka učení navíc `site=`.
+  - Codex r2 APPROVE, Gemini souhlasí, testy 4726 passed.
 - **Spárovaný test Stonkfly** je preregistrovaný: `_workspace/2026-12-14_stonkfly_paired_test_prereg.md` (≥500 obchodů, ≥100 párů, ≥20 UTC dnů).
 - **Nasazeno 2026-12-10:** Firebase/učení opravy A–C (`LEARNING_STALL` 0×); D/E (export P0.8+ do Firebase) odloženo do přestavby žurnálu.
 - **Žurnál rozhodnutí (filtr B):** E2 běh 6 FAIL; projekce 6,45 GB/60 d > 3 GiB → běh 7 neschválen; nejdřív kompaktní replay + offline měření růstu, jinak redesign `path_parts`. Nové předobrazy: `p0_8_plus_live_pipeline.py` 7839958e…, `paper_neural_context.py` 6bce4313….
@@ -48,7 +55,9 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
 ## Otevřené úkoly (pořadí)
 0. Momentum: rozšířené stahování do 2026-11 znovu spuštěno 2026-12-15 07:31 UTC na pokyn uživatele (běží lokálně, PID 30572). Po doběhnutí: Codex rozhodne o mezerách v datech (před výsledky), pak momentum test (dodatek 2) a funding test (jednou, s `--manifest-sha`).
 1. ~~Izolace testů~~ HOTOVO 2026-12-15: celá sada na Windows rc 0, 4715 passed, 0 failed, 0 zápisů do runtime souborů (`_workspace/2026-12-15_test_isolation/`).
-2. Objem omezuje přísun kandidátů (6 symbolů). Offline replay: přidat předem vybraný likvidní pár (cooldown 180, stejné TP/SL a náklady), porovnat kandidáty a vstupy/100 ticků. Rozebrat odmítnutí mimo cooldown (Gemini).
+2. **24h vyhodnocení pilotu LINK** 2026-12-17 ~13:47 UTC podle `_workspace/2026-12-16_link_pilot/deploy.md`.
+   - Ověřit, že LINK dostává rozhodnutí a vstupy.
+   - Rozebrat ~25 nevysvětlených odmítnutí učení pomocí nových polí `reason=`/`site=`.
 3. Momentum test → verdikt `INSUFFICIENT`/`STOP`/`GO_FILL_MODEL`.
 4. Žurnál: kompaktní replay + měření růstu SQLite.
 5. Recorder order book/likvidace: preregistrovaný test ~2027-01-11.
@@ -77,3 +86,5 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
 - 2026-12-15 · Codex (Gemini 503) · Cooldown 60 nasadit hned kvůli dřívější obnově Stonkfly. Vyhodnotit po 24 h, ne po 12 h (malá síla testu). Firestore funkčně přijato · `_workspace/2026-12-15_cooldown60/codex_decision_shorten.md`
 - 2026-12-15 · Claude · Nasazeno 09:34:26 UTC (PID 118735). Ověřeno: hodnota 60 v procesu, PAPER, Traceback 0, interrupted 0, pár Stonkfly v 09:35:45 · `_workspace/2026-12-15_cooldown60/deploy.md`
 - 2026-12-16 · Codex r1 `REVERT_180` → Gemini `KEEP_60` → Codex r2 `KEEP_60` (shoda) · Cooldown 60 s: +4,4 % vstupů (práh +10 % nesplněn), bez škody; má přednost pokyn uživatele nesnižovat PAPER objem; drop-in trvalý. Další páka: rozšířit sadu symbolů v offline replayi · `_workspace/2026-12-15_cooldown60/eval_24h.md`
+- 2026-12-16 · Codex (+Gemini) · Funnel: 80 % odmítnutí kvůli otevřené pozici na symbolu. DOT je strukturálně vyřazen spreadem 1 ticku. Pilot PAPER LINK 24 h bez povinného replaye · `_workspace/2026-12-16_candidate_funnel/`
+- 2026-12-16 · Codex r1 CHANGES_REQUIRED (CoinGecko quote, legacy LINK) → r2 APPROVE_TO_DEPLOY · nasazeno 13:46:54 UTC, PID 783922, 8 symbolů, Traceback 0 · `_workspace/2026-12-16_link_pilot/`

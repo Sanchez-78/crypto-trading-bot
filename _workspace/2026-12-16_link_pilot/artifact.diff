@@ -1,0 +1,172 @@
+--- server_copy/market_stream.py	2026-12-16 13:38:01.868148200 +0100
++++ deployed/market_stream.py	2026-12-16 13:59:04.962441700 +0100
+@@ -28,7 +28,7 @@
+ 
+ from src.core.event_bus import publish
+ from src.services.learning_event import track_price
+-from src.services.portfolio_discovery import get_active_symbols
++from src.services.portfolio_discovery import get_market_symbols, paper_link_symbols
+ 
+ # V10.13u: Safe logging for exception messages (prevent secret leakage)
+ try:
+@@ -77,7 +77,8 @@
+ 
+ # ── Shared tick dispatcher ────────────────────────────────────────────────────
+ 
+-def _dispatch(sym: str, bid: float, ask: float, bid_qty: float = 0.0, ask_qty: float = 0.0) -> None:
++def _dispatch(sym: str, bid: float, ask: float, bid_qty: float = 0.0, ask_qty: float = 0.0,
++              executable_quote: bool = True) -> None:
+     """Compute OBI, publish price_tick, push into SignalEngine."""
+     if not sym or bid <= 0 or ask <= 0:
+         return
+@@ -139,14 +140,18 @@
+         log.warning(f"[PAPER_UPDATE_ERROR] {e}")
+ 
+     track_price(sym, p)
++    # 2026-12-16 LINK pilot (Codex review r1): a non-executable quote (CoinGecko
++    # midprice proxy) still prices open positions but must not refresh the live
++    # bid/ask cache that gates P0.8+ entries -- so it is published without bid/ask.
++    _quote = {"bid": bid, "ask": ask} if executable_quote else {}
+     publish("price_tick", {"symbol": sym, "price": p, "obi": obi,
+-                           "bid": bid, "ask": ask})  # M1.2: executable quote for shadow recorder
++                           **_quote})  # M1.2: executable quote for shadow recorder
+ 
+     try:
+         from src.services.signal_engine import SIGNAL_ENGINE_ENABLED, push_tick
+         if SIGNAL_ENGINE_ENABLED:
+             push_tick({"symbol": sym, "price": p, "obi": obi,
+-                       "bid": bid, "ask": ask,
++                       **_quote,
+                        "bid_qty": bid_qty, "ask_qty": ask_qty})
+     except Exception as e:
+         log.warning(f"signal_engine push failed: {e}")
+@@ -193,7 +198,7 @@
+ 
+ 
+ def _on_open(ws):
+-    short = "/".join(s.replace("USDT", "") for s in get_active_symbols())
++    short = "/".join(s.replace("USDT", "") for s in get_market_symbols())
+     print(f"📡 MARKET LIVE (WebSocket bookTicker) — {short}")
+ 
+ 
+@@ -350,7 +355,8 @@
+                     p = float(vals.get("usd", 0))
+                     if p > 0:
+                         # No bid/ask from CoinGecko — use midprice with zero spread proxy
+-                        _dispatch(sym=sym, bid=p * 0.9999, ask=p * 1.0001)
++                        _dispatch(sym=sym, bid=p * 0.9999, ask=p * 1.0001,
++                                  executable_quote=sym not in paper_link_symbols())
+                         dispatched += 1
+             if dispatched == 0:
+                 print(f"⚠️  CoinGecko: {len(data)} prices received but 0 dispatched", file=sys.stderr, flush=True)
+@@ -371,7 +377,7 @@
+     Prints source on first successful poll; retries silently on error.
+     """
+     import sys
+-    symbols = get_active_symbols()
++    symbols = get_market_symbols()
+     short   = "/".join(s.replace("USDT", "") for s in symbols)
+ 
+     print(f"📡 Testing Binance REST polling... (symbols={len(symbols)})", file=sys.stderr, flush=True)
+@@ -455,7 +461,7 @@
+         try:
+             print(f"📡 WebSocket attempt #{connection_attempts}...", file=sys.stderr, flush=True)
+             ws = websocket.WebSocketApp(
+-                _stream_url(get_active_symbols()),
++                _stream_url(get_market_symbols()),
+                 on_open    = _on_open,
+                 on_message = _on_message,
+                 on_error   = _on_error,
+--- server_copy/p0_8_plus_live_pipeline.py	2026-12-16 13:38:04.262003600 +0100
++++ deployed/p0_8_plus_live_pipeline.py	2026-12-16 13:39:05.266853600 +0100
+@@ -311,10 +311,12 @@
+             continue
+         for r in results:
+             log.info(
+-                "[P0_8_PLUS_LIVE] %s %s %s regime=%s quote=%s admitted=%s code=%s net_edge=%.2fbps data_age_ms=%d",
++                "[P0_8_PLUS_LIVE] %s %s %s regime=%s quote=%s admitted=%s code=%s net_edge=%.2fbps data_age_ms=%d"
++                " signal_id=%s reason=%r",
+                 r.symbol, r.strategy_id, r.side, r.regime, r.quote_source,
+                 r.evaluation.admitted, r.evaluation.decision_code, r.evaluation.net_expected_edge_bps,
+                 r.evaluation.evaluated_at_ms - r.signal.market_data_event_time_ms,
++                r.signal.signal_id, (r.evaluation.decision_reasons or ("",))[0],
+             )
+             if not r.evaluation.admitted:
+                 continue
+--- server_copy/p0_8_plus_shadow_evaluator.py	2026-12-16 13:38:02.637292500 +0100
++++ deployed/p0_8_plus_shadow_evaluator.py	2026-12-16 13:39:05.263117500 +0100
+@@ -55,6 +55,7 @@
+ from typing import Callable, List, Mapping, Optional, Sequence, Tuple
+ 
+ from src.services import candle_cache_v1
++from src.services.portfolio_discovery import paper_link_symbols
+ from src.services import live_quote_cache_v1
+ from src.services import regime_classifier_v1
+ from src.services import signal_router
+@@ -192,7 +193,7 @@
+ def _env_symbols() -> Tuple[str, ...]:
+     raw = os.getenv("PAPER_P0_8_PLUS_SYMBOLS", "")
+     symbols = tuple(s.strip().upper() for s in raw.split(",") if s.strip())
+-    return symbols if symbols else _DEFAULT_SYMBOLS
++    return symbols or (_DEFAULT_SYMBOLS + paper_link_symbols())
+ 
+ 
+ # 2026-08-18 (_workspace/35_p0_8_plus_evidence_scope_widening.md): the full
+--- server_copy/portfolio_discovery.py	2026-12-16 13:38:00.991514200 +0100
++++ deployed/portfolio_discovery.py	2026-12-16 13:39:05.259838000 +0100
+@@ -1,3 +1,5 @@
++import os
++
+ BASE_SYMBOLS = ["BTCUSDT", "ETHUSDT", "ADAUSDT", "BNBUSDT", "DOTUSDT", "SOLUSDT", "XRPUSDT"]
+ 
+ 
+@@ -11,5 +13,19 @@
+     return list(BASE_SYMBOLS)
+ 
+ 
++def paper_link_symbols() -> tuple[str, ...]:
++    """2026-12-16 PAPER-only LINK pilot (Codex PAPER_LINK_24H). DOT is excluded
++    by its 1-tick spread (>15 bps); LINK adds candidate supply. Default off."""
++    if (os.getenv("PAPER_LINK_FEED_ENABLED") == "1"
++            and os.getenv("TRADING_MODE", "").lower() in ("paper_train", "paper_live")):
++        return ("LINKUSDT",)
++    return ()
++
++
++def get_market_symbols() -> list[str]:
++    """Price-feed symbol set: the fixed set plus any PAPER-only pilot symbols."""
++    return [*get_active_symbols(), *paper_link_symbols()]
++
++
+ if __name__ == "__main__":
+     print(get_active_symbols())
+--- server_copy/signal_generator.py	2026-12-16 13:59:04.746730700 +0100
++++ deployed/signal_generator.py	2026-12-16 13:59:04.964449800 +0100
+@@ -685,6 +685,12 @@
+                 bid=data.get("bid"), ask=data.get("ask"))  # M1.2: executable spread
+     except Exception:
+         pass
++    # 2026-12-16 LINK pilot (Codex review r1): LINK is P0.8+-only. Its ticks still
++    # price open positions and feed observers above, but never legacy signals --
++    # also during a rollback that removes LINK from the P0.8+ evaluator set.
++    from src.services.portfolio_discovery import paper_link_symbols
++    if s in paper_link_symbols():
++        return
+     # 2026-07-09: env-gated symbol blacklist (forward test). Symbol-filter analysis
+     # of the inverted (mean-reversion) strategy showed BNB/XRP have anti-edge while
+     # ETH/ADA/SOL/BTC show DA~62% (95% CI lower bound 54% > 50%). Skip blacklisted
+--- server_copy/signal_router.py	2026-12-16 13:38:03.446625800 +0100
++++ deployed/signal_router.py	2026-12-16 13:39:05.265436300 +0100
+@@ -366,6 +366,12 @@
+             admitted_by_p0 = False
+             p0_code = sc.P0_REJECT_PAPER_LEARNING
+             p0_reason = f"paper_learning invalid_history_or_config error={type(exc).__name__}"
++            tb = exc.__traceback__
++            if tb is not None:
++                while tb.tb_next is not None:
++                    tb = tb.tb_next
++                frame = tb.tb_frame
++                p0_reason += f" site={frame.f_globals.get('__name__', '?')}.{frame.f_code.co_name}:{tb.tb_lineno}"
+ 
+     # 9. Risk guard (§16 step 9). Only actually evaluated if P0 would
+     # otherwise admit -- an already-rejected signal has no need to touch

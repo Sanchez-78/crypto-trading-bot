@@ -1,0 +1,10 @@
+env {'PAPER_PROBE_HOURLY_ENTRIES': '30', 'PAPER_PROBE_DAILY_ENTRIES': '480', 'PAPER_PROBE_SYMBOL_COOLDOWN_S': '60', 'PAPER_LEARNING_CONTROL_FRACTION': '1.0', 'PAPER_MAX_POSITIONS': '50', 'PAPER_MAX_OPEN_POSITIONS': None}
+budget reasons (expanded): {'symbol_cooldown': 15} total 15
+codes (expanded): {'P0_REJECT_PAPER_LEARNING': 131, 'P0_ADMIT_EVIDENCE_COLLECTION': 86, 'REJECT_RISK_DENIED': 75, 'REJECT_NEGATIVE_NET_EDGE': 1}
+cols side/exit: side exit_ts positions loaded 110
+('P0_ADMIT_EVIDENCE_COLLECTION', 'no_open') 86
+('P0_REJECT_PAPER_LEARNING', 'no_open') 40
+('P0_REJECT_PAPER_LEARNING', 'opposite_open') 1
+('P0_REJECT_PAPER_LEARNING', 'same_side_open') 90
+('REJECT_RISK_DENIED', 'opposite_open') 3
+('REJECT_RISK_DENIED', 'same_side_open') 72
