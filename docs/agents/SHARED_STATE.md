@@ -35,7 +35,9 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
   - Timeout Stonkfly zůstává 30 s.
   - Baseline při 180 s (21,7 h): 19,34 vstupu/100 ticků, p99 ticku 63 s.
   - Odhad z logů: +39 % vstupů (horní mez).
-  - 24h vyhodnocení 2026-12-16 ~10:17 UTC na shodných UTC hodinách (11:20→09:05), kritéria v `_workspace/2026-12-15_cooldown60/deploy.md`. Při nesplnění vrátit 180.
+  - **Vyhodnoceno 2026-12-16:** 20,20 vs 19,34 vstupu/100 ticků (+4,4 %, práh +10 % nesplněn). p99 63 s, interrupted 0, outbox neroste, Stonkfly běží.
+    - Rozhodnutí **KEEP_60** (Codex r2 + Gemini): pokyn uživatele nesnižovat PAPER objem má přednost. Drop-in je trvalý. `_workspace/2026-12-15_cooldown60/eval_24h.md`.
+    - Firestore ~9,3k zápisů/den (V5 ~9k + přímé `.add()` ~300) < 20k.
   - Firestore oprava funkčně přijata (21,5 h bez chyby). Denní kvóta se ještě ověří.
 - **Spárovaný test Stonkfly** je preregistrovaný: `_workspace/2026-12-14_stonkfly_paired_test_prereg.md` (≥500 obchodů, ≥100 párů, ≥20 UTC dnů).
 - **Nasazeno 2026-12-10:** Firebase/učení opravy A–C (`LEARNING_STALL` 0×); D/E (export P0.8+ do Firebase) odloženo do přestavby žurnálu.
@@ -46,7 +48,7 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
 ## Otevřené úkoly (pořadí)
 0. Momentum: rozšířené stahování do 2026-11 znovu spuštěno 2026-12-15 07:31 UTC na pokyn uživatele (běží lokálně, PID 30572). Po doběhnutí: Codex rozhodne o mezerách v datech (před výsledky), pak momentum test (dodatek 2) a funding test (jednou, s `--manifest-sha`).
 1. ~~Izolace testů~~ HOTOVO 2026-12-15: celá sada na Windows rc 0, 4715 passed, 0 failed, 0 zápisů do runtime souborů (`_workspace/2026-12-15_test_isolation/`).
-2. 24h vyhodnocení cooldownu 60 s (2026-12-16 ~10:17 UTC) + BTC tag Stonkfly po restartu + denní kvóta Firestore.
+2. Objem omezuje přísun kandidátů (6 symbolů). Offline replay: přidat předem vybraný likvidní pár (cooldown 180, stejné TP/SL a náklady), porovnat kandidáty a vstupy/100 ticků. Rozebrat odmítnutí mimo cooldown (Gemini).
 3. Momentum test → verdikt `INSUFFICIENT`/`STOP`/`GO_FILL_MODEL`.
 4. Žurnál: kompaktní replay + měření růstu SQLite.
 5. Recorder order book/likvidace: preregistrovaný test ~2027-01-11.
@@ -74,3 +76,4 @@ Zapisuje jen **Claude** (Codex = read-only, Gemini nemá přístup k repu). Code
 - 2026-12-15 · Codex · Timeout Stonkfly č. 2 (07:05:55) pravděpodobně způsobila zátěž SSH. Obnova jedním restartem, těžké kontroly jen v omezeném scope, timeout zůstává 30 s · `_workspace/2026-12-15_stonkfly_timeout2/`
 - 2026-12-15 · Codex (Gemini 503) · Cooldown 60 nasadit hned kvůli dřívější obnově Stonkfly. Vyhodnotit po 24 h, ne po 12 h (malá síla testu). Firestore funkčně přijato · `_workspace/2026-12-15_cooldown60/codex_decision_shorten.md`
 - 2026-12-15 · Claude · Nasazeno 09:34:26 UTC (PID 118735). Ověřeno: hodnota 60 v procesu, PAPER, Traceback 0, interrupted 0, pár Stonkfly v 09:35:45 · `_workspace/2026-12-15_cooldown60/deploy.md`
+- 2026-12-16 · Codex r1 `REVERT_180` → Gemini `KEEP_60` → Codex r2 `KEEP_60` (shoda) · Cooldown 60 s: +4,4 % vstupů (práh +10 % nesplněn), bez škody; má přednost pokyn uživatele nesnižovat PAPER objem; drop-in trvalý. Další páka: rozšířit sadu symbolů v offline replayi · `_workspace/2026-12-15_cooldown60/eval_24h.md`
