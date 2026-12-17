@@ -65,3 +65,36 @@
   - Firestore under 20k writes per day, including direct `.add()`;
   - 0 new write errors, `interrupted`, new tracebacks, unexpected restarts and Stonkfly outages.
 - **Otherwise:** roll back as above.
+
+## Kontrola po spuštění (cron se zpozdil, měřeno 2026-12-17 07:04 UTC, tedy +17 h)
+
+PID 783922 běží bez restartu (`NRestarts` 0). Všechny kontroly proběhly read-only v omezeném scope.
+
+**Za celé okno 2026-12-16 13:47 → 2026-12-17 07:00** (`window_17h.txt`):
+
+| Ukazatel | Hodnota |
+|---|---|
+| Ticky | 1 199 |
+| Vstupy P0.8+ | **276** |
+| Vstupy na 100 ticků | **23,02** (u 7 symbolů při 60 s bylo 20,20) |
+| Rozestup ticků | p99 64 s, max 71 s |
+| Traceback / `interrupted` / `TRADES_PAPER_WRITE_FAILED` / `STONKFLY_DISABLED` | 0 / 0 / 0 / 0 |
+| `PAPER_TRADE_SAVED` | 276 |
+
+- **Vstupy podle symbolu:** ETH 54, BTC 43, SOL 42, BNB 39, **LINK 39 (14,1 %)**. Obchoduje se na 7 symbolech, DOT dál 0.
+- Uzavřené obchody podle času vstupu: n 276, průměr −4,72 bps, WR 43,5 %. Trh je jiný než v základním okně, nejde tedy o kauzální srovnání.
+
+**Posledních ~40 min (60 MB syslogu):**
+- LINK měl 13 rozhodnutí: 9 `CONTROL`, 4 `invalid_history_or_config`. Zahrnují `admitted=True` i `quote=live`.
+- Několik přijatých LINK BUY zablokoval exekutor: `[P0_8_PLUS_LIVE_OPEN] ... status=blocked reason=buy_enforcement` (`paper_trade_executor.py:1802`, poměr BUY).
+
+**Nové pole `site=` odhalilo hlavní zdroj nevysvětlených odmítnutí učení:**
+- Rozpad: 42× `site=src.services.paper_source_learning.read_outcomes:389` (`OperationalError`), 1× `:393` a 5× `action=HOLD`.
+- Řádek 389 je `connection.execute(SELECT … FROM closed_trades …)`. Má `timeout=0.2` a 0,5 s deadline v progress handleru.
+- `cache.sqlite` (28 MB, 40 595 řádků) nemá žádný index pro tento dotaz: plán je `SCAN closed_trades` a `USE TEMP B-TREE FOR ORDER BY`.
+- Samostatný read-only běh dotazu trvá 22–35 ms. Selhání tedy působí zámek, tj. zápis bez WAL, nebo soupeření o GIL/CPU v procesu bota. Text výjimky se neloguje.
+- **V tomto okně tato chyba odmítla ~3× víc kandidátů, než kolik bylo vstupů.**
+
+**Závěr:**
+- LINK funguje a přidává vstupy.
+- Další velká páka objemu je spolehlivé čtení historie učení v `read_outcomes`. O ní rozhodne Codex.
