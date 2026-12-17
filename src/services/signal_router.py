@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import math
 import os
+import sqlite3
 import threading
 import time
 from numbers import Real
@@ -372,6 +373,9 @@ def evaluate_signal_for_paper_entry(
                     tb = tb.tb_next
                 frame = tb.tb_frame
                 p0_reason += f" site={frame.f_globals.get('__name__', '?')}.{frame.f_code.co_name}:{tb.tb_lineno}"
+            if isinstance(exc, sqlite3.Error):
+                detail = " ".join(str(exc).split())[:120]
+                p0_reason += f" sqlite={getattr(exc, 'sqlite_errorname', 'UNKNOWN')} detail={detail!r}"
 
     # 9. Risk guard (§16 step 9). Only actually evaluated if P0 would
     # otherwise admit -- an already-rejected signal has no need to touch

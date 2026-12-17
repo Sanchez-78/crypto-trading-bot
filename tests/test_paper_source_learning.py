@@ -205,3 +205,31 @@ def test_missing_or_corrupt_db_is_not_empty_history(tmp_path):
     path.write_bytes(b"not sqlite")
     with pytest.raises(sqlite3.Error):
         policy.read_outcomes(path, context(), as_of_ms=NOW)
+
+
+def test_read_outcomes_progress_handler_is_bounded_but_coarse(monkeypatch, tmp_path):
+    """2026-12-17: 1.0 s deadline checked every 100_000 VM steps (Codex, read_outcomes fix)."""
+    import sqlite3 as real_sqlite3
+    from src.services import paper_source_learning as module
+    db = tmp_path / "cache.sqlite"
+    con = real_sqlite3.connect(db)
+    con.execute("CREATE TABLE closed_trades(trade_id, symbol, side, regime, tp_sl_profile, entry_ts, exit_ts, "
+                "pnl_pct, tags_json, paper_source, learning_source)")
+    con.commit(); con.close()
+    seen = {}
+    real_connect = real_sqlite3.connect
+    class Recorder:
+        def __init__(self, inner): self._inner = inner
+        def set_progress_handler(self, handler, n):
+            seen["n"], seen["handler"] = n, handler
+            return self._inner.set_progress_handler(handler, n)
+        def __getattr__(self, name): return getattr(self._inner, name)
+    monkeypatch.setattr(module.sqlite3, "connect", lambda *a, **k: Recorder(real_connect(*a, **k)))
+    clock = [1000.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    assert module.read_outcomes(db, context(), as_of_ms=NOW) == []
+    assert seen["n"] == 100_000
+    clock[0] = 1000.75
+    assert seen["handler"]() == 0
+    clock[0] = 1001.01
+    assert seen["handler"]() == 1

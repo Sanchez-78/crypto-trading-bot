@@ -1,0 +1,36 @@
+--- server_copy/paper_source_learning.py	2026-12-17 08:09:17.723384700 +0100
++++ deployed/paper_source_learning.py	2026-12-17 08:09:18.637676500 +0100
+@@ -384,8 +384,11 @@
+     connection = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.2)
+     try:
+         connection.execute("PRAGMA query_only=ON")
+-        deadline = time.monotonic() + 0.5
+-        connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
++        # 2026-12-17 (Codex, _workspace/2026-12-17_read_outcomes): 0.5 s checked every
++        # 1000 VM steps interrupted ~3x more candidates than were opened under GIL/CPU
++        # contention (read_outcomes:389). Bounded still, but checked less often.
++        deadline = time.monotonic() + 1.0
++        connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 100_000)
+         rows = connection.execute(
+             "SELECT trade_id,symbol,side,regime,tp_sl_profile,entry_ts,exit_ts,pnl_pct,tags_json "
+             "FROM closed_trades WHERE paper_source=? AND learning_source=? AND exit_ts<=? "
+--- server_copy/signal_router.py	2026-12-17 08:09:18.422580000 +0100
++++ deployed/signal_router.py	2026-12-17 08:09:18.639993600 +0100
+@@ -37,6 +37,7 @@
+ 
+ import math
+ import os
++import sqlite3
+ import threading
+ import time
+ from numbers import Real
+@@ -372,6 +373,9 @@
+                     tb = tb.tb_next
+                 frame = tb.tb_frame
+                 p0_reason += f" site={frame.f_globals.get('__name__', '?')}.{frame.f_code.co_name}:{tb.tb_lineno}"
++            if isinstance(exc, sqlite3.Error):
++                detail = " ".join(str(exc).split())[:120]
++                p0_reason += f" sqlite={getattr(exc, 'sqlite_errorname', 'UNKNOWN')} detail={detail!r}"
+ 
+     # 9. Risk guard (§16 step 9). Only actually evaluated if P0 would
+     # otherwise admit -- an already-rejected signal has no need to touch

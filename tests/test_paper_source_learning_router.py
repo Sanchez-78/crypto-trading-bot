@@ -73,6 +73,21 @@ def test_learner_exception_reason_names_failure_site():
     assert "error=OSError" in reason and "site=" in reason and ".read_outcomes:" in reason
 
 
+def test_learner_sqlite_error_reason_names_sqlite_code():
+    import sqlite3
+    def read_outcomes(_):
+        connection = sqlite3.connect(":memory:")
+        connection.execute("CREATE TABLE t(x)")
+        connection.executemany("INSERT INTO t VALUES (?)", [(i,) for i in range(2000)])
+        connection.set_progress_handler(lambda: 1, 10)
+        connection.execute("SELECT count(*) FROM t a, t b").fetchall()
+    result = run(policy_fn=read_outcomes)
+    assert not result.admitted and result.decision_code == sc.P0_REJECT_PAPER_LEARNING
+    reason = result.decision_reasons[0]
+    assert "error=OperationalError" in reason and ".read_outcomes:" in reason
+    assert "sqlite=SQLITE_INTERRUPT" in reason and "detail='interrupted'" in reason
+
+
 def test_learner_io_error_fails_closed():
     result = run(policy_fn=Mock(side_effect=OSError("unavailable")))
     assert not result.admitted and result.decision_code == sc.P0_REJECT_PAPER_LEARNING
@@ -99,3 +114,38 @@ def test_snapshot_older_schema_still_readable_and_invalid_probability_rejected()
     raw["sources"] = {"source": {"policy_probability": 2}}
     with pytest.raises(ValueError):
         sanitize_metrics(raw, {})
+
+def _schema_db(path):
+    import sqlite3
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE closed_trades(trade_id, symbol, side, regime, tp_sl_profile, entry_ts, exit_ts, "
+                "pnl_pct, tags_json, paper_source, learning_source)")
+    con.commit()
+    return con
+
+
+def _real_reader(db):
+    return lambda _: policy.read_outcomes(db, context(), as_of_ms=NOW)
+
+
+def test_exclusive_lock_through_router_reports_sqlite_busy(tmp_path):
+    db = tmp_path / "cache.sqlite"
+    writer = _schema_db(db)
+    writer.isolation_level = None
+    writer.execute("BEGIN EXCLUSIVE")
+    try:
+        result = run(policy_fn=_real_reader(db))
+    finally:
+        writer.execute("ROLLBACK"); writer.close()
+    assert not result.admitted and result.decision_code == sc.P0_REJECT_PAPER_LEARNING
+    reason = result.decision_reasons[0]
+    assert "sqlite=SQLITE_BUSY" in reason and "site=src.services.paper_source_learning.read_outcomes:" in reason
+
+
+def test_corrupt_db_through_router_reports_sqlite_notadb(tmp_path):
+    db = tmp_path / "cache.sqlite"
+    db.write_bytes(b"not sqlite" * 512)
+    result = run(policy_fn=_real_reader(db))
+    assert not result.admitted and result.decision_code == sc.P0_REJECT_PAPER_LEARNING
+    reason = result.decision_reasons[0]
+    assert "sqlite=SQLITE_NOTADB" in reason and "site=src.services.paper_source_learning.read_outcomes:" in reason

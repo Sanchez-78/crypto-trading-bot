@@ -384,8 +384,11 @@ def read_outcomes(db_path: Path, context: LearningContext, *, as_of_ms: int) -> 
     connection = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.2)
     try:
         connection.execute("PRAGMA query_only=ON")
-        deadline = time.monotonic() + 0.5
-        connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+        # 2026-12-17 (Codex, _workspace/2026-12-17_read_outcomes): 0.5 s checked every
+        # 1000 VM steps interrupted ~3x more candidates than were opened under GIL/CPU
+        # contention (read_outcomes:389). Bounded still, but checked less often.
+        deadline = time.monotonic() + 1.0
+        connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 100_000)
         rows = connection.execute(
             "SELECT trade_id,symbol,side,regime,tp_sl_profile,entry_ts,exit_ts,pnl_pct,tags_json "
             "FROM closed_trades WHERE paper_source=? AND learning_source=? AND exit_ts<=? "
