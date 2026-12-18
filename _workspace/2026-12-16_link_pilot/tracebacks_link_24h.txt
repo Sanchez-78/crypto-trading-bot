@@ -1,0 +1,16 @@
+-rw-r----- 1 syslog adm 1455195968 Dec 18 12:04 /var/log/syslog
+-rw-r----- 1 syslog adm  152076018 Dec 18 00:00 /var/log/syslog.1.gz
+-rw-r----- 1 syslog adm  177175755 Dec 17 00:00 /var/log/syslog.2.gz
+-rw-r----- 1 syslog adm  178600083 Dec 16 00:00 /var/log/syslog.3.gz
+-rw-r----- 1 syslog adm  166962582 Dec 15 00:00 /var/log/syslog.4.gz
+2026-12-17T13:41:06.339704+00:00 ubuntu-4gb-nbg1-1 python3[783922]: Traceback (most recent call last):
+2026-12-17T13:41:06.340790+00:00 ubuntu-4gb-nbg1-1 python3[783922]:   File "/usr/lib/python3.12/asyncio/streams.py", line 415, in __del__
+2026-12-17T13:41:06.413724+00:00 ubuntu-4gb-nbg1-1 python3[783922]:     self.close()
+2026-12-17T13:41:06.413873+00:00 ubuntu-4gb-nbg1-1 python3[783922]:   File "/usr/lib/python3.12/asyncio/streams.py", line 358, in close
+2026-12-17T13:41:06.469781+00:00 ubuntu-4gb-nbg1-1 python3[783922]:     [BULL_EDGE_DIAG] symbol=ETHUSDT regime=BULL_TREND candidate_type=failed reason=edge_generation_failed adx=100.0 ema_fast=1441.15 ema_slow=1441.13 pr
+--
+2026-12-17T13:41:35.727758+00:00 ubuntu-4gb-nbg1-1 python3[783922]:   [CRITICAL] CRASH_DETECTED: Runtime error: Dec 17 13:41:06 ubuntu-4gb-nbg1-1 python3[783922]: Traceback (most recent call last):
+2026-12-17T13:41:35.727853+00:00 ubuntu-4gb-nbg1-1 python3[783922]: [EMERGENCY_MONITOR] Suggested remediation: ['RESTART_SERVICE', 'RESTART_SERVICE_FORCE', 'INSPECT_LOGS']
+2026-12-17T13:41:35.727918+00:00 ubuntu-4gb-nbg1-1 python3[783922]:   RESTART_SERVICE: Service likely crashed; run: systemctl restart cryptomaster
+2026-12-17T13:41:35.727986+00:00 ubuntu-4gb-nbg1-1 python3[783922]:   RESTART_SERVICE_FORCE: Run: systemctl restart cryptomaster.service
+2026-12-17T13:41:35.728049+00:00 ubuntu-4gb-nbg1-1 python3[783922]:   INSPECT_LOGS: Check full traceback and investigate root cause

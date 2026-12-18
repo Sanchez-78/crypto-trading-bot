@@ -17,6 +17,7 @@ Komunikace s uživatelem a reporty: **česky**. Identifikátory a kód: anglicky
     - 2026-12-15 07:05:55 UTC Stonkfly znovu spadl (`TimeoutError`), pravděpodobně kvůli těžké SSH kontrole. Těžké kontroly na serveru proto spouštět jen přes `systemd-run --scope --slice=system.slice -p CPUWeight=10 -p IOWeight=10 nice -n 19 ionice -c3`.
     - 2026-12-15 09:34:26 UTC nasazen `PAPER_PROBE_SYMBOL_COOLDOWN_S=60` (PID 118735); restart zároveň obnovil Stonkfly. 2026-12-16: +4,4 % vstupů/100 ticků; Codex+Gemini rozhodli KEEP_60 (pokyn uživatele nesnižovat objem), drop-in trvalý. Další páka: více symbolů (offline replay), protože objem omezuje přísun kandidátů.
     - 2026-12-16 13:46:54 UTC: pilot PAPER LINK nasazen. DOT blokuje spread 1 ticku, objem omezuje 1 pozice na symbol. Vyhodnocení 2026-12-17 ~13:47 UTC (`_workspace/2026-12-16_link_pilot/deploy.md`).
+    - 2026-12-18: KEEP_LINK (Codex + Gemini), +17,6 % vstupů. Další krok: oprava `read_outcomes` (`_workspace/2026-12-17_read_outcomes/plan.md`), pak test směrového limitu.
     - 2026-12-14 11:20 UTC: oprava Firestore TypeError (`_workspace/2026-12-14_firestore_fix/`).
     - Objem: cooldown 180 s nepomohl (304/den, rozhoduje přísun kandidátů). Další krok podle Codex+Gemini: cooldown 60 s od ~2026-12-15 11:30 UTC, porovnat 24 h vs 24 h.
     - Spárovaný test Stonkfly je preregistrovaný (`_workspace/2026-12-14_stonkfly_paired_test_prereg.md`). Odhad učení: `STOP`, `CONTROL=1` zůstává.
