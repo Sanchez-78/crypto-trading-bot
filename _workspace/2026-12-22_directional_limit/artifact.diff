@@ -1,0 +1,74 @@
+--- server_copy/paper_trade_executor.py	2026-12-22 12:15:20.672961600 +0100
++++ deployed/paper_trade_executor.py	2026-12-22 12:27:28.507446400 +0100
+@@ -43,7 +43,7 @@
+     return value.strip().lower() in ("1", "true", "yes", "on", "y", "t")
+ 
+ 
+-def _enforce_paper_safe_mode() -> None:
++def _enforce_paper_safe_mode() -> bool:
+     """P0.1 (audit 2026-07-16): fail-closed re-validation of trading-mode env.
+ 
+     This module is the PAPER executor and must never run against a real-order
+@@ -78,10 +78,13 @@
+         os.environ["TRADING_MODE"] = "paper_live"
+         os.environ["ENABLE_REAL_ORDERS"] = "0"
+         os.environ["LIVE_TRADING_CONFIRMED"] = "0"
++    return live_indicated
+ 
+ 
+ # P0.1: enforce paper-safe precedence immediately at import, after .env is loaded.
+-_enforce_paper_safe_mode()
++# The result is kept: a process that started with a live indicator never gets the
++# PAPER-only directional-limit exception below, even after the clamp to paper.
++_PAPER_SAFETY_OVERRIDDEN = _enforce_paper_safe_mode()
+ 
+ # V10.49 CRITICAL: Wire learning system into exit handler
+ # Learning instance must be imported and available globally
+@@ -1710,6 +1713,21 @@
+     return None
+ 
+ 
++def _directional_limit_exempt(reason: str, extra: Optional[dict]) -> bool:
++    """PAPER-only exception to the BUY/SELL balance limit for P0.8+ evidence collection."""
++    return (
++        reason == EXPLORE_BUCKET_CAP_BUCKET
++        and (extra or {}).get("explore_bucket") == EXPLORE_BUCKET_CAP_BUCKET
++        # Codex review r1: the bucket used by the position caps must also be P0.8+.
++        and ((extra or {}).get("training_bucket") or (extra or {}).get("explore_bucket")) == EXPLORE_BUCKET_CAP_BUCKET
++        and os.getenv("PAPER_DIRECTIONAL_LIMIT_DISABLED") == "1"
++        and os.getenv("TRADING_MODE", "").strip().lower() in {"paper_train", "paper_live"}
++        and not _PAPER_SAFETY_OVERRIDDEN
++        and not _is_truthy_env(os.getenv("ENABLE_REAL_ORDERS"))
++        and not _is_truthy_env(os.getenv("LIVE_TRADING_CONFIRMED"))
++    )
++
++
+ def open_paper_position(
+     signal: dict,
+     price: float,
+@@ -1797,12 +1815,23 @@
+     if total >= 3:  # Enforce even with small samples
+         buy_ratio = buy_count / max(total, 1)
+         # Force 40/60 minimum for minority side
++        directional_block = None
+         if buy_ratio > 0.65 and side_raw == "BUY":
+             # Too many BUY, REJECT to force SELL
+-            return {"status": "blocked", "reason": "buy_enforcement", "detail": f"BUY={buy_ratio:.0%}"}
++            directional_block = {"status": "blocked", "reason": "buy_enforcement", "detail": f"BUY={buy_ratio:.0%}"}
+         elif buy_ratio < 0.35 and side_raw == "SELL":
+             # Too many SELL, REJECT to force BUY
+-            return {"status": "blocked", "reason": "sell_enforcement", "detail": f"SELL={1-buy_ratio:.0%}"}
++            directional_block = {"status": "blocked", "reason": "sell_enforcement", "detail": f"SELL={1-buy_ratio:.0%}"}
++        if directional_block is not None:
++            # 2026-12-22 PAPER pilot (Codex DESIGN_READY, _workspace/2026-12-22_directional_limit):
++            # P0.8+ evidence collection only, PAPER mode only, explicit flag only.
++            if not _directional_limit_exempt(reason, extra):
++                return directional_block
++            log.info(
++                "[PAPER_DIRECTIONAL_BYPASS] signal_id=%s symbol=%s side=%s reason=%s buy=%d sell=%d",
++                signal.get("trade_id"), signal.get("symbol"), side_raw,
++                directional_block["reason"], buy_count, sell_count,
++            )
+ 
+     if not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
+         # P1.1Y: Throttle spam

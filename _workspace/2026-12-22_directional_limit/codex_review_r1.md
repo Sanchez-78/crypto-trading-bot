@@ -1,0 +1,10 @@
+**`CHANGES_REQUIRED`**
+
+1. **Výjimka a poziční strop používají různá pole.** Výjimka čte `explore_bucket`, zatímco exekutor pro poziční strop používá `training_bucket or explore_bucket`. Ověřil jsem, že při plném bucketu P0.8+ a konfliktních hodnotách projde kandidát směrovou kontrolou a následně i kontrolou stropu pro jiný bucket. Běžná pipeline dnes nastavuje obě pole shodně. Pro výjimku vyžaduj, aby i efektivní bucket byl P0.8+, a přidej regresní test, který při konfliktu očekává `buy_enforcement`. [Výjimka](/C:/Projects/CryptoMaster_srv/src/services/paper_trade_executor.py:1716) · [Efektivní bucket](/C:/Projects/CryptoMaster_srv/src/services/paper_trade_executor.py:1862) · [Mapování pipeline](/C:/Projects/CryptoMaster_srv/src/services/p0_8_plus_live_pipeline.py:190)
+2. **Testy neověřují uložení výsledku bezpečnostní kontroly při importu.** Jeden test nastaví `_PAPER_SAFETY_OVERRIDDEN` ručně, druhý ověří návratovou hodnotu `_enforce_paper_safe_mode()`. Oba by prošly i při zahození návratové hodnoty při importu. Přidej izolovaný test, který začne s příznakem pilotu a živým indikátorem a po skutečném přepnutí na PAPER ověří zachování směrové blokace. [Inicializace](/C:/Projects/CryptoMaster_srv/src/services/paper_trade_executor.py:87) · [Testy](/C:/Projects/CryptoMaster_srv/tests/test_paper_directional_limit.py:78)
+
+Bajtově sedí manifest, předobraz vůči `HEAD` i výsledný soubor vůči pracovnímu stromu. Aplikace diffu v paměti reprodukovala výsledný soubor včetně smíšených konců řádků. Prošlo 1 400 izolovaných porovnání směrové větve. Pytest jsem nespouštěl a log celé sady byl při kontrole prázdný. [Manifest](/C:/Projects/CryptoMaster_srv/_workspace/2026-12-22_directional_limit/MANIFEST.sha256) · [Log sady](/C:/Projects/CryptoMaster_srv/_workspace/2026-12-22_directional_limit/full_suite.txt)
+
+### ZÁPIS_DO_SDÍLENÉ_PAMĚTI
+
+`CHANGES_REQUIRED` · Sjednotit vyhodnocení efektivního bucketu a doplnit regresi konfliktních polí i test zachycení živého indikátoru při importu.

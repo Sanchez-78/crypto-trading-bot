@@ -37,3 +37,10 @@
 - Implementovat Codexův diff a testy (unit + integrace).
 - Codex review.
 - Po `read_outcomes` KEEP a po uzamčení vzorku Stonkfly: čerstvá 24h baseline, pak pilot.
+
+## Implementace (2026-12-22): Codex r2 `APPROVE_CODE`, nenasazeno
+- **Výjimka:** `_directional_limit_exempt()` platí jen pro P0.8+ (`reason`, `explore_bucket` i efektivní bucket), jen s `PAPER_DIRECTIONAL_LIMIT_DISABLED=1`, jen v `paper_train`/`paper_live` a bez živého indikátoru. Indikátor se hlídá i zpětně: pokud byl při importu, výjimka neplatí (`_PAPER_SAFETY_OVERRIDDEN`).
+- **Log:** `[PAPER_DIRECTIONAL_BYPASS]`.
+- **Testy:** `tests/test_paper_directional_limit.py`, 20 passed.
+- **Celá sada r2:** 4 769 passed, 2 failed. Obě selhání jsou v `tests/test_deploy_micro_recorder_script.py` (symlink `StateDirectory` ve skriptu nasazení micro recorderu) a s touto změnou nesouvisejí. Proti 12-17 klesl počet skipů z 30 na 9: zřejmě se změnilo prostředí, takže tyto testy už nejsou přeskočené.
+- **Nasazení:** podmínky výše platí dál. Nasazuje paralelní relace.
