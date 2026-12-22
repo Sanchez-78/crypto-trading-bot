@@ -1,0 +1,34 @@
+columns ['id', 'trade_id', 'symbol', 'entry_ts', 'exit_ts', 'entry_price', 'exit_price', 'pnl_usd', 'pnl_pct', 'win', 'exit_reason', 'regime', 'mfe', 'mae', 'created_at', 'synced_to_firebase', 'side', 'outcome', 'metrics_contract_version', 'mfe_gross_pct', 'mae_gross_pct', 'mfe_gross_bps', 'mae_gross_bps', 'time_to_mfe_ms', 'time_to_mae_ms', 'excursion_policy_version', 'source', 'tp_sl_profile', 'bucket', 'training_bucket', 'explore_bucket', 'paper_source', 'learning_source', 'readiness_eligible', 'real_readiness_eligible', 'paper_learning_only', 'learning_shadow_only', 'tags_json', 'predicted_gross_move_bps', 'predicted_net_edge_bps']
+window last 7 d, closed 2455, dup trade_id 0
+ALL n 2455 mean -7.47±1.04 bps WR 35.0% PF 0.48 sum -18330 maxDD 18699 bps
+-- by paper_source
+   p0_8_plus_evidence_collection: n 2455 mean -7.47±1.04 bps WR 35.0% PF 0.48 sum -18330 maxDD 18699 bps
+-- by learning_source
+   trend_cost_aware_paper_probe_v2: n 1864 mean -7.16±1.21 bps WR 35.1% PF 0.50 sum -13340 maxDD 13604 bps
+   sideways_mean_reversion_paper_probe_v2: n 462 mean -9.42±2.10 bps WR 33.5% PF 0.39 sum -4352 maxDD 4457 bps
+   volatility_breakout_paper_probe_v2: n 129 mean -4.95±5.22 bps WR 39.5% PF 0.68 sum -638 maxDD 774 bps
+-- by symbol
+   BTCUSDT: n 414 mean -6.76±2.42 bps WR 37.9% PF 0.51 sum -2798 maxDD 2798 bps
+   ETHUSDT: n 399 mean -3.28±3.24 bps WR 42.9% PF 0.77 sum -1309 maxDD 1335 bps
+   SOLUSDT: n 353 mean -9.02±2.57 bps WR 33.7% PF 0.40 sum -3185 maxDD 3311 bps
+   ADAUSDT: n 345 mean -9.61±2.88 bps WR 28.7% PF 0.42 sum -3316 maxDD 3516 bps
+   XRPUSDT: n 340 mean -8.88±2.41 bps WR 31.2% PF 0.37 sum -3020 maxDD 3126 bps
+   BNBUSDT: n 327 mean -7.04±2.65 bps WR 36.4% PF 0.47 sum -2302 maxDD 2314 bps
+   LINKUSDT: n 277 mean -8.67±2.62 bps WR 32.1% PF 0.38 sum -2402 maxDD 2476 bps
+-- by regime
+   BULL_TREND: n 976 mean -7.45±1.72 bps WR 32.8% PF 0.49 sum -7276 maxDD 7540 bps
+   BEAR_TREND: n 888 mean -6.83±1.69 bps WR 37.6% PF 0.50 sum -6064 maxDD 6149 bps
+   SIDEWAYS: n 591 mean -8.44±2.01 bps WR 34.9% PF 0.45 sum -4990 maxDD 5095 bps
+-- by side
+   BUY: n 1281 mean -7.36±1.47 bps WR 34.0% PF 0.50 sum -9428 maxDD 9796 bps
+   SELL: n 1174 mean -7.58±1.46 bps WR 36.1% PF 0.47 sum -8903 maxDD 8903 bps
+-- by exit_reason
+   HARD_STOP_STRUCTURAL: n 638 mean -0.49±0.61 bps WR 47.3% PF 0.85 sum -311 maxDD 366 bps
+   TIMEOUT: n 533 mean -8.40±1.10 bps WR 26.1% PF 0.21 sum -4478 maxDD 4478 bps
+   HARD_STOP_VOLATILITY: n 495 mean -36.38±0.44 bps WR 0.0% PF 0.00 sum -18011 maxDD 18011 bps
+   DYNAMIC_TARGET_EXIT: n 305 mean 36.38±2.64 bps WR 100.0% PF inf sum 11096 maxDD 0 bps
+   TREND_INVALIDATED: n 201 mean -16.54±1.06 bps WR 4.0% PF 0.01 sum -3324 maxDD 3324 bps
+   SL: n 177 mean -36.41±1.06 bps WR 0.0% PF 0.00 sum -6444 maxDD 6444 bps
+   TP: n 106 mean 29.64±1.92 bps WR 100.0% PF inf sum 3142 maxDD 0 bps
+hold s p10/p50/p90/max [108, 441, 900, 902]
+closed per UTC day {'12-15': 176, '12-16': 346, '12-17': 376, '12-18': 384, '12-19': 359, '12-20': 312, '12-21': 336, '12-22': 166}
