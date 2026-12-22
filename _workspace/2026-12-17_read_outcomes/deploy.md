@@ -54,3 +54,9 @@ Okno vyhodnocení: 2026-12-22 10:51 → 12-23 10:51 UTC.
 - Výstup: `/root/ro_eval/{window,extra,misc}_fix_24h.txt` a `done.txt`.
 - Běží omezeně (CPUWeight=10, IOWeight=10, nice 19, ionice idle).
 - Rozhodne Codex + Gemini podle pravidla výše.
+
+## Doplněk ke KEEP pravidlu (2026-12-22, nález paralelní relace, ověřeno)
+- Interní strop V5 zápisů je **10 000/den** (`src/services/v5_legacy_bridge/config.py:30`, `V5_ACTIVE_HARD_WRITES_CAP_PER_DAY`), ne 20 000 (limit Firebase).
+- Dnešní stav je ~9,0–9,1k/den. Z toho ~8,3k jsou periodické zápisy (DASHBOARD_PUBLISH, READINESS, QUOTA_STATE) a ~680 obchodní.
+- Nad stropem `firebase_writer` přesměruje open/close do outboxu. Nic se neztratí, jen se zpozdí. Vstupy strop neblokuje.
+- **Do vyhodnocení se proto přidává kritérium `writes_used` ≤ 10 000 za každý den v okně.** Při překročení jde o provozní nález (zpoždění zápisů, růst outboxu), který posoudí Codex. Automaticky rollback nespouští, pokud outbox po okně zase neklesne.
