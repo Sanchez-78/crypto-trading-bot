@@ -1,0 +1,318 @@
+--- server_copy/p0_8_plus_live_pipeline.py	2026-12-22 12:52:56.967716800 +0100
++++ deployed/p0_8_plus_live_pipeline.py	2026-12-22 13:14:36.594924300 +0100
+@@ -74,6 +74,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import json
+ import math
+ import os
+ import threading
+@@ -83,6 +84,7 @@
+ from src.services import candle_cache_v1
+ from src.services import live_quote_cache_v1
+ from src.services import p0_8_plus_shadow_evaluator as live_evaluator
++from src.services import strategy_contracts as sc
+ from src.services.p0_8_plus_shadow_evaluator import (
+     CandidateEvaluation,
+     _env_symbols,
+@@ -236,7 +238,7 @@
+     return signal, extra
+ 
+ 
+-def _revalidate_paper_probe(candidate, quote, *, now_ms: int):
++def _revalidate_paper_probe(candidate, quote, *, now_ms: int, edge_out: Optional[list] = None):
+     """Final budget/cost check in the sole entry owner, immediately before open."""
+     from dataclasses import replace
+     import math
+@@ -267,12 +269,107 @@
+         expected_horizon_seconds=float(signal.expected_horizon_seconds),
+         uncertainty_buffer_bps=signal.uncertainty_buffer_bps,
+     )
++    if edge_out is not None:
++        edge_out.append(edge)
+     if not learning.probe_cost_allowed(signal, edge):
+         raise ValueError("paper_probe_final_cost_budget")
+     return replace(candidate, evaluation=replace(candidate.evaluation,
+         expected_cost_bps=edge.all_in_cost_bps, net_expected_edge_bps=edge.net_expected_edge_bps))
+ 
+ 
++DECISION_LOG_PREFIX = "[P0_DECISION_RECORD]"
++
++
++def _decision_log_enabled() -> bool:
++    """P1 step 1 (2026-12-22, _workspace/2026-12-22_p1_decision_log): one local JSON
++    record per candidate. Off unless PAPER_P0_DECISION_LOG_ENABLED=1; no Firestore."""
++    return os.getenv("PAPER_P0_DECISION_LOG_ENABLED", "").strip() == "1"
++
++
++_ROUTER_PLACEHOLDER_CODES = frozenset({
++    sc.REJECT_SHADOW_ONLY, sc.REJECT_UNKNOWN_STRATEGY, sc.REJECT_STRATEGY_DISABLED,
++    sc.REJECT_SIGNAL_SCHEMA, sc.REJECT_STALE_MARKET_DATA, sc.REJECT_COST_UNAVAILABLE,
++})
++
++
++def _cost_breakdown(edge) -> Optional[dict]:
++    if edge is None:
++        return None
++    c = edge.cost
++    return {
++        "total_bps": edge.all_in_cost_bps,
++        "net_bps": edge.net_expected_edge_bps,
++        "fee_bps": c.entry_fee_bps + c.expected_exit_fee_bps,
++        "spread_bps": c.entry_spread_cost_bps + c.expected_exit_spread_cost_bps,
++        "slippage_bps": c.expected_entry_slippage_bps + c.expected_exit_slippage_bps,
++        "latency_bps": c.latency_adverse_move_bps,
++        "funding_bps": None,  # the final probe check gets no funding data
++    }
++
++
++def _finite(value):
++    if isinstance(value, float) and not math.isfinite(value):
++        return None
++    if isinstance(value, dict):
++        return {k: _finite(v) for k, v in value.items()}
++    return value
++
++
++def _decision_record(original: CandidateEvaluation, state: dict,
++                     *, processing_time_ms: int) -> str:
++    """Deterministic JSON for one candidate; only processing_time_ms depends on the clock."""
++    sig, ev = original.signal, original.evaluation
++    # signal_router._reject() fills cost/net with 0.0 placeholders for these codes.
++    placeholder = not ev.admitted and ev.decision_code in _ROUTER_PLACEHOLDER_CODES
++    record = {
++        "experiment_id": "p0_8_plus_live",
++        "decision_id": sig.signal_id,
++        "signal_id": sig.signal_id,
++        "strategy_id": original.strategy_id,
++        "strategy_version": sig.strategy_version,
++        "symbol": original.symbol,
++        "side": original.side,
++        "regime": original.regime,
++        "learning_source": sig.learning_source,
++        "model_version": (ev.learning_metadata or {}).get("policy_version"),
++        "event_time_ms": sig.generated_event_time_ms,
++        "candle_time_ms": sig.market_data_event_time_ms,
++        "evaluated_at_ms": ev.evaluated_at_ms,
++        "data_age_ms": ev.evaluated_at_ms - sig.market_data_event_time_ms,
++        "processing_time_ms": processing_time_ms,
++        "quote_source": original.quote_source,
++        "quote_age_ms": state.get("quote_age_ms"),
++        "decision": ev.decision_code,
++        "first_reason": (ev.decision_reasons or (None,))[0],
++        "admitted": ev.admitted,
++        "predicted_gross_bps": ev.gross_expected_move_bps,
++        "expected_cost_bps": None if placeholder else ev.expected_cost_bps,
++        "expected_net_bps": None if placeholder else ev.net_expected_edge_bps,
++        "uncertainty_bps": ev.uncertainty_buffer_bps,
++        "final_cost": _cost_breakdown(state.get("edge")),
++        "executor_state": state.get("executor_state"),
++        "executor_reason": state.get("executor_reason"),
++        "executor_stage": state.get("executor_stage"),
++        "trade_id": state.get("trade_id"),
++        "entry_price": state.get("entry_price"),
++    }
++    return json.dumps(_finite(record), sort_keys=True, allow_nan=False, separators=(",", ":"))
++
++
++def _record_clock_ms() -> int:
++    return int(time.time() * 1000)
++
++
++def _emit_decision_records(records) -> None:
++    processing_time_ms = _record_clock_ms()
++    for original, state in records:
++        try:
++            log.info("%s %s", DECISION_LOG_PREFIX,
++                     _decision_record(original, state, processing_time_ms=processing_time_ms))
++        except Exception as exc:  # logging must never block a tick
++            log.debug("[P0_DECISION_RECORD_ERROR] type=%s", type(exc).__name__)
++
++
+ def run_live_tick(
+     symbols: Optional[Sequence[str]] = None,
+     *,
+@@ -303,6 +400,7 @@
+     syms = tuple(symbols) if symbols is not None else _env_symbols()
+     ensure_registered(syms)
+     opened: List[dict] = []
++    decision_records: Optional[list] = [] if _decision_log_enabled() else None
+     for symbol in syms:
+         try:
+             results = evaluate_symbol(symbol, cache=cache)
+@@ -310,74 +408,108 @@
+             log.warning("[P0_8_PLUS_LIVE] evaluate_symbol failed for %s: %r", symbol, exc)
+             continue
+         for r in results:
+-            log.info(
+-                "[P0_8_PLUS_LIVE] %s %s %s regime=%s quote=%s admitted=%s code=%s net_edge=%.2fbps data_age_ms=%d"
+-                " signal_id=%s reason=%r",
+-                r.symbol, r.strategy_id, r.side, r.regime, r.quote_source,
+-                r.evaluation.admitted, r.evaluation.decision_code, r.evaluation.net_expected_edge_bps,
+-                r.evaluation.evaluated_at_ms - r.signal.market_data_event_time_ms,
+-                r.signal.signal_id, (r.evaluation.decision_reasons or ("",))[0],
+-            )
+-            if not r.evaluation.admitted:
+-                continue
+-            if r.quote_source != "live":
+-                # A synthetic candle-close spread is good enough for shadow
+-                # logging but not for committing paper capital -- see
+-                # module docstring's "Real-price requirement".
+-                log.info(
+-                    "[P0_8_PLUS_LIVE_SKIP] %s %s admitted but quote_source=synthetic -- "
+-                    "waiting for a real quote, not opening",
+-                    r.symbol, r.strategy_id,
+-                )
+-                continue
+-            # 2026-08-17 (trading-safety-agent review, _workspace/33): the
+-            # evaluated CandidateEvaluation only records that a live quote
+-            # WAS used for the cost gate (r.quote_source) -- it does not
+-            # carry the quote itself. r.signal.reference_price is always
+-            # the strategy's candle-close reference, even when
+-            # quote_source=="live", which would silently commit paper
+-            # capital at a stale/approximate price despite the "live" gate
+-            # above. Re-fetch the same live quote and cross it properly
+-            # (long crosses the ask, short crosses the bid -- same §15A.2
+-            # convention the shadow evaluator's synthetic fallback already
+-            # follows) so the price actually booked matches what the "live"
+-            # label promises.
+-            live_quote = live_quote_cache_v1.get_last_quote(r.symbol, max_age_s=live_evaluator.QUOTE_MAX_AGE_S)
+-            if live_quote is None:
+-                # Aged out between evaluate_symbol()'s check and here (race,
+-                # expected to be rare given the calls are back-to-back) --
+-                # fail closed rather than fall back to the candle close.
+-                log.info(
+-                    "[P0_8_PLUS_LIVE_SKIP] %s %s live quote aged out between evaluation and open -- not opening",
+-                    r.symbol, r.strategy_id,
+-                )
+-                continue
+-            price = live_quote.ask if _normalize_side(r.side) == "BUY" else live_quote.bid
++            original = r
++            state: dict = {"executor_state": None}
+             try:
+-                if r.evaluation.learning_metadata.get("neural_version"):
+-                    from src.services.paper_neural_context import FIELDS, revalidate
+-                    revalidate({key: r.evaluation.learning_metadata[key] for key in FIELDS},
+-                               quote=live_quote, now_ms=int(time.time() * 1000))
+-                r = _revalidate_paper_probe(r, live_quote, now_ms=int(time.time() * 1000))
+-                signal_dict, extra = _map_to_legacy_signal(r, price)
+-                result = open_paper_position(
+-                    signal_dict, price, time.time(),
+-                    reason="P0_8_PLUS_EVIDENCE_COLLECTION",
+-                    extra=extra,
+-                )
+-                log.warning(
+-                    "[P0_8_PLUS_LIVE_OPEN] %s %s strategy=%s status=%s reason=%s",
+-                    r.symbol, r.side, r.strategy_id,
+-                    result.get("status"), result.get("reason"),
+-                )
+-                if result.get("status") == "opened":
+-                    opened.append(result)
+-            except Exception as exc:
+-                log.warning(
+-                    "[P0_8_PLUS_LIVE] open_paper_position failed for %s/%s: %r",
+-                    symbol, r.strategy_id, exc,
++                log.info(
++                    "[P0_8_PLUS_LIVE] %s %s %s regime=%s quote=%s admitted=%s code=%s net_edge=%.2fbps data_age_ms=%d"
++                    " signal_id=%s reason=%r",
++                    r.symbol, r.strategy_id, r.side, r.regime, r.quote_source,
++                    r.evaluation.admitted, r.evaluation.decision_code, r.evaluation.net_expected_edge_bps,
++                    r.evaluation.evaluated_at_ms - r.signal.market_data_event_time_ms,
++                    r.signal.signal_id, (r.evaluation.decision_reasons or ("",))[0],
+                 )
+-                continue
++                if not r.evaluation.admitted:
++                    state.update(executor_state="blocked", executor_reason="router_rejected")
++                    continue
++                if r.quote_source != "live":
++                    state.update(executor_state="blocked", executor_reason="synthetic_quote")
++                    # A synthetic candle-close spread is good enough for shadow
++                    # logging but not for committing paper capital -- see
++                    # module docstring's "Real-price requirement".
++                    log.info(
++                        "[P0_8_PLUS_LIVE_SKIP] %s %s admitted but quote_source=synthetic -- "
++                        "waiting for a real quote, not opening",
++                        r.symbol, r.strategy_id,
++                    )
++                    continue
++                # 2026-08-17 (trading-safety-agent review, _workspace/33): the
++                # evaluated CandidateEvaluation only records that a live quote
++                # WAS used for the cost gate (r.quote_source) -- it does not
++                # carry the quote itself. r.signal.reference_price is always
++                # the strategy's candle-close reference, even when
++                # quote_source=="live", which would silently commit paper
++                # capital at a stale/approximate price despite the "live" gate
++                # above. Re-fetch the same live quote and cross it properly
++                # (long crosses the ask, short crosses the bid -- same §15A.2
++                # convention the shadow evaluator's synthetic fallback already
++                # follows) so the price actually booked matches what the "live"
++                # label promises.
++                live_quote = live_quote_cache_v1.get_last_quote(r.symbol, max_age_s=live_evaluator.QUOTE_MAX_AGE_S)
++                if live_quote is None:
++                    state.update(executor_state="stale_quote", executor_reason="live_quote_unavailable")
++                    # Aged out between evaluate_symbol()'s check and here (race,
++                    # expected to be rare given the calls are back-to-back) --
++                    # fail closed rather than fall back to the candle close.
++                    log.info(
++                        "[P0_8_PLUS_LIVE_SKIP] %s %s live quote aged out between evaluation and open -- not opening",
++                        r.symbol, r.strategy_id,
++                    )
++                    continue
++                price = live_quote.ask if _normalize_side(r.side) == "BUY" else live_quote.bid
++                try:
++                    state["executor_stage"] = "neural_revalidate"
++                    if r.evaluation.learning_metadata.get("neural_version"):
++                        from src.services.paper_neural_context import FIELDS, revalidate
++                        revalidate({key: r.evaluation.learning_metadata[key] for key in FIELDS},
++                                   quote=live_quote, now_ms=int(time.time() * 1000))
++                    state["executor_stage"] = "probe_revalidate"
++                    probe_now_ms = int(time.time() * 1000)
++                    if decision_records is not None:
++                        received = getattr(live_quote, "received_at_s", None)
++                        if type(received) in (float, int) and math.isfinite(received):
++                            state["quote_age_ms"] = probe_now_ms - int(received * 1000)
++                    edge_out: Optional[list] = [] if decision_records is not None else None
++                    try:
++                        if edge_out is None:  # flag off: identical call to before
++                            r = _revalidate_paper_probe(r, live_quote, now_ms=probe_now_ms)
++                        else:
++                            r = _revalidate_paper_probe(r, live_quote, now_ms=probe_now_ms, edge_out=edge_out)
++                    finally:
++                        if edge_out:
++                            state["edge"] = edge_out[-1]
++                    state["executor_stage"] = "map"
++                    signal_dict, extra = _map_to_legacy_signal(r, price)
++                    state["executor_stage"] = "open"
++                    result = open_paper_position(
++                        signal_dict, price, time.time(),
++                        reason="P0_8_PLUS_EVIDENCE_COLLECTION",
++                        extra=extra,
++                    )
++                    state.update(executor_state=result.get("status"), executor_reason=result.get("reason"),
++                                 executor_stage=None)
++                    if result.get("status") == "opened":
++                        state.update(trade_id=result.get("trade_id"), entry_price=price)
++                    log.warning(
++                        "[P0_8_PLUS_LIVE_OPEN] %s %s strategy=%s status=%s reason=%s",
++                        r.symbol, r.side, r.strategy_id,
++                        result.get("status"), result.get("reason"),
++                    )
++                    if result.get("status") == "opened":
++                        opened.append(result)
++                except Exception as exc:
++                    if state.get("executor_state") is None:
++                        state.update(executor_state="exception", executor_reason=type(exc).__name__)
++                    log.warning(
++                        "[P0_8_PLUS_LIVE] open_paper_position failed for %s/%s: %r",
++                        symbol, r.strategy_id, exc,
++                    )
++                    continue
++            finally:
++                if decision_records is not None:
++                    decision_records.append((original, state))
++    if decision_records:
++        _emit_decision_records(decision_records)
+     # 2026-08-17 (found during the first post-enable monitoring cycle,
+     # _workspace/33_p0_8_plus_live_wiring.md): the shadow evaluator's
+     # run_shadow_tick() logs a "tick complete" summary even on 0 candidates

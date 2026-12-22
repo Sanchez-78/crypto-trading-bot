@@ -498,3 +498,232 @@ def isolate_trade_outbox(tmp_path, monkeypatch):
         return connect(database, *args, **kwargs)
 
     monkeypatch.setattr(sqlite3, "connect", isolated_connect)
+
+
+# ---------------------------------------------------------------------------
+# P1 step 1 (2026-12-22): [P0_DECISION_RECORD] local decision log
+# ---------------------------------------------------------------------------
+
+import json as _json
+
+
+def _decision_candidate(signal_id, *, admitted=True, quote_source="live", symbol="ETHUSDT"):
+    c = _candidate(admitted=admitted, quote_source=quote_source, symbol=symbol)
+    return replace(c, signal=replace(c.signal, signal_id=signal_id),
+                   evaluation=replace(c.evaluation, signal_id=signal_id))
+
+
+def _records(caplog):
+    out = []
+    for rec in caplog.records:
+        msg = rec.getMessage()
+        if msg.startswith(live.DECISION_LOG_PREFIX + " "):
+            out.append(_json.loads(msg[len(live.DECISION_LOG_PREFIX) + 1:]))
+    return out
+
+
+def _run_mixed_tick(monkeypatch, caplog, *, enabled=True, clock=1_700_000_100.0):
+    if enabled:
+        monkeypatch.setenv("PAPER_P0_DECISION_LOG_ENABLED", "1")
+    else:
+        monkeypatch.delenv("PAPER_P0_DECISION_LOG_ENABLED", raising=False)
+    cands = [
+        _decision_candidate("rej", admitted=False),
+        _decision_candidate("syn", quote_source="synthetic"),
+        _decision_candidate("stale"),
+        _decision_candidate("open"),
+        _decision_candidate("boom"),
+        _decision_candidate("open"),  # repeated signal_id stays a separate attempt
+    ]
+    quotes = [None, _quote(), _quote(), _quote()]  # stale, open, boom, open
+    results = [{"status": "opened", "trade_id": "t1"}, RuntimeError("boom"),
+               {"status": "blocked", "reason": "buy_enforcement"}]
+
+    def fake_open(*_a, **_k):
+        res = results.pop(0)
+        if isinstance(res, Exception):
+            raise res
+        return res
+
+    with patch.object(live, "evaluate_symbol", return_value=cands), \
+         patch.object(live, "ensure_registered"), \
+         patch.object(live.live_quote_cache_v1, "ensure_subscribed"), \
+         patch.object(live.live_quote_cache_v1, "get_last_quote", side_effect=quotes), \
+         patch.object(live.time, "time", return_value=clock), \
+         patch("src.services.paper_trade_executor.open_paper_position", side_effect=fake_open) as mock_open, \
+         caplog.at_level("INFO", logger=live.__name__):
+        opened = live.run_live_tick(symbols=["ETHUSDT"])
+    return opened, mock_open, _records(caplog)
+
+
+def test_decision_log_off_by_default_and_same_behaviour(monkeypatch, caplog):
+    opened_off, open_off, recs_off = _run_mixed_tick(monkeypatch, caplog, enabled=False)
+    caplog.clear()
+    opened_on, open_on, recs_on = _run_mixed_tick(monkeypatch, caplog, enabled=True)
+    assert recs_off == []
+    assert opened_off == opened_on == [{"status": "opened", "trade_id": "t1"}]
+    assert open_off.call_count == open_on.call_count == 3
+    assert [c.args[0] for c in open_off.call_args_list] == [c.args[0] for c in open_on.call_args_list]
+
+
+def test_decision_log_one_record_per_candidate_with_final_state(monkeypatch, caplog):
+    _, _, recs = _run_mixed_tick(monkeypatch, caplog)
+    assert [r["signal_id"] for r in recs] == ["rej", "syn", "stale", "open", "boom", "open"]
+    states = [(r["executor_state"], r["executor_reason"]) for r in recs]
+    assert states == [
+        ("blocked", "router_rejected"),
+        ("blocked", "synthetic_quote"),
+        ("stale_quote", "live_quote_unavailable"),
+        ("opened", None),
+        ("exception", "RuntimeError"),
+        ("blocked", "buy_enforcement"),
+    ]
+    assert recs[3]["trade_id"] == "t1" and recs[3]["entry_price"] == 2001.0
+    assert recs[4]["executor_stage"] == "open"
+    assert all(r["experiment_id"] == "p0_8_plus_live" for r in recs)
+    assert recs[3]["quote_age_ms"] == int(1_700_000_100.0 * 1000)  # _quote() received_at_s=0.0
+    assert recs[0]["quote_age_ms"] is None
+    assert recs[3]["final_cost"] is None  # non-probe source: no final cost check ran
+
+
+def test_decision_log_router_placeholder_costs_are_null(monkeypatch, caplog):
+    monkeypatch.setenv("PAPER_P0_DECISION_LOG_ENABLED", "1")
+    c = _decision_candidate("ph", admitted=False)
+    c = replace(c, evaluation=replace(c.evaluation, expected_cost_bps=0.0, net_expected_edge_bps=0.0,
+                                      decision_code=sc.REJECT_UNKNOWN_STRATEGY))
+    real = _decision_candidate("neg", admitted=False)  # computed cost keeps its numbers
+    real = replace(real, evaluation=replace(real.evaluation, decision_code=sc.REJECT_NEGATIVE_NET_EDGE,
+                                            net_expected_edge_bps=-4.0))
+    with patch.object(live, "evaluate_symbol", return_value=[c, real]), \
+         patch.object(live, "ensure_registered"), \
+         patch.object(live.live_quote_cache_v1, "ensure_subscribed"), \
+         caplog.at_level("INFO", logger=live.__name__):
+        live.run_live_tick(symbols=["ETHUSDT"])
+    rec, neg = _records(caplog)
+    assert rec["expected_cost_bps"] is None and rec["expected_net_bps"] is None
+    assert rec["predicted_gross_bps"] == 30.0 and rec["decision"] == "REJECT_UNKNOWN_STRATEGY"
+    assert neg["expected_cost_bps"] == 8.0 and neg["expected_net_bps"] == -4.0
+
+
+def test_decision_log_replay_is_deterministic_except_processing_time(monkeypatch, caplog):
+    """Same inputs and decision clock; only the emission clock differs."""
+    monkeypatch.setattr(live, "_record_clock_ms", lambda: 111)
+    _, _, first = _run_mixed_tick(monkeypatch, caplog)
+    caplog.clear()
+    monkeypatch.setattr(live, "_record_clock_ms", lambda: 222)
+    _, _, second = _run_mixed_tick(monkeypatch, caplog)
+    assert {r["processing_time_ms"] for r in first} == {111}
+    assert {r["processing_time_ms"] for r in second} == {222}
+    strip = lambda rs: [{k: v for k, v in r.items() if k != "processing_time_ms"} for r in rs]
+    assert strip(first) == strip(second)
+
+
+def test_decision_log_failure_never_blocks_tick_or_other_records(monkeypatch, caplog):
+    real = live._decision_record
+    calls = {"n": 0}
+
+    def flaky(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ValueError("serialization")
+        return real(*a, **k)
+
+    monkeypatch.setattr(live, "_decision_record", flaky)
+    opened, _, recs = _run_mixed_tick(monkeypatch, caplog)
+    assert opened == [{"status": "opened", "trade_id": "t1"}]
+    assert [r["signal_id"] for r in recs] == ["syn", "stale", "open", "boom", "open"]
+
+
+def test_decision_record_non_finite_numbers_become_null():
+    c = _decision_candidate("nan")
+    c = replace(c, evaluation=replace(c.evaluation, net_expected_edge_bps=float("nan")))
+    rec = _json.loads(live._decision_record(c, {"executor_state": "blocked"}, processing_time_ms=1))
+    assert rec["expected_net_bps"] is None
+
+
+class _FakeCost:
+    entry_fee_bps = 5.0
+    expected_exit_fee_bps = 5.0
+    entry_spread_cost_bps = 1.0
+    expected_exit_spread_cost_bps = 1.0
+    expected_entry_slippage_bps = 0.5
+    expected_exit_slippage_bps = 0.5
+    expected_funding_bps = 0.0
+    latency_adverse_move_bps = 0.25
+
+
+class _FakeEdge:
+    cost = _FakeCost()
+    all_in_cost_bps = 13.25
+    net_expected_edge_bps = -2.0
+
+
+def _single_tick(monkeypatch, caplog, candidate, **patches):
+    monkeypatch.setenv("PAPER_P0_DECISION_LOG_ENABLED", "1")
+    with patch.object(live, "evaluate_symbol", return_value=[candidate]), \
+         patch.object(live, "ensure_registered"), \
+         patch.object(live.live_quote_cache_v1, "ensure_subscribed"), \
+         patch.object(live.live_quote_cache_v1, "get_last_quote", return_value=_quote()), \
+         patch.object(live.time, "time", return_value=1_700_000_100.0), \
+         patch("src.services.paper_trade_executor.open_paper_position",
+               side_effect=patches.pop("open_side_effect", None),
+               return_value={"status": "opened", "trade_id": "t9"}) as mock_open, \
+         caplog.at_level("INFO", logger=live.__name__):
+        for name, value in patches.items():
+            monkeypatch.setattr(live, name, value)
+        opened = live.run_live_tick(symbols=["ETHUSDT"])
+    (rec,) = _records(caplog)
+    return opened, mock_open, rec
+
+
+def test_decision_log_records_probe_final_cost_even_when_probe_rejects(monkeypatch, caplog):
+    def probe(r, q, *, now_ms, edge_out=None):
+        assert edge_out is not None
+        edge_out.append(_FakeEdge())
+        raise ValueError("paper_probe_final_cost_budget")
+
+    opened, mock_open, rec = _single_tick(monkeypatch, caplog, _decision_candidate("p"),
+                                          _revalidate_paper_probe=probe)
+    assert opened == [] and not mock_open.called
+    assert (rec["executor_state"], rec["executor_reason"], rec["executor_stage"]) == \
+        ("exception", "ValueError", "probe_revalidate")
+    assert rec["final_cost"] == {"total_bps": 13.25, "net_bps": -2.0, "fee_bps": 10.0, "spread_bps": 2.0,
+                                 "slippage_bps": 1.0, "latency_bps": 0.25, "funding_bps": None}
+
+
+def test_probe_called_without_edge_out_when_flag_off(monkeypatch):
+    monkeypatch.delenv("PAPER_P0_DECISION_LOG_ENABLED", raising=False)
+    seen = []
+    with patch.object(live, "evaluate_symbol", return_value=[_decision_candidate("p")]), \
+         patch.object(live, "ensure_registered"), \
+         patch.object(live.live_quote_cache_v1, "ensure_subscribed"), \
+         patch.object(live.live_quote_cache_v1, "get_last_quote", return_value=_quote()), \
+         patch.object(live, "_revalidate_paper_probe", side_effect=lambda r, q, now_ms: seen.append(now_ms) or r), \
+         patch("src.services.paper_trade_executor.open_paper_position", return_value={"status": "opened"}):
+        assert live.run_live_tick(symbols=["ETHUSDT"]) == [{"status": "opened"}]
+    assert len(seen) == 1
+
+
+def test_decision_log_map_stage_exception(monkeypatch, caplog):
+    def bad_map(*_a, **_k):
+        raise KeyError("x")
+
+    _, mock_open, rec = _single_tick(monkeypatch, caplog, _decision_candidate("m"), _map_to_legacy_signal=bad_map)
+    assert not mock_open.called
+    assert (rec["executor_state"], rec["executor_reason"], rec["executor_stage"]) == ("exception", "KeyError", "map")
+
+
+def test_decision_log_keeps_executor_state_on_exception_after_open(monkeypatch, caplog):
+    class Result(dict):
+        calls = 0
+
+        def get(self, key, default=None):
+            Result.calls += 1
+            if Result.calls == 3:  # after state captured, before opened.append
+                raise RuntimeError("post-open")
+            return super().get(key, default)
+
+    opened, mock_open, rec = _single_tick(monkeypatch, caplog, _decision_candidate("o"),
+                                          open_side_effect=lambda *a, **k: Result(status="opened", trade_id="t9"))
+    assert mock_open.called and opened == []
+    assert rec["executor_state"] == "opened" and rec["executor_stage"] is None

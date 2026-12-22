@@ -1,0 +1,113 @@
+--- server_copy/main.py	2026-12-22 12:47:00.557021300 +0100
++++ deployed/main.py	2026-12-22 13:33:06.218560600 +0100
+@@ -199,6 +199,30 @@
+ DASHBOARD_SNAPSHOT_INTERVAL = 30  # Publish dashboard_snapshot/latest every 30s (mobile dashboard)
+ SIGNAL_SUMMARY_INTERVAL = 60      # Publish signal_summary/latest every 60s (signal log)
+ 
++
++def v5_periodic_interval_s(raw=None) -> int:
++    """2026-12-22 (Codex + Gemini, _workspace/2026-12-22_v5_cadence): cadence of the three
++    periodic V5 documents (v5_dashboard, v5_readiness, v5_quota), which no Android screen reads.
++    PAPER_V5_PERIODIC_INTERVAL_S snaps to the 30 s branch grid: <45 -> 30, >=45 -> 60;
++    missing/invalid keeps the old 30 s."""
++    raw = os.getenv("PAPER_V5_PERIODIC_INTERVAL_S", "30") if raw is None else raw
++    try:
++        value = int(str(raw).strip())
++    except ValueError:
++        logging.warning("[V5_BRIDGE_INTERVAL_INVALID] Using 30 s")
++        return DASHBOARD_SNAPSHOT_INTERVAL
++    return 60 if value >= 45 else DASHBOARD_SNAPSHOT_INTERVAL
++
++
++def v5_periodic_due(passes_since_publish, interval_s: int) -> bool:
++    """Counts passes of the 30 s branch instead of comparing clocks, so snapshot-duration
++    jitter cannot stretch 60 s to 90 s (Codex r1, Gemini r2). None = not yet published;
++    the counter is reset only when publish_metrics() returns True (every document written
++    or queued), so a failure or a False return retries on the next pass."""
++    if passes_since_publish is None:
++        return True
++    return passes_since_publish + 1 >= interval_s // DASHBOARD_SNAPSHOT_INTERVAL
++
+ # ────────────────────────────────────────────────────────────────────────────
+ # PATCH 3.1: Renderer Lock — Atomic rendering with deduplication
+ # ────────────────────────────────────────────────────────────────────────────
+@@ -1724,6 +1748,9 @@
+     from src.services.stonkfly.runtime import initialize as initialize_stonkfly
+     initialize_stonkfly()
+ 
++    v5_interval_s = v5_periodic_interval_s()
++    v5_passes_since_publish = None
++
+     while True:
+         time.sleep(10)
+         from src.services.firebase_client import refresh_quota_snapshot
+@@ -2086,10 +2113,14 @@
+                 logging.warning("[DASHBOARD_SNAPSHOT_PUBLISH_ERROR] type=%s err=%s", type(_dbs_e).__name__, str(_dbs_e)[:100])
+ 
+             # V5 Legacy Bridge: Publish metrics and flush outbox (Phase 4 hook)
++            # Publication follows v5_interval_s; the outbox flush stays in this 30 s branch.
++            v5_bridge = None
+             try:
+                 from src.services.paper_trade_executor import _get_v5_bridge, get_paper_open_positions
+                 v5_bridge = _get_v5_bridge()
+-                if v5_bridge:
++                if v5_bridge and not v5_periodic_due(v5_passes_since_publish, v5_interval_s):
++                    v5_passes_since_publish += 1
++                elif v5_bridge:
+                     open_positions = get_paper_open_positions()
+                     trading_stats = {
+                         "open_positions": len(open_positions),
+@@ -2117,13 +2148,19 @@
+                     except Exception as _paper_metrics_e:
+                         logging.debug(f"[V5_BRIDGE_PAPER_METRICS_GET] {_paper_metrics_e}")
+ 
+-                    v5_bridge.publish_metrics(
++                    if v5_bridge.publish_metrics(
+                         trading_stats=trading_stats,
+                         paper_metrics=paper_metrics,
+-                    )
+-                    v5_bridge.flush_outbox(limit=20)
++                    ):
++                        v5_passes_since_publish = 0
+             except Exception as _v5_publish_e:
+                 logging.debug(f"[V5_BRIDGE_METRICS_PUBLISH_ERROR] {_v5_publish_e}")
++            finally:
++                if v5_bridge:
++                    try:
++                        v5_bridge.flush_outbox(limit=20)
++                    except Exception as _v5_flush_e:
++                        logging.debug(f"[V5_BRIDGE_FLUSH_ERROR] {_v5_flush_e}")
+ 
+             # Czech Cycle Report: Kompletní český výpis stavu po každém cyklu
+             try:
+--- server_copy/__init__.py	2026-12-22 13:32:46.067414900 +0100
++++ deployed/__init__.py	2026-12-22 13:32:46.163130000 +0100
+@@ -203,19 +203,24 @@
+                 paper_metrics=paper_metrics,
+             )
+ 
++            # Each write returns True when written or queued in the outbox. 2026-12-22
++            # (Codex final gate): report False if any document was neither, so the caller
++            # retries on the next pass instead of waiting a full interval.
++            ok = True
++
+             # Publish dashboard
+             if "dashboard" in payload:
+-                self.firebase_writer.write_dashboard(payload["dashboard"])
++                ok = self.firebase_writer.write_dashboard(payload["dashboard"]) is True and ok
+ 
+             # Publish readiness
+             if "readiness" in payload:
+-                self.firebase_writer.write_readiness(payload["readiness"])
++                ok = self.firebase_writer.write_readiness(payload["readiness"]) is True and ok
+ 
+             # Publish quota
+             if "quota" in payload:
+-                self.firebase_writer.write_quota(payload["quota"])
++                ok = self.firebase_writer.write_quota(payload["quota"]) is True and ok
+ 
+-            return True
++            return ok
+         except Exception as e:
+             logger.error(f"[V5_BRIDGE] publish_metrics failed: {e}")
+             return False

@@ -29,3 +29,9 @@ So about 8,300 periodic writes, from the 30 s branch at `bot2/main.py:2080+`, wh
 - **Android app (`C:\Projects\CryptoMaster_app\src`, last commit 2026-11-26):** reads `metrics/latest`, `app_metrics/latest`, `dashboard_snapshot/latest`, `signal_summary/latest`, `trades`, `trades_paper` and `server_local_backups/paper_adaptive_learning_state.json`. **No reference to `v5_*`**, so `v5_dashboard/current`, `v5_readiness/current` and `v5_quota/{date}` are not read by the app.
 - **Server repo:** no Python/JS reader of these paths outside the writer itself.
 - Codex P0 audit: the V5 contract allows a 60 s cadence for readiness and quota (`docs/V5_ANDROID_METRICS_CONTRACT.md:139`).
+
+## KEEP pravidlo po nasazení (doplněno 2026-12-22 na žádost paralelní relace)
+- Periodické zápisy V5 klesnou přibližně na polovinu (cíl: V5 celkem ≤ 6 500/den při přepočtu na dvojnásobný objem).
+- Outbox neroste.
+- `dashboard_snapshot/latest` a data pro Android zůstávají čerstvá do 60 s: stáří `generated_at` ≤ 60 s, bez nárůstu přechodů do stavu zastaralých dat.
+- Žádné nové chyby a tracebacky.

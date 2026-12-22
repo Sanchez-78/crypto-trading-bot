@@ -203,19 +203,24 @@ class V5LegacyBridge:
                 paper_metrics=paper_metrics,
             )
 
+            # Each write returns True when written or queued in the outbox. 2026-12-22
+            # (Codex final gate): report False if any document was neither, so the caller
+            # retries on the next pass instead of waiting a full interval.
+            ok = True
+
             # Publish dashboard
             if "dashboard" in payload:
-                self.firebase_writer.write_dashboard(payload["dashboard"])
+                ok = self.firebase_writer.write_dashboard(payload["dashboard"]) is True and ok
 
             # Publish readiness
             if "readiness" in payload:
-                self.firebase_writer.write_readiness(payload["readiness"])
+                ok = self.firebase_writer.write_readiness(payload["readiness"]) is True and ok
 
             # Publish quota
             if "quota" in payload:
-                self.firebase_writer.write_quota(payload["quota"])
+                ok = self.firebase_writer.write_quota(payload["quota"]) is True and ok
 
-            return True
+            return ok
         except Exception as e:
             logger.error(f"[V5_BRIDGE] publish_metrics failed: {e}")
             return False
