@@ -1,0 +1,9 @@
+**1) Design:** Souhlasím. Změna je minimální, izolovaná na P0.8+ (`EXPLORE_BUCKET_CAP_BUCKET`) a spolehlivě jištěná proti živému režimu (`_PAPER_SAFETY_OVERRIDDEN`, `TRADING_MODE`, `ENABLE_REAL_ORDERS`, `LIVE_TRADING_CONFIRMED`). Preregistrovaná KEEP pravidla (objem, zastoupení stran, p99, Firestore, outbox) jsou vyvážená. Před nasazením je nutné doplnit integrační testy a ověřit, kde se vynucuje strop 50 pozic (z přiložených souborů `NEJISTE`).
+
+**2) Čekání na Stonkfly a kompromis:** Protože párový test hodnotí modely na totožných uzavřených BTC obchodech, interní párové srovnání by přežilo. Přesto je opatrnost Codexu oprávněná: vypnutí limitu uprostřed 20denního okna způsobí strukturální zlom ve výběru BTC obchodů (posun podílu BUY/SELL mezi 5denním tréninkem a testovacími dny klouzavého ridge modelu) a přidá restart i zátěž SQLite/ticků během preregistrace. Prostý kompromis „ponechat BTC pod původním limitem“ nefunguje – `buy_ratio` se počítá přes celé portfolio, takže neomezené altcoiny by poměr vychýlily a BTC by byl blokován ještě silněji. Skutečná izolace by vyžadovala počítat `buy_ratio` pro BTC bez pozic z výjimky, což zbytečně komplikuje minimální zásah do exekutoru.
+
+**3) Doporučení:** **`CEKAT_NA_STONKFLY`**. Po vyhodnocení `read_outcomes` jde jen o ~11 dnů do ~2027-01-03. Odklad chrání čistotu preregistrovaného testu i stabilitu Stonkfly a nezastaví práci – mezitím lze doplnit integrační testy výjimky, ověřit strop `PAPER_MAX_OPEN_POSITIONS` a zpracovat momentum či žurnál.
+
+ZÁPIS_DO_SDÍLENÉ_PAMĚTI
+`CEKAT_NA_STONKFLY` · Souhlas s designem P0.8+ výjimky (nutné integrační testy a ověření stropu 50 pozic).
+Prosté vynechání BTC nestačí (portfoliové `buy_ratio` by BTC zkreslilo ještě víc); krátké čekání do ~2027-01-03 chrání 20denní test Stonkfly před zlomem distribuce i zátěží.
