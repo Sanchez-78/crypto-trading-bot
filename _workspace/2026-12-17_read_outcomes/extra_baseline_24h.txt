@@ -1,0 +1,12 @@
+window 2026-12-21T10:47:00..2026-12-22T10:47:00 pid 783922
+codes {'P0_REJECT_PAPER_LEARNING': 1046, 'P0_ADMIT_EVIDENCE_COLLECTION': 738, 'REJECT_RISK_DENIED': 543}
+  ADAUSDT {'P0_REJECT_PAPER_LEARNING': 131, 'P0_ADMIT_EVIDENCE_COLLECTION': 89, 'REJECT_RISK_DENIED': 85}
+  BNBUSDT {'P0_REJECT_PAPER_LEARNING': 144, 'P0_ADMIT_EVIDENCE_COLLECTION': 99, 'REJECT_RISK_DENIED': 79}
+  BTCUSDT {'P0_REJECT_PAPER_LEARNING': 191, 'P0_ADMIT_EVIDENCE_COLLECTION': 100, 'REJECT_RISK_DENIED': 82}
+  ETHUSDT {'P0_REJECT_PAPER_LEARNING': 133, 'REJECT_RISK_DENIED': 86, 'P0_ADMIT_EVIDENCE_COLLECTION': 81}
+  LINKUSDT {'P0_REJECT_PAPER_LEARNING': 137, 'P0_ADMIT_EVIDENCE_COLLECTION': 123, 'REJECT_RISK_DENIED': 66}
+  SOLUSDT {'P0_REJECT_PAPER_LEARNING': 159, 'P0_ADMIT_EVIDENCE_COLLECTION': 126, 'REJECT_RISK_DENIED': 66}
+  XRPUSDT {'P0_REJECT_PAPER_LEARNING': 151, 'P0_ADMIT_EVIDENCE_COLLECTION': 120, 'REJECT_RISK_DENIED': 79}
+learning reject reasons [('paper_learning invalid_history_or_config error=OperationalError site=src.services.paper_source_learning.read_outcomes:38', 877), ('paper_learning action=HOLD', 127), ('paper_learning invalid_history_or_config error=OperationalError site=src.services.paper_source_learning.read_outcomes:39', 42)]
+executor blocked [(('LINKUSDT', 'buy_enforcement'), 39), (('SOLUSDT', 'buy_enforcement'), 39), (('SOLUSDT', 'sell_enforcement'), 37), (('LINKUSDT', 'sell_enforcement'), 37), (('XRPUSDT', 'sell_enforcement'), 36), (('BNBUSDT', 'buy_enforcement'), 36), (('XRPUSDT', 'buy_enforcement'), 35), (('BTCUSDT', 'sell_enforcement'), 22), (('BNBUSDT', 'sell_enforcement'), 22), (('ETHUSDT', 'buy_enforcement'), 18), (('ADAUSDT', 'buy_enforcement'), 17), (('BTCUSDT', 'buy_enforcement'), 16)]
+LINK P0.8+ entries 39
